@@ -85,12 +85,12 @@ impl Studio {
         let mut import: Option<PathBuf> = None;
         let mut add_folder = false;
         let mut add_instrument: Option<InstrumentPreset> = None;
-        let mut add_native: Option<(daw_engine::NativeKind, usize)> = None;
+        let mut add_builtin: Option<(daw_engine::NativeKind, usize)> = None;
         let mut rescan_soundfonts = false;
         let mut add_fx = None;
         let mut refresh = false;
         let mut select_plugin = None;
-        let mut add_device: Option<&'static str> = None;
+        let mut add_native: Option<&'static str> = None;
         let mut open_in_sampler: Option<PathBuf> = None;
         let query = self.search.trim().to_lowercase();
 
@@ -203,16 +203,15 @@ impl Studio {
                         if show_instruments {
                             // Rusty built-in instruments: always available, no files needed.
                             eg_group_row(ui, "built-in instruments", Some(daw_engine::NativeKind::ALL.len()));
-                            self.native_instrument_browser(ui, &query, &mut add_native);
+                            self.native_instrument_browser(ui, &query, &mut add_builtin);
                             ui.add_space(10.0);
                             eg_group_row(ui, "instruments", None);
                             // Native devices first: they need no SoundFont.
-                            // DRUM RACK, SAMPLER and LNF-1. The built-in
-                            // instruments above are listed by their own browser.
-                            for device in daw_core::NATIVE_DEVICES
-                                .iter()
-                                .filter(|device| daw_engine::NativeKind::from_bank(device.bank).is_none())
-                            {
+                            for device in daw_core::NATIVE_DEVICES {
+                                // PNO-1, EPN-1, SYN-1 and FM-1 are listed above.
+                                if daw_engine::NativeKind::from_bank(device.bank).is_some() {
+                                    continue;
+                                }
                                 if !format!("{} {}", device.name, device.summary).to_lowercase().contains(&query) {
                                     continue;
                                 }
@@ -220,9 +219,9 @@ impl Studio {
                                 let row = eg_list_row(ui, EgGlyph::Square, device.name, "NATIVE", false, idle)
                                     .on_hover_text(format!("{} Click to load it on the selected MIDI track, or drag it onto a MIDI track or empty space.", device.summary))
                                     .on_disabled_hover_text("Finish the active take to change instruments.");
-                                row.dnd_set_drag_payload(LibraryItem::Device(device.bank));
+                                row.dnd_set_drag_payload(LibraryItem::Native(device.bank));
                                 if row.clicked() {
-                                    add_device = Some(device.bank);
+                                    add_native = Some(device.bank);
                                 }
                             }
                             self.instrument_rack_browser(
@@ -351,14 +350,14 @@ impl Studio {
         }
         if refresh { self.refresh_library(); }
         if rescan_soundfonts { self.rescan_soundfonts(); }
-        if let Some((kind, preset)) = add_native {
+        if let Some((kind, preset)) = add_builtin {
             self.assign_native_device(kind, preset);
         }
         if let Some(preset) = add_instrument {
             self.assign_preset_to_selected_or_new(preset);
         }
         if let Some(kind) = add_fx { self.add_builtin_effect(kind); }
-        if let Some(bank) = add_device {
+        if let Some(bank) = add_native {
             let target = self.selected_track.filter(|id| self.project.tracks.iter()
                 .any(|track| track.id == *id && track.kind == TrackKind::Midi));
             self.load_native_device(target, bank);

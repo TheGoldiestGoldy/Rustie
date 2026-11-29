@@ -180,15 +180,15 @@ pub struct Studio {
     /// Lock-free UI-to-audio parameter bridges keyed by track ID.
     lnf1_handles: HashMap<u64, Lnf1ParamHandle>,
     lnf1_page: Lnf1Page,
+    /// Parameter stores and panel state of PNO-1 / EPN-1 / SYN-1 / FM-1, by track.
+    native_handles: HashMap<u64, daw_engine::NativeParamHandle>,
+    native_panels: HashMap<u64, NativePanelState>,
     /// DRUM RACK / SAMPLER sample buffers and their lock-free handles.
     native_samples: NativeSampleCache,
     drum_rack_handles: HashMap<u64, DrumRackHandle>,
     sampler_handles: HashMap<u64, SamplerHandle>,
     drum_ui: DrumRackUi,
     sampler_ui: SamplerUi,
-    /// Parameter stores and panel state of PNO-1 / EPN-1 / SYN-1 / FM-1, by track.
-    native_handles: HashMap<u64, daw_engine::NativeParamHandle>,
-    native_panels: HashMap<u64, NativePanelState>,
     keyboard_mouse_note: Option<(u32, u8)>,
     keyboard_held: HashMap<egui::Key, (u32, u8)>,
     sample_rate: u32,
@@ -570,13 +570,13 @@ impl Studio {
             instrument_tones: HashMap::new(),
             lnf1_handles: HashMap::new(),
             lnf1_page: Lnf1Page::Tune,
+            native_handles: HashMap::new(),
+            native_panels: HashMap::new(),
             native_samples: NativeSampleCache::default(),
             drum_rack_handles: HashMap::new(),
             sampler_handles: HashMap::new(),
             drum_ui: DrumRackUi::default(),
             sampler_ui: SamplerUi::default(),
-            native_handles: HashMap::new(),
-            native_panels: HashMap::new(),
             keyboard_mouse_note: None,
             keyboard_held: HashMap::new(),
             sample_rate,
@@ -2572,9 +2572,9 @@ include!("studio_export.rs");
 include!("studio_instruments.rs");
 include!("studio_lnf1.rs");
 include!("studio_instrument_sources.rs");
+include!("studio_native_devices.rs");
 include!("studio_drum_rack.rs");
 include!("studio_sampler.rs");
-include!("studio_native_devices.rs");
 include!("studio_output.rs");
 include!("studio_meters.rs");
 include!("studio_automation.rs");

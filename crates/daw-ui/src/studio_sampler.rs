@@ -83,7 +83,7 @@ impl Studio {
     fn open_in_sampler(&mut self, path: PathBuf) {
         self.load_native_device(None, SAMPLER_BANK);
         let Some(track_id) = self.selected_track else { return };
-        if self.device_kind(track_id) != Some(DeviceKind::Sampler) {
+        if self.native_kind(track_id) != Some(NativeKind::Sampler) {
             return;
         }
         if let Some(track) = self.project.track_mut(track_id) {
@@ -99,7 +99,7 @@ impl Studio {
         let pointer = ctx.input(|input| input.pointer.latest_pos());
         let Some(track_id) = self.selected_track else { return false };
         if self.detail != Detail::Device
-            || self.device_kind(track_id) != Some(DeviceKind::Sampler)
+            || self.native_kind(track_id) != Some(NativeKind::Sampler)
             || !pointer.is_some_and(|pos| rect.contains(pos))
         {
             return false;
@@ -423,7 +423,7 @@ mod sampler_ui_tests {
         studio.open_in_sampler(path.clone());
         assert_eq!(studio.project.tracks.len(), before + 1);
         let track_id = studio.selected_track.unwrap();
-        assert_eq!(studio.device_kind(track_id), Some(DeviceKind::Sampler));
+        assert_eq!(studio.native_kind(track_id), Some(NativeKind::Sampler));
         assert_eq!(studio.project.track_mut(track_id).unwrap().name, "tone");
         // Offline graphs wait for the decode, so the sampler has its sample.
         assert!(studio.compiled_graph_with_live(false).is_ok());

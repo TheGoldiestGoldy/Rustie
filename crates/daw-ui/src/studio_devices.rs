@@ -64,7 +64,7 @@ impl Studio {
             ui.selectable_value(&mut self.device_tab, DeviceTab::Lnf1, "LNF-1")
                 .help("LNF-1", "Native two-mode piano. Original engine, no bundled samples.");
             ui.selectable_value(&mut self.device_tab, DeviceTab::Native, "Built-in")
-                .help("BUILT-IN", "Rusty's built-in instruments: PNO-1 piano, EPN-1 electric piano, SYN-1 poly synth, FM-1.");
+                .help("BUILT-IN", "Rusty's built-in instruments: PNO-1 piano, EPN-1 electric piano, SYN-1 poly synth and FM-1 synth.");
             ui.selectable_value(&mut self.device_tab, DeviceTab::Hardware, "Audio / MIDI")
                 .help("AUDIO / MIDI", "Choose the microphone and the MIDI interface.");
         });
