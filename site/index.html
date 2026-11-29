@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rusty · a native Linux DAW</title>
+<meta name="description" content="Rusty is a free, open-source digital audio workstation for Linux, written in Rust. OLED black, ember orange, built in the open.">
+<meta property="og:title" content="Rusty · a native Linux DAW">
+<meta property="og:description" content="Free for life. Written in Rust. Built in the open.">
+<meta property="og:image" content="media/og.png">
+<meta name="theme-color" content="#000000">
+<link rel="icon" href="media/icon.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="topbar">
+  <a class="wordmark" href="#top">RUSTY<span>.</span></a>
+  <nav>
+    <a href="#tour">TOUR</a>
+    <a href="#play">PLAY</a>
+    <a href="#listen">LISTEN</a>
+    <a href="#story">STORY</a>
+    <a href="#free">FREE</a>
+    <a class="key" href="https://github.com/TheGoldiestGoldy/Rustie">GITHUB</a>
+  </nav>
+</header>
+
+<main id="top">
+
+<!-- HERO -->
+<section class="hero">
+  <div class="lcd-row">
+    <div class="lcd"><span class="lcd-label">STATUS</span><span class="lcd-value">DEV PREVIEW</span></div>
+    <div class="lcd"><span class="lcd-label">PLATFORM</span><span class="lcd-value">LINUX</span></div>
+    <div class="lcd"><span class="lcd-label">LICENCE</span><span class="lcd-value">GPL-3.0+</span></div>
+    <div class="lcd"><span class="lcd-label">PRICE</span><span class="lcd-value ember">0.00</span></div>
+  </div>
+  <h1>A DAW that feels<br>like an instrument.</h1>
+  <p class="lede">Rusty is a native music workstation for Linux, written in Rust. Black glass, one ember accent, and every control within reach. It is free for life, open source, and built in public.</p>
+  <div class="cta">
+    <a class="btn ember" href="https://github.com/TheGoldiestGoldy/Rustie#build-and-run">BUILD IT</a>
+    <a class="btn" href="#play">PLAY THE DRUMS ↓</a>
+  </div>
+
+  <figure class="hero-video">
+    <video id="heroVideo" src="media/rusty-playing.mp4" poster="media/arrangement.png" autoplay muted loop playsinline preload="metadata"></video>
+    <button id="soundToggle" class="key small" aria-pressed="false">SOUND OFF</button>
+    <figcaption>The real app playing <em>Ember Night</em>, a song built only from Rusty's own instruments. Picture and sound were captured from the running engine, not mocked up.</figcaption>
+  </figure>
+</section>
+
+<!-- STATS -->
+<section class="stats" aria-label="Project numbers">
+  <div><b data-stat="days">14</b><span>DAYS SINCE THE FIRST LINE</span></div>
+  <div><b data-stat="loc">—</b><span>LINES OF RUST</span></div>
+  <div><b data-stat="tests">—</b><span>AUTOMATED TESTS</span></div>
+  <div><b>4+5</b><span>BUILT-IN INSTRUMENTS + DRUM KITS</span></div>
+  <div><b>0</b><span>SUBSCRIPTIONS, EVER</span></div>
+</section>
+
+<!-- TOUR -->
+<section id="tour" class="tour">
+  <h2><span class="idx">01</span> TOUR</h2>
+  <p class="section-lede">Pick a station. Every image is a capture of the compiled app.</p>
+  <div class="tour-grid">
+    <div class="tour-keys" role="tablist" aria-label="Tour stations"></div>
+    <figure class="tour-view">
+      <img id="tourImg" alt="">
+      <figcaption>
+        <h3 id="tourTitle"></h3>
+        <p id="tourText"></p>
+      </figcaption>
+    </figure>
+  </div>
+</section>
+
+<!-- PLAY -->
+<section id="play" class="play">
+  <h2><span class="idx">02</span> PLAY</h2>
+  <p class="section-lede">These are Rusty's factory drum voices. Rusty's engine synthesised them; your browser just plays them back. Tap the pads, or program a beat.</p>
+
+  <div class="device">
+    <div class="device-head">
+      <span class="device-name">DRUM RACK</span>
+      <div class="kit-keys" id="kitKeys"></div>
+      <div class="lcd small"><span class="lcd-label">TEMPO</span><span class="lcd-value" id="bpmOut">112</span></div>
+    </div>
+    <div class="device-body">
+      <div class="pads" id="pads"></div>
+      <div class="seq-wrap">
+        <div class="seq-controls">
+          <button class="key ember" id="playBtn">▶ PLAY</button>
+          <button class="key" id="clearBtn">CLEAR</button>
+          <button class="key" id="presetBtn">GROOVE</button>
+          <label class="knob-label">SWING <input type="range" id="swing" min="50" max="75" value="54"><output id="swingOut">54%</output></label>
+          <label class="knob-label">TEMPO <input type="range" id="bpm" min="70" max="160" value="112"></label>
+        </div>
+        <div class="seq" id="seq"></div>
+      </div>
+    </div>
+    <p class="device-foot">Keys <kbd>1</kbd>–<kbd>4</kbd>, <kbd>Q</kbd>–<kbd>R</kbd>, <kbd>A</kbd>–<kbd>F</kbd>, <kbd>Z</kbd>–<kbd>V</kbd> hit the pads. In Rusty the same rack takes your own samples per pad, with tune, decay, pan and choke groups.</p>
+  </div>
+</section>
+
+<!-- LISTEN -->
+<section id="listen" class="listen">
+  <h2><span class="idx">03</span> LISTEN</h2>
+  <p class="section-lede">Four instruments ship inside Rusty, so a fresh install makes sound with no downloads. Each clip is rendered by Rusty's engine, unprocessed.</p>
+  <div class="cards">
+    <article class="card" data-src="media/instruments/pno-1.mp3">
+      <header><span class="code">PNO-1</span><button class="key small play">▶</button></header>
+      <h3>Acoustic piano</h3>
+      <p>Sampled piano with hardness, muffling and stretch tuning. 32 voices.</p>
+    </article>
+    <article class="card" data-src="media/instruments/epn-1.mp3">
+      <header><span class="code">EPN-1</span><button class="key small play">▶</button></header>
+      <h3>Electric piano</h3>
+      <p>Tine piano with tremolo, auto-pan and drive.</p>
+    </article>
+    <article class="card" data-src="media/instruments/syn-1.mp3">
+      <header><span class="code">SYN-1</span><button class="key small play">▶</button></header>
+      <h3>Analog poly synth</h3>
+      <p>Two oscillators, 52 patches from pads to basses.</p>
+    </article>
+    <article class="card" data-src="media/instruments/fm-1.mp3">
+      <header><span class="code">FM-1</span><button class="key small play">▶</button></header>
+      <h3>FM synth</h3>
+      <p>Two-operator FM for bells, keys and basses.</p>
+    </article>
+  </div>
+  <p class="credit">PNO-1, EPN-1, SYN-1 and FM-1 are Rust ports of the MIT-licensed mda Piano, ePiano, JX10 and DX10 by Paul Kellett, via Matthijs Hollemans' JUCE edition. The drum kits are original synthesis.</p>
+</section>
+
+<!-- THINKING -->
+<section class="thinking">
+  <h2><span class="idx">04</span> WHAT WE'RE PROUD OF</h2>
+  <div class="ideas">
+    <article>
+      <span class="code">BLACK GLASS</span>
+      <h3>One colour means "this matters"</h3>
+      <p>The screen is true OLED black. Ember orange appears only where something is live: the playhead, a selected clip, a lit key. Your eye goes where the music is.</p>
+    </article>
+    <article>
+      <span class="code">THE DASHBOARD</span>
+      <h3>A top bar you read like hardware</h3>
+      <p>Position, time, tempo and meter sit in segmented LCD readouts, next to a live output scope and peak meter. Hover any control and a small readout up there tells you what it does.</p>
+    </article>
+    <article>
+      <span class="code">REAL METERS</span>
+      <h3>Nothing on screen is decoration</h3>
+      <p>Track meters, the output scope and the compressor needle read real peaks from the audio engine. If it moves, sound is moving.</p>
+    </article>
+    <article>
+      <span class="code">SAFE AUDIO</span>
+      <h3>A realtime thread that never waits</h3>
+      <p>The audio callback does no allocation, locking or file access. Tests guard that. Plug-ins run in a separate worker process, so a crashing plug-in can't take your song with it.</p>
+    </article>
+    <article>
+      <span class="code">BATTERIES IN</span>
+      <h3>Sound on first launch</h3>
+      <p>Pianos, synths and five drum kits are built in. No sample packs to hunt for, no licence keys, no account.</p>
+    </article>
+    <article>
+      <span class="code">IN THE OPEN</span>
+      <h3>We publish the failures too</h3>
+      <p>Every feature lands with tests and a dated report, and our release gates are public, including the ones still failing. You can check every claim on this page in the repository.</p>
+    </article>
+  </div>
+</section>
+
+<!-- STORY -->
+<section id="story" class="story">
+  <h2><span class="idx">05</span> TWO WEEKS OF PROGRESS</h2>
+  <ol class="timeline">
+    <li><time>16 NOV</time><div><h3>First sound</h3><p>Musical time model and a native audio engine with realtime allocation guards.</p></div></li>
+    <li><time>17 NOV</time><div><h3>A real interface</h3><p>Arrangement, piano roll, Library, Session grid, group routing and a mixer.</p></div></li>
+    <li><time>19 NOV</time><div><h3>Hardware and effects</h3><p>MIDI keyboard audition, native EQ and reverbs, metronome, audio recording.</p></div></li>
+    <li><time>20 NOV</time><div><h3>Plug-ins, safely</h3><p>CLAP and VST3 effects and instruments in an isolated worker process.</p></div></li>
+    <li><time>21 NOV</time><div><h3>First integrated build</h3><p>Saved Session scenes, batch editing and SoundFonts. 154 tests passed; a ten-minute recording ran with zero dropped input.</p></div></li>
+    <li><time>22 NOV</time><div><h3>Listening to the musician</h3><p>A real mic session found takes that were too quiet and feedback that was too weak. Input meters, channel choice and click-to-seek followed.</p></div></li>
+    <li class="now"><time>29 NOV</time><div><h3>Ember/Grid</h3><p>A full redesign: OLED black, segmented readouts, live meters. Loop bracket, automation lanes, compressor, built-in instruments and the drum rack.</p></div></li>
+  </ol>
+</section>
+
+<!-- HONEST -->
+<section class="honest">
+  <h2><span class="idx">06</span> WHERE IT STANDS</h2>
+  <p class="section-lede">Rusty is a development preview. Here is what it can't do yet, so nobody is surprised.</p>
+  <ul class="limits" id="limits">
+    <li>A project holds up to 48 tracks and 48 arrangement clips, and the audio graph up to 128 nodes. Big sessions come later.</li>
+    <li>Plug-ins run and save their state, but their own editor windows don't open yet.</li>
+    <li>Exporting to WAV doesn't include automation yet.</li>
+    <li>Linux only for now. Beta 1 is still waiting on hardware listening tests.</li>
+  </ul>
+</section>
+
+<!-- FREE -->
+<section id="free" class="free">
+  <h2><span class="idx">07</span> FREE FOR LIFE</h2>
+  <div class="free-grid">
+    <div>
+      <h3>No price. No tiers. No subscription.</h3>
+      <p>Rusty will stay free for everyone, for good. The licence (GPL-3.0-or-later) guarantees the code stays open: anyone can read it, change it and share it, and nobody can lock it away.</p>
+      <p>The plan is simple. Build the DAW we always wanted, in the open, and let the people who use it decide whether to support it. Donations pay for development time, test hardware and, one day, a team. Contributions of code, sounds, testing and feedback matter just as much.</p>
+    </div>
+    <div class="support">
+      <a class="btn ember" href="#" data-donate="primary">SUPPORT RUSTY</a>
+      <a class="btn" href="https://github.com/TheGoldiestGoldy/Rustie/blob/main/CONTRIBUTING.md">CONTRIBUTE</a>
+      <a class="btn" href="https://github.com/TheGoldiestGoldy/Rustie/issues">REPORT A BUG</a>
+      <a class="btn" href="https://github.com/TheGoldiestGoldy/Rustie">STAR ON GITHUB</a>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<footer>
+  <span class="wordmark small">RUSTY<span>.</span></span>
+  <span>GPL-3.0-or-later · Made on Linux, in Rust</span>
+  <span>Fonts: Archivo and IBM Plex Mono (SIL OFL)</span>
+</footer>
+
+<script src="tour.js"></script>
+<script src="drums.js"></script>
+<script src="site.js"></script>
+</body>
+</html>
