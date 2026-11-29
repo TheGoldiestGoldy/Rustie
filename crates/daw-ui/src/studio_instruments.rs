@@ -135,6 +135,7 @@ impl Studio {
         }
     }
 
+    #[cfg(test)]
     fn track_instrument(&self, track: &Track) -> Option<(SoundFontBank, InstrumentPreset)> {
         let instrument = track.instrument.as_ref()?;
         let bank = self.soundfonts.get(&instrument.bank)?.clone();

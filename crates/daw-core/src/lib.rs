@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod commands;
+pub mod drum_rack;
 pub mod instruments;
 pub mod model;
 pub mod plugin_state;
@@ -11,9 +12,12 @@ pub mod session;
 pub mod time;
 
 pub use commands::{Command, CommandError, RenameProject, UndoStack};
+pub use drum_rack::{
+    DRUM_FIRST_NOTE, DRUM_PADS, DRUM_RACK_BANK, DrumPad, DrumRackState, SAMPLER_BANK, SampleRef,
+};
 pub use instruments::{
-    BuiltinInstrument, DEFAULT_PRESET, InstrumentCategory, InstrumentPreset, PRESETS,
-    resolve_preset,
+    BuiltinInstrument, DEFAULT_PRESET, InstrumentCategory, InstrumentPreset, LNF1_BANK,
+    NATIVE_DEVICES, NativeDeviceInfo, PRESETS, native_device, resolve_preset,
 };
 pub use model::{
     ArrangementLoop, AudioClip, AutomationLane, AutomationPoint, AutomationTarget, BuiltinEffect,

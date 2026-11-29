@@ -1026,57 +1026,27 @@ impl Studio {
                                 }
                             }
                         }
-                        // Built-in SoundFont instrument engine. Loaded banks are
-                        // embedded at graph build time; preset changes swap in
-                        // through the lock-free handle without a rebuild.
+                        // Native devices and SoundFont presets share one factory
+                        // (studio_instrument_sources.rs). Preset changes swap in
+                        // through lock-free handles without a rebuild.
                         if !uses_live_instrument
-                            && track
-                                .instrument
-                                .as_ref()
-                                .is_some_and(|instrument| instrument.bank == LNF1_INSTRUMENT_BANK)
+                            && let Some(instrument) = track.instrument.as_ref()
+                            && let Some(source) = (InstrumentSources {
+                                sample_rate: self.sample_rate,
+                                soundfonts: &self.soundfonts,
+                                instrument_tones: &self.instrument_tones,
+                                lnf1_handles: &mut self.lnf1_handles,
+                                soundfont_handles: &mut self.soundfont_handles,
+                                soundfont_error: &mut self.soundfont_error,
+                            })
+                            .build(
+                                track.id,
+                                instrument,
+                                id,
+                                enable_live,
+                            )
                         {
-                            let params = track
-                                .instrument
-                                .as_ref()
-                                .and_then(|instrument| instrument.lnf1_params)
-                                .map(daw_engine::Lnf1Params::from_values)
-                                .unwrap_or_default();
-                            let handle = self
-                                .lnf1_handles
-                                .entry(track.id)
-                                .or_insert_with(|| Lnf1ParamStore::new(params))
-                                .clone();
-                            handle.set_params(params);
-                            let instrument =
-                                Lnf1Instrument::with_param_store(self.sample_rate, handle);
-                            spec.source = Source::SoundFont {
-                                instrument: Box::new(instrument),
-                            };
-                        } else if !uses_live_instrument
-                            && let Some((bank, preset)) = self.track_instrument(track)
-                        {
-                            let tone = self.instrument_tone(track.id);
-                            match build_synth_with_tone(
-                                &bank,
-                                self.sample_rate,
-                                preset.channel,
-                                preset.program,
-                                tone,
-                            ) {
-                                Ok(synth) => {
-                                    let (instrument, handle) =
-                                        SoundFontInstrument::with_synth(synth, preset.channel);
-                                    if enable_live {
-                                        self.soundfont_handles.insert(id, handle);
-                                    }
-                                    spec.source = Source::SoundFont {
-                                        instrument: Box::new(instrument),
-                                    };
-                                }
-                                Err(err) => {
-                                    self.soundfont_error = Some(err);
-                                }
-                            }
+                            spec.source = source;
                         }
                         builder.add_node(spec);
                         routes.push((id, destination));
@@ -2449,6 +2419,7 @@ include!("studio_live_plugins.rs");
 include!("studio_export.rs");
 include!("studio_instruments.rs");
 include!("studio_lnf1.rs");
+include!("studio_instrument_sources.rs");
 include!("studio_output.rs");
 include!("studio_meters.rs");
 include!("studio_automation.rs");

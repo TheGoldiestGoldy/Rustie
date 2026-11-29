@@ -3,6 +3,7 @@
 pub mod arrangement_schedule;
 pub mod audio_file;
 pub mod driver;
+pub mod drum_synth;
 pub mod effects;
 pub mod engine;
 pub mod graph;
