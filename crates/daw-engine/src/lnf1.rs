@@ -339,8 +339,8 @@ impl Ambience {
         let damp_coefficient = 0.05 + (1.0 - damp.clamp(0.0, 100.0) / 100.0) * 0.9;
         self.damp_state += damp_coefficient * (input - self.damp_state);
         let mut signal = self.damp_state;
-        for stage in 0..4 {
-            let delay = (lengths[stage] as f32 * size).round().clamp(1.0, 1023.0) as usize;
+        for (stage, &length) in lengths.iter().enumerate() {
+            let delay = (length as f32 * size).round().clamp(1.0, 1023.0) as usize;
             let read = (self.index[stage] + 1024 - delay) & 1023;
             let delayed = self.buffers[stage][read];
             let output = -signal + delayed;

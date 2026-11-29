@@ -181,9 +181,7 @@ pub fn render_effect(
                 .map_err(|e| format!("CLAP audio block {}: {e}", cursor / BLOCK))?;
         }
         let n = BLOCK.min(total - cursor);
-        for i in 0..n {
-            let left = output_buf[0][i];
-            let right = output_buf[1][i];
+        for (&left, &right) in output_buf[0][..n].iter().zip(&output_buf[1][..n]) {
             if !left.is_finite() || !right.is_finite() {
                 return Err("CLAP output contains nonfinite samples".into());
             }
@@ -337,9 +335,7 @@ pub fn render_midi(
                 .map_err(|e| format!("CLAP MIDI audio block: {e}"))?;
         }
         let n = (total - frame).min(BLOCK as u64) as usize;
-        for i in 0..n {
-            let left = output_buf[0][i];
-            let right = output_buf[1][i];
+        for (&left, &right) in output_buf[0][..n].iter().zip(&output_buf[1][..n]) {
             if !left.is_finite() || !right.is_finite() {
                 return Err("CLAP instrument output contains nonfinite values".into());
             }
