@@ -16,8 +16,9 @@ pub use instruments::{
     resolve_preset,
 };
 pub use model::{
-    AudioClip, BuiltinEffect, BuiltinEffectKind, ClapLiveInsert, Clip, ClipKind, MidiClip,
-    MidiNote, Project, RecordInputChannels, Track, TrackKind,
+    ArrangementLoop, AudioClip, AutomationLane, AutomationPoint, AutomationTarget, BuiltinEffect,
+    BuiltinEffectKind, ClapLiveInsert, Clip, ClipKind, MidiClip, MidiNote, Project,
+    RecordInputChannels, Track, TrackKind,
 };
 pub use plugin_state::{
     FORMAT_CLAP, FORMAT_VST3, MAX_PLUGIN_STATE_BYTES, PLUGIN_STATE_VERSION, PluginStateBlob,

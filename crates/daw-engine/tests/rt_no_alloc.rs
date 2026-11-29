@@ -517,3 +517,71 @@ fn replacing_the_graph_on_a_running_callback_neither_allocates_nor_frees() {
     assert!(controller.graph_swap_settled());
     assert_eq!(controller.collect_retired(), 2);
 }
+
+#[test]
+fn compressor_loop_wrap_and_automation_ramps_are_allocation_free() {
+    use daw_core::model::{BuiltinEffect, BuiltinEffectKind};
+    use daw_engine::effects::EffectRack;
+
+    let mut builder = GraphBuilder::new(48_000);
+    let mut audio = NodeSpec::audio(
+        1,
+        Source::Tone {
+            frequency_hz: 110.0,
+            phase: 0.0,
+        },
+    );
+    let mut comp = BuiltinEffect::new(BuiltinEffectKind::Compressor);
+    comp.threshold_db = -30.0;
+    audio.effects = EffectRack::prepare(&[comp], 48_000);
+    builder.add_node(audio).add_node(NodeSpec::master(2));
+    builder.route(1, 2, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller
+        .immediate(EngineCommand::SetArrangementLoop {
+            start: 1_000,
+            end: 3_000,
+            enabled: true,
+        })
+        .unwrap();
+    controller.seek_arrangement(0, 1).unwrap();
+    controller.immediate(EngineCommand::Play).unwrap();
+    for (at, command) in [
+        (
+            500,
+            EngineCommand::RampGain {
+                node: 1,
+                target_gain: 0.2,
+                duration_frames: 4_000,
+            },
+        ),
+        (
+            700,
+            EngineCommand::RampPan {
+                node: 1,
+                target_pan: -0.5,
+                duration_frames: 9_000,
+            },
+        ),
+        (5_500, EngineCommand::SetGain { node: 1, gain: 1.0 }),
+        (6_000, EngineCommand::SetPan { node: 1, pan: 0.0 }),
+    ] {
+        controller.schedule_arrangement(at, command).unwrap();
+    }
+    let mut output = [0.0_f32; 256];
+    assert_no_alloc(|| {
+        for _ in 0..200 {
+            engine.process_interleaved(&mut output, 2);
+        }
+    });
+    let telemetry = controller.telemetry();
+    assert!(
+        telemetry
+            .loop_wraps
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 5
+    );
+    let reduction = telemetry.node_gain_reduction.peak_of(1).unwrap();
+    assert!(reduction > 1.0, "compressor meter published {reduction} dB");
+    assert!(engine.project_frame() >= 1_000 && engine.project_frame() < 3_000);
+}

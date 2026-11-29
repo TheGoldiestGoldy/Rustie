@@ -1,5 +1,6 @@
 //! Phase 2 native Linux audio engine. No WINE or proprietary plugin code.
 //! Graph is compiled off-thread; one RT thread exclusively owns the render state.
+pub mod arrangement_schedule;
 pub mod audio_file;
 pub mod driver;
 pub mod effects;
@@ -12,6 +13,9 @@ pub mod monitor;
 pub mod realtime;
 pub mod session;
 
+pub use arrangement_schedule::{
+    ArrangementSchedule, AutomationCurve, AutomationParam, ScheduleCursor, TimedCommand,
+};
 pub use audio_file::{AudioLoadError, decode_to_source};
 pub use daw_core::time::{MusicalTime, TempoMap};
 pub use driver::{AudioDriver, DriverConfig, DriverError, DriverInfo};
