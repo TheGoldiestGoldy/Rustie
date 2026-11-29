@@ -11,7 +11,7 @@
 
 ## Source licenses
 
-Workspace manifests currently declare **`MIT OR Apache-2.0`**, but the publication snapshot includes matching top-level license texts. That metadata is not a substitute for a complete rights review and required notices. Before distributing binaries, confirm all contributor permissions and ship full compatible license texts, attribution and THIRD_PARTY_NOTICES as needed.
+Since 29 November 2026 the workspace manifests declare **`GPL-3.0-or-later`**, and the top-level `LICENSE` holds the unmodified GPL-3.0 text. That metadata is not a substitute for a complete rights review and required notices. Before distributing binaries, confirm all contributor permissions and ship full compatible license texts, attribution and THIRD_PARTY_NOTICES as needed.
 
 The intended license is not a blanket permission to redistribute materials developed by other agents, nor any commercial VST/plugin/sample assets. Contributor rights must be explicit.
 

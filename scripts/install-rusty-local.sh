@@ -33,8 +33,8 @@ if [[ ! -d "$DEST" ]]; then
   install -m 0755 "$BIN/daw-ui" "$STAGE/rusty"
   install -m 0755 "$BIN/daw-plugin-host" "$STAGE/rusty-plugin-host"
   # Legal notices travel with every installed build.
-  install -m 0644 LICENSE-MIT LICENSE-APACHE THIRD_PARTY_LICENSES.txt THIRD_PARTY_NOTICES.md "$STAGE/"
-  (cd "$STAGE" && sha256sum rusty rusty-plugin-host LICENSE-MIT LICENSE-APACHE \
+  install -m 0644 LICENSE THIRD_PARTY_LICENSES.txt THIRD_PARTY_NOTICES.md "$STAGE/"
+  (cd "$STAGE" && sha256sum rusty rusty-plugin-host LICENSE \
     THIRD_PARTY_LICENSES.txt THIRD_PARTY_NOTICES.md > SHA256SUMS)
   test "$("$STAGE/rusty" --version)" = "$ACTUAL"
   mv -- "$STAGE" "$DEST"

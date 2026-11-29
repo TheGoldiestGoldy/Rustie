@@ -5,8 +5,8 @@
 ## What was actually used
 - All UI and loop code written in this pass is original Rust for the existing project and egui API.
 - No code, icons, samples, presets, screenshots, commercial assets, font files, DAW binary or project files were copied from Ableton.
-- No code was copied from Ardour, LMMS or Zrythm. Their GPL/copyleft status means copying implementations into a differently licensed project needs independent compatibility review.
-- The existing Rust workspace declares `MIT OR Apache-2.0` in Cargo metadata; licence files and third-party notices ship, and the owner confirmed contributor rights on 29 November 2026 ([record](CONTRIBUTOR_RIGHTS.md)).
+- No code was copied from Ardour, LMMS or Zrythm. Rusty is now GPL-3.0-or-later, so GPL-2.0-or-later or GPL-3.0 code could be reused with attribution, but GPL-2.0-only code (such as parts of Ardour) still cannot.
+- Since 29 November 2026 the Rust workspace declares `GPL-3.0-or-later` (owner's choice; text in `LICENSE`); licence files and third-party notices ship, and the owner confirmed contributor rights on 29 November 2026 ([record](CONTRIBUTOR_RIGHTS.md)).
 - Audio/plugin discovery is only filesystem inspection. Discovery does not imply redistribution rights to the detected plugins.
 
 ## Verified official references (checked 2026-11-17)
@@ -22,7 +22,7 @@
 
 ## Pre-publication gates
 1. Confirm authors/owners can license every original source file as declared.
-2. Add unmodified standard LICENSE-MIT and LICENSE-APACHE files if dual licensing is intended; review third-party dependencies with `cargo license` or an SBOM, including transitive libraries and runtime assets.
+2. Keep the unmodified GPL-3.0 text in `LICENSE`; review third-party dependencies with `cargo license` or an SBOM, including transitive libraries and runtime assets.
 3. Do not copy Ableton names/logos or make product affiliation claims. Keep 'Ableton-inspired workflow' only as truthful comparative prose, not the app's branding.
 4. Verify effects, CLAP, VST3 and LV2 dependencies independently before integrating hosting. VST as a trademark is separate from permissive SDK source licensing.
 5. Do not publish private saved projects, absolute user paths, samples from commercial packs, plugin binaries, user email, audio device logs, tokens or traces.

@@ -84,4 +84,4 @@ The 21 November integration baseline passed **154 tests**, including **eight rea
 
 ## License and distribution
 
-The repository retains its existing **MIT OR Apache-2.0** license declaration and license texts. The owner confirmed contributor rights on 29 November 2026 ([record](docs/CONTRIBUTOR_RIGHTS.md)), and complete dependency notices ship with every install. Installed plug-ins, commercial banks, personal songs and microphone recordings are not included. [License/asset notes](docs/LEGAL_AND_ASSETS.md) · [Dependency register](THIRD_PARTY_NOTICES.md)
+Rusty is free software under the **GNU General Public License v3.0 or later** ([`LICENSE`](LICENSE)). You may share and change it, and anyone who distributes a changed version must share its source under the same licence. The owner confirmed contributor rights on 29 November 2026 ([record](docs/CONTRIBUTOR_RIGHTS.md)), and complete dependency notices ship with every install. Installed plug-ins, commercial banks, personal songs and microphone recordings are not included. [License/asset notes](docs/LEGAL_AND_ASSETS.md) · [Dependency register](THIRD_PARTY_NOTICES.md)

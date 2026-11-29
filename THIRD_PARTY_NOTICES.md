@@ -1,6 +1,6 @@
 # Third-party notices
 
-Rustie / Rusty is licensed under MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`). The released binaries also contain the third-party software and assets listed here.
+Rustie / Rusty is licensed under the GNU General Public License, version 3 or (at your option) any later version (`GPL-3.0-or-later`, see [`LICENSE`](LICENSE)). Every third-party licence listed here is compatible with it. The released binaries also contain the third-party software and assets listed here.
 
 ## Where the full texts are
 

@@ -10,11 +10,17 @@
 
 ## Licence
 
-The repository licence stays **MIT OR Apache-2.0** (`LICENSE-MIT`, `LICENSE-APACHE`, `license` in `Cargo.toml`). This is already an open-source licence.
+On 29 November 2026 the owner chose to relicense Rusty from `MIT OR Apache-2.0` to **GPL-3.0-or-later**:
 
-No dependency requires a change. A scan of all 283 crates in `Cargo.lock` on 29 November 2026 found none under GPL or LGPL alone; the only LGPL mention (`r-efi`) is one choice among `MIT OR Apache-2.0 OR LGPL-2.1-or-later`. The GPL question raised earlier came from the GPL-3.0 Lost N' Found / mda piano, which was deliberately **not** imported (see [`LNF1.md`](LNF1.md)). Importing that code or its samples later would require the whole app to be distributed under GPL-3.0-or-later.
+- `LICENSE` holds the unmodified GNU GPL version 3 text; `LICENSE-MIT` and `LICENSE-APACHE` were removed.
+- `license = "GPL-3.0-or-later"` in the workspace `Cargo.toml` applies to every crate.
+- The installer ships `LICENSE` with each build, and the generated notices say GPL-3.0-or-later.
 
-A switch to GPL-3.0-or-later remains the owner's choice. If chosen, replace the licence files and the `license` field in one commit and update this page.
+**Why GPL-3.0-or-later.** It keeps Rusty open: anyone who distributes a changed version must publish its source under the same terms. It also allows GPL-3.0 code and samples to be imported later, such as the Lost N' Found / mda piano that was kept out for licence reasons (see [`LNF1.md`](LNF1.md)). "Or later" lets the project move to a future GPL version without asking every contributor again.
+
+**Compatibility.** No dependency required the change, and none blocks it. A scan of all 283 crates in `Cargo.lock` found only permissive licences (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode-3.0, BSL-1.0, CC0, Unlicense) and MPL-2.0 (Symphonia), all compatible with GPL-3.0. The embedded fonts are under the SIL OFL 1.1, which allows bundling with GPL software. GPL-2.0-only code still cannot be combined with Rusty.
+
+The owner is the only rights holder named for the project's own code, so the change needed no other consent. This is an engineering note, not a legal opinion.
 
 ## What this closes
 
