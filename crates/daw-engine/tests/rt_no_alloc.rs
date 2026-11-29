@@ -2,8 +2,9 @@
 //! Tests the engine callback body, not the implementation inside ALSA/JACK/CPAL.
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use daw_engine::{
-    EngineCommand, GraphBuilder, Instrument, Lnf1Instrument, Lnf1ParamId, Lnf1ParamStore,
-    Lnf1Params, NodeSpec, ScheduledCommand, Source, StereoFrame, create_engine,
+    DrumRackInstrument, DrumRackParams, DrumRackShared, EngineCommand, GraphBuilder, Instrument,
+    Lnf1Instrument, Lnf1ParamId, Lnf1ParamStore, Lnf1Params, NodeSpec, SamplerInstrument,
+    SamplerParams, SamplerShared, ScheduledCommand, Source, StereoFrame, create_engine,
 };
 
 #[global_allocator]
@@ -202,6 +203,63 @@ fn lnf1_render_and_atomic_parameter_snapshot_are_allocation_free() {
             .chain(right.iter())
             .any(|sample| sample.abs() > 0.0001)
     );
+}
+
+#[test]
+fn drum_rack_and_sampler_render_trigger_and_edit_without_allocations() {
+    let one_shot: std::sync::Arc<[StereoFrame]> = (0..9_600)
+        .map(|i| {
+            let v = (i as f32 * 0.05).sin() * 0.5;
+            StereoFrame { left: v, right: v }
+        })
+        .collect::<Vec<_>>()
+        .into();
+    let rack_handle = DrumRackShared::new(DrumRackParams::default());
+    let mut rack = DrumRackInstrument::new(
+        48_000,
+        std::array::from_fn(|_| Some(one_shot.clone())),
+        rack_handle.clone(),
+    );
+    let mut edited = DrumRackParams::default();
+    edited.pads[2].tune_st = 7.0;
+    edited.pads[4].choke = 1;
+    edited.pads[5].choke = 1;
+    let sampler_handle = SamplerShared::new(SamplerParams {
+        loop_on: true,
+        ..SamplerParams::default()
+    });
+    let mut sampler =
+        SamplerInstrument::new(48_000, Some(one_shot.clone()), sampler_handle.clone());
+    let filtered = SamplerParams {
+        cutoff_hz: 900.0,
+        resonance: 0.6,
+        ..SamplerParams::default()
+    };
+    let mut left = [0.0_f32; 1];
+    let mut right = [0.0_f32; 1];
+    assert_no_alloc(|| {
+        for step in 0..12_000_u32 {
+            if step % 500 == 0 {
+                let note = 36 + (step / 500 % 16) as u8;
+                rack.note_on(note, 110);
+                sampler.note_on(48 + (step / 500 % 24) as u8, 100);
+                sampler.note_off(48 + ((step / 500 + 20) % 24) as u8);
+            }
+            if step == 3_000 {
+                rack_handle.set_params(edited);
+                sampler_handle.set_params(filtered);
+                rack.pitch_bend(12_000);
+                sampler.pitch_bend(4_000);
+                sampler.control_change(64, 127);
+                rack.control_change(7, 90);
+            }
+            rack.render(&mut left, &mut right);
+            sampler.render(&mut left, &mut right);
+        }
+        sampler.all_notes_off();
+        rack.all_notes_off();
+    });
+    assert!(rack_handle.hits(0) > 0);
 }
 
 #[test]

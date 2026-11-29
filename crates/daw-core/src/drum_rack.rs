@@ -15,11 +15,11 @@ pub const SAMPLER_BANK: &str = "sampler";
 
 /// Number of pads in a drum rack (a 4 x 4 grid).
 pub const DRUM_PADS: usize = 16;
-/// MIDI note of pad 1 (C1 in Rusty's MIDI 60 = C4 naming). Pads are chromatic.
+/// MIDI note of pad 1 (C2 in Rusty's MIDI 60 = C4 naming; GM kick). Pads are chromatic.
 pub const DRUM_FIRST_NOTE: u8 = 36;
 
 /// Where a pad's or sampler's audio comes from.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SampleRef {
     /// An audio file on disk, decoded off the audio thread.

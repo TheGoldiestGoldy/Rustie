@@ -3,6 +3,7 @@
 pub mod arrangement_schedule;
 pub mod audio_file;
 pub mod driver;
+pub mod drum_rack;
 pub mod drum_synth;
 pub mod effects;
 pub mod engine;
@@ -12,6 +13,7 @@ pub mod live_plugin;
 pub mod lnf1;
 pub mod monitor;
 pub mod realtime;
+pub mod sampler;
 pub mod session;
 
 pub use arrangement_schedule::{
@@ -20,6 +22,9 @@ pub use arrangement_schedule::{
 pub use audio_file::{AudioLoadError, decode_to_source};
 pub use daw_core::time::{MusicalTime, TempoMap};
 pub use driver::{AudioDriver, DriverConfig, DriverError, DriverInfo};
+pub use drum_rack::{
+    DrumPadParams, DrumRackHandle, DrumRackInstrument, DrumRackParams, DrumRackShared,
+};
 pub use engine::{
     Controller, EngineCommand, EngineTelemetry, NodePeaks, QueueError, RenderEngine,
     ScheduledCommand, create_engine,
@@ -36,3 +41,4 @@ pub use lnf1::{
     LNF1_INSTRUMENT_BANK, Lnf1Instrument, Lnf1Page, Lnf1ParamHandle, Lnf1ParamId, Lnf1ParamSpec,
     Lnf1ParamStore, Lnf1Params, PARAM_SPECS,
 };
+pub use sampler::{SamplerHandle, SamplerInstrument, SamplerParams, SamplerShared};

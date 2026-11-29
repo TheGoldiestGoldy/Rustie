@@ -7,6 +7,7 @@ pub mod drum_rack;
 pub mod instruments;
 pub mod model;
 pub mod plugin_state;
+pub mod sampler;
 pub mod scales;
 pub mod session;
 pub mod time;
@@ -27,5 +28,6 @@ pub use model::{
 pub use plugin_state::{
     FORMAT_CLAP, FORMAT_VST3, MAX_PLUGIN_STATE_BYTES, PLUGIN_STATE_VERSION, PluginStateBlob,
 };
+pub use sampler::SamplerState;
 pub use scales::{PitchClass, ScaleDefinition, ScaleMode};
 pub use time::{MusicalTime, PPQ, Tempo, TempoMap, TimeError, TimeSignature};
