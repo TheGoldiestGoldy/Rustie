@@ -75,6 +75,7 @@ impl Studio {
         let mut import: Option<PathBuf> = None;
         let mut add_folder = false;
         let mut add_instrument: Option<InstrumentPreset> = None;
+        let mut add_native: Option<(daw_engine::NativeKind, usize)> = None;
         let mut rescan_soundfonts = false;
         let mut add_fx = None;
         let mut refresh = false;
@@ -187,6 +188,10 @@ impl Studio {
                         // wider minimum than the sidebar's allocated viewport.
                         ui.set_max_width(ui.available_width());
                         if show_instruments {
+                            // Rusty built-in instruments: always available, no files needed.
+                            eg_group_row(ui, "built-in instruments", Some(daw_engine::NativeKind::ALL.len()));
+                            self.native_instrument_browser(ui, &query, &mut add_native);
+                            ui.add_space(10.0);
                             eg_group_row(ui, "instruments", None);
                             self.instrument_rack_browser(
                                 ui,
@@ -298,6 +303,9 @@ impl Studio {
         }
         if refresh { self.refresh_library(); }
         if rescan_soundfonts { self.rescan_soundfonts(); }
+        if let Some((kind, preset)) = add_native {
+            self.assign_native_device(kind, preset);
+        }
         if let Some(preset) = add_instrument {
             self.assign_preset_to_selected_or_new(preset);
         }

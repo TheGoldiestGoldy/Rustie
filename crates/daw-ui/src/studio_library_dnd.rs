@@ -6,6 +6,8 @@
 #[derive(Clone, Debug, PartialEq)]
 enum LibraryItem {
     Instrument(InstrumentPreset),
+    /// A Rusty built-in instrument and the factory preset to start from.
+    Native(daw_engine::NativeKind, usize),
     Effect(BuiltinEffectKind),
     Plugin(PathBuf),
     Sample(PathBuf),
@@ -16,6 +18,9 @@ impl LibraryItem {
         let file = |path: &PathBuf| path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         match self {
             Self::Instrument(preset) => preset.name.to_string(),
+            Self::Native(kind, preset) => {
+                format!("{} {}", kind.code(), kind.presets().get(*preset).map_or("", |p| p.name))
+            }
             Self::Effect(kind) => kind.label().to_string(),
             Self::Plugin(path) | Self::Sample(path) => file(path),
         }
@@ -26,8 +31,8 @@ impl LibraryItem {
 /// creates a fitting new track.
 fn library_item_accepts(item: &LibraryItem, kind: Option<TrackKind>) -> bool {
     match (item, kind) {
-        (LibraryItem::Instrument(_), Some(TrackKind::Midi) | None) => true,
-        (LibraryItem::Instrument(_), _) => false,
+        (LibraryItem::Instrument(_) | LibraryItem::Native(..), Some(TrackKind::Midi) | None) => true,
+        (LibraryItem::Instrument(_) | LibraryItem::Native(..), _) => false,
         (LibraryItem::Effect(_) | LibraryItem::Plugin(_), Some(_)) => true,
         (LibraryItem::Effect(_) | LibraryItem::Plugin(_), None) => false,
         (LibraryItem::Sample(_), Some(TrackKind::Audio) | None) => true,
@@ -83,7 +88,9 @@ impl Studio {
         }
         if !library_item_accepts(&item, kind) {
             self.status = match item {
-                LibraryItem::Instrument(_) => "Instruments go on MIDI tracks".into(),
+                LibraryItem::Instrument(_) | LibraryItem::Native(..) => {
+                    "Instruments go on MIDI tracks".into()
+                }
                 LibraryItem::Sample(_) => "Audio files go on Audio tracks".into(),
                 _ => "Drop effects onto a track, the FX chain or a mixer strip".into(),
             };
@@ -100,6 +107,12 @@ impl Studio {
                     self.selected_track = None;
                 }
                 self.assign_preset_to_selected_or_new(preset);
+            }
+            LibraryItem::Native(kind, preset) => {
+                if target.is_none() {
+                    self.selected_track = None;
+                }
+                self.assign_native_device(kind, preset);
             }
             LibraryItem::Effect(kind) => {
                 self.add_builtin_effect(kind);
