@@ -203,6 +203,11 @@ pub struct Studio {
     snap: bool,
     /// Arrangement grid spacing used by snapping and keyboard moves.
     grid: ArrangeGrid,
+    /// Tracks selected by modifier clicks or a rubber band, besides
+    /// `selected_track` (the focused one).
+    selected_tracks: Vec<u64>,
+    /// Track move or rubber band in progress on the Arrangement.
+    arrange_gesture: Option<ArrangeGesture>,
     clip_drag_preview: Option<(u64, f32)>,
     clip_drag_origin_x: Option<f32>,
     clip_resize_drag: Option<ClipTrimEdge>,
@@ -554,6 +559,8 @@ impl Studio {
             zoom: 56.0,
             snap: true,
             grid: ArrangeGrid::Sixteenth,
+            selected_tracks: Vec::new(),
+            arrange_gesture: None,
             clip_drag_preview: None,
             clip_drag_origin_x: None,
             clip_resize_drag: None,
@@ -2075,7 +2082,9 @@ impl eframe::App for Studio {
                     self.nudge_selected_clips(if key_left { -1 } else { 1 }, shift)
                 } else if key_up || key_down {
                     self.move_selected_clips_vertically(if key_up { -1 } else { 1 })
-                } else { false };
+                } else {
+                    false
+                };
                 if (key_left || key_right) && !moved_clip {
                     let beat_ticks = (self.bar_ticks() / 4).max(1);
                     let step = if shift { beat_ticks } else { self.bar_ticks() };

@@ -173,7 +173,117 @@ fn adjacent_compatible_track(tracks: &[Track], from: usize, direction: i64) -> O
     }
 }
 
+/// Insertion slot (0..=rows) for a dragged track, from the pointer height and
+/// each row's vertical span.
+fn track_insertion_index(rows: &[(u64, f32, f32)], pointer_y: f32) -> usize {
+    rows.iter().filter(|(_, top, bottom)| (top + bottom) * 0.5 < pointer_y).count()
+}
+
+/// Move the `moving` tracks (keeping their relative order) so they sit before
+/// the track that was at `insert_before` in the current order. Returns true
+/// when the order changed.
+fn reorder_tracks(tracks: &mut Vec<Track>, moving: &[u64], insert_before: usize) -> bool {
+    let before = tracks.iter().map(|track| track.id).collect::<Vec<_>>();
+    let insert_before = insert_before.min(tracks.len());
+    // Count moving tracks above the slot: removing them shifts the slot up.
+    let shift = tracks[..insert_before].iter().filter(|track| moving.contains(&track.id)).count();
+    let mut picked = Vec::new();
+    let mut index = 0;
+    while index < tracks.len() {
+        if moving.contains(&tracks[index].id) {
+            picked.push(tracks.remove(index));
+        } else {
+            index += 1;
+        }
+    }
+    let at = (insert_before - shift).min(tracks.len());
+    for (offset, track) in picked.into_iter().enumerate() {
+        tracks.insert(at + offset, track);
+    }
+    tracks.iter().map(|track| track.id).ne(before)
+}
+
+/// Tracks whose rows a rubber band from `y0` to `y1` touches, top to bottom.
+fn tracks_in_band(rows: &[(u64, f32, f32)], y0: f32, y1: f32) -> Vec<u64> {
+    let (low, high) = (y0.min(y1), y0.max(y1));
+    rows.iter().filter(|(_, top, bottom)| *bottom > low && *top < high)
+        .map(|(id, ..)| *id).collect()
+}
+
+/// Rubber-band or track-header drag in progress on the Arrangement.
+#[derive(Clone, Debug, PartialEq)]
+enum ArrangeGesture {
+    /// Selected tracks being dragged to a new position.
+    MoveTracks(Vec<u64>),
+    /// Selection box from this corner.
+    Band(Pos2),
+}
+
+/// A finished Arrangement gesture, applied after the frame's layout.
+enum GestureDone {
+    Move(Vec<u64>, usize),
+    Band(Vec<u64>, Vec<(u64, u64)>),
+}
+
 impl Studio {
+    /// Select tracks from a header click. Shift or Ctrl adds or removes one
+    /// track; a plain click selects only that track.
+    fn click_track_header(&mut self, id: u64, add: bool) {
+        if add {
+            if let Some(index) = self.selected_tracks.iter().position(|t| *t == id) {
+                self.selected_tracks.remove(index);
+            } else {
+                self.selected_tracks.push(id);
+            }
+        } else {
+            self.selected_tracks = vec![id];
+        }
+        self.selected_track = Some(id);
+    }
+
+    #[cfg(test)]
+    fn track_is_selected(&self, id: u64) -> bool {
+        self.selected_track == Some(id) || self.selected_tracks.contains(&id)
+    }
+
+    /// Finish a header drag: move the dragged tracks to `insert_before`.
+    fn finish_track_move(&mut self, moving: &[u64], insert_before: usize) {
+        if self.recorder.is_some() || self.midi_take.is_some() {
+            self.status = "Stop the current take before reordering tracks".into();
+            return;
+        }
+        if reorder_tracks(&mut self.project.tracks, moving, insert_before) {
+            self.dirty = true;
+            self.status = if moving.len() == 1 { "Moved track".into() }
+                else { format!("Moved {} tracks", moving.len()) };
+            self.restart_for_edit();
+        }
+    }
+
+    /// Finish a rubber band: select the tracks it touched and the clips
+    /// inside it.
+    fn finish_band_selection(&mut self, tracks: Vec<u64>, clips: Vec<(u64, u64)>, add: bool) {
+        if !add {
+            self.selected_tracks.clear();
+            self.clear_arrangement_selection();
+        }
+        for id in &tracks {
+            if !self.selected_tracks.contains(id) {
+                self.selected_tracks.push(*id);
+            }
+        }
+        if let Some(first) = tracks.first() {
+            self.selected_track = Some(*first);
+        }
+        for (track, clip) in clips {
+            self.select_arrangement_clip(track, clip, false, true);
+        }
+        if !tracks.is_empty() {
+            self.status = format!("{} track{} selected", self.selected_tracks.len(),
+                if self.selected_tracks.len() == 1 { "" } else { "s" });
+        }
+    }
+
     /// Arrow-key clip move: one grid step (or one bar with Shift), landing on
     /// the grid when snapping is on. Returns false when nothing is selected.
     fn nudge_selected_clips(&mut self, direction: i64, by_bar: bool) -> bool {
@@ -505,5 +615,58 @@ mod editing_tests {
         studio.move_selected_clips_vertically(1);
         let now = studio.project.tracks.iter().position(|t| t.clips.iter().any(|c| c.id == clip));
         assert_eq!(now, Some(expected.unwrap_or(from)));
+    }
+
+    fn ids(tracks: &[Track]) -> Vec<u64> {
+        tracks.iter().map(|track| track.id).collect()
+    }
+
+    #[test]
+    fn dragging_tracks_reorders_them_and_keeps_a_block_together() {
+        let make = || (1..=5).map(|id| Track::new(id, format!("T{id}"), TrackKind::Midi))
+            .collect::<Vec<_>>();
+        let mut tracks = make();
+        assert!(reorder_tracks(&mut tracks, &[1], 3));
+        assert_eq!(ids(&tracks), vec![2, 3, 1, 4, 5], "down: lands before the old 4th row");
+        let mut tracks = make();
+        assert!(reorder_tracks(&mut tracks, &[5], 0));
+        assert_eq!(ids(&tracks), vec![5, 1, 2, 3, 4], "to the top");
+        let mut tracks = make();
+        assert!(reorder_tracks(&mut tracks, &[2, 4], 5));
+        assert_eq!(ids(&tracks), vec![1, 3, 5, 2, 4], "a multi-selection moves as a block");
+        let mut tracks = make();
+        assert!(!reorder_tracks(&mut tracks, &[3], 3), "dropping in place changes nothing");
+        assert!(!reorder_tracks(&mut tracks, &[3], 2));
+        assert_eq!(ids(&tracks), vec![1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn insertion_index_and_rubber_band_follow_row_geometry() {
+        let rows = [(1, 0.0, 100.0), (2, 100.0, 200.0), (3, 200.0, 260.0)];
+        assert_eq!(track_insertion_index(&rows, -5.0), 0);
+        assert_eq!(track_insertion_index(&rows, 60.0), 1);
+        assert_eq!(track_insertion_index(&rows, 149.0), 1);
+        assert_eq!(track_insertion_index(&rows, 151.0), 2);
+        assert_eq!(track_insertion_index(&rows, 999.0), 3);
+        assert_eq!(tracks_in_band(&rows, 150.0, 90.0), vec![1, 2], "either drag direction");
+        assert_eq!(tracks_in_band(&rows, -50.0, 900.0), vec![1, 2, 3], "select all");
+        assert!(tracks_in_band(&rows, 300.0, 400.0).is_empty());
+    }
+
+    #[test]
+    fn header_clicks_and_band_selection_build_a_track_selection() {
+        let creation = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut studio = Studio::new(&creation, None);
+        let all = ids(&studio.project.tracks);
+        studio.click_track_header(all[0], false);
+        studio.click_track_header(all[1], true);
+        assert_eq!(studio.selected_tracks, vec![all[0], all[1]]);
+        studio.click_track_header(all[0], true);
+        assert_eq!(studio.selected_tracks, vec![all[1]], "modifier click toggles");
+        studio.finish_band_selection(all.clone(), Vec::new(), false);
+        assert!(all.iter().all(|id| studio.track_is_selected(*id)));
+        let last = *all.last().unwrap();
+        studio.finish_track_move(&[last], 0);
+        assert_eq!(studio.project.tracks[0].id, last);
     }
 }
