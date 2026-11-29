@@ -279,6 +279,7 @@ fn session_scene_queue_saturation_replacement_cancel_and_midi_without_ui_callbac
             start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(PPQ / 4),
             scale_override: None,
+            groove: None,
             kind: ClipKind::Midi(MidiClip {
                 notes: vec![MidiNote {
                     pitch: 69,
@@ -375,6 +376,7 @@ fn session_audio_loop_reanchors_at_absolute_ticks_across_tempo_change() {
             fade_out_ms: 0,
         }),
         scale_override: None,
+        groove: None,
     };
     let mut node = NodeSpec::audio(
         10,
@@ -642,4 +644,60 @@ fn compressor_loop_wrap_and_automation_ramps_are_allocation_free() {
     let reduction = telemetry.node_gain_reduction.peak_of(1).unwrap();
     assert!(reduction > 1.0, "compressor meter published {reduction} dB");
     assert!(engine.project_frame() >= 1_000 && engine.project_frame() < 3_000);
+}
+
+#[test]
+fn swung_session_midi_loops_without_allocating() {
+    use daw_core::{
+        Clip, ClipKind, GrooveGrid, GroovePlan, MidiClip, MidiNote, MusicalTime, PPQ, TempoMap,
+    };
+    use daw_engine::session::{SessionClock, SessionVoice};
+    use std::sync::Arc;
+
+    let rate = 48_000;
+    let map = TempoMap::default();
+    let clock = Arc::new(SessionClock::new(&map, rate).unwrap());
+    let notes = (0..8)
+        .map(|i| MidiNote {
+            pitch: 42 + (i % 2) as u8,
+            start: MusicalTime::from_ticks(i * PPQ / 4),
+            duration: MusicalTime::from_ticks(PPQ / 4),
+            velocity: 100,
+            muted: false,
+        })
+        .collect();
+    let clip = Clip {
+        id: 5,
+        start: MusicalTime::ZERO,
+        duration: MusicalTime::from_ticks(2 * PPQ),
+        kind: ClipKind::Midi(MidiClip { notes }),
+        scale_override: None,
+        groove: None,
+    };
+    // Swung times are computed here, before the render thread runs.
+    let plan = GroovePlan::swing(62.0, GrooveGrid::Sixteenth);
+    let mut node = NodeSpec::midi(5);
+    node.session = Some(SessionVoice::new_grooved(
+        clock,
+        0,
+        &clip,
+        Some(0),
+        plan.as_ref(),
+        &map,
+    ));
+    let mut builder = GraphBuilder::new(rate);
+    builder
+        .add_node(node)
+        .add_node(NodeSpec::master(99))
+        .route(5, 99, 1.0);
+    let (mut ui, mut engine) = create_engine(builder.build().unwrap());
+    ui.immediate(EngineCommand::Play).unwrap();
+    let mut block = vec![0.0; 2 * 512];
+    let mut heard = false;
+    // Several clip loops, crossing the wrap many times.
+    for _ in 0..600 {
+        assert_no_alloc(|| engine.process_interleaved(&mut block, 2));
+        heard |= block.iter().any(|x| x.abs() > 0.001);
+    }
+    assert!(heard);
 }

@@ -183,6 +183,7 @@ mod history_tests {
                 start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ),
             }]}),
             scale_override: None,
+            groove: None,
         });
         project.tracks.push(track);
         let mut history = ProjectHistory::new(&project);

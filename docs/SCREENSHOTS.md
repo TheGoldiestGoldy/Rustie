@@ -2,6 +2,12 @@
 
 These are captures of compiled native Rusty windows. No generated concept art is presented as working UI. Images demonstrate appearance and visible state, not audio quality, measured latency or interaction correctness.
 
+## 29 November: Groove and swing
+
+Debug build under Xvfb at 1540x940 with no audio device. A two-track fixture project at 96 BPM with the project SWING at 60% on the 1/16 grid (second row of the top bar). The HATS clip is open in the piano roll; ember ghost outlines mark where each off-beat hat plays, to the right of its stored position. The GROOVE picker reads PROJECT and shows the swing it follows, with COMMIT GROOVE next to it.
+
+![Top-bar SWING knob at 60% and piano-roll ghost markers on swung hats](screenshots/ember-grid-swing.png)
+
 ## 29 November: DRUM RACK and SAMPLER
 
 Debug build under Xvfb at 1540x940 with no audio device, so no pad LEDs are lit. The DEVICE tab shows the factory kit on the rack (Closed Hat selected; hats in choke group 1), and a SAMPLER opened from a Library sample with the loop on.

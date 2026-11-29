@@ -83,6 +83,9 @@ impl Studio {
         let mut changed_scale = false;
         let mut action: Option<PianoEdit> = None;
         let notes = midi.notes.clone();
+        // Where the groove plays each note, for ghost markers (stored
+        // positions stay editable).
+        let ghosts = self.groove_ghosts(clip);
         // A drum-rack track names its pad rows (notes 36..51) after the pads.
         let pad_labels = self.project.tracks.iter()
             .find(|track| track.all_clips().any(|candidate| candidate.id == clip.id))
@@ -147,6 +150,8 @@ impl Studio {
                         ui.selectable_value(&mut self.piano_note_length, grid, grid.label());
                     }
                 });
+            ui.add_space(EG_GRID);
+            self.clip_groove_section(ui, clip);
         });
 
         if changed_scale {
@@ -420,6 +425,21 @@ impl Studio {
                     }
                     if selected && !note.muted {
                         eg_crop_marks(&painter, preview_rect.expand(2.0), EG_EMBER);
+                    }
+                    if !dragging && let Some(Some((ghost_start, ghost_end))) = ghosts.get(index) {
+                        let gx = rect.left() + PIANO_KEY_W
+                            + *ghost_start as f32 / PPQ as f32 * px_beat;
+                        let gw = ((ghost_end - ghost_start) as f32 / PPQ as f32 * px_beat).max(6.0);
+                        if (gx - note_rect.left()).abs() >= 1.0 {
+                            let ghost = Rect::from_min_size(Pos2::new(gx, note_rect.top()),
+                                Vec2::new(gw, note_rect.height()));
+                            painter.rect_stroke(ghost, 2.0,
+                                Stroke::new(1.0_f32, EG_EMBER.gamma_multiply(0.75)),
+                                egui::StrokeKind::Inside);
+                            painter.line_segment([Pos2::new(gx + 0.5, ghost.top() - 1.0),
+                                Pos2::new(gx + 0.5, ghost.bottom() + 1.0)],
+                                Stroke::new(2.0_f32, EG_EMBER));
+                        }
                     }
                     if response.clicked() { self.piano_selected = Some(index); }
                     if response.secondary_clicked() { action = Some(PianoEdit::Delete(index)); }

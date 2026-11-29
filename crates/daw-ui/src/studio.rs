@@ -408,6 +408,7 @@ impl Studio {
             duration: MusicalTime::from_ticks(8 * PPQ),
             kind: ClipKind::Midi(MidiClip { notes }),
             scale_override: None,
+            groove: None,
         });
         project.tracks.push(track);
 
@@ -432,6 +433,7 @@ impl Studio {
             duration: MusicalTime::from_ticks(8 * PPQ),
             kind: ClipKind::Midi(MidiClip { notes: bass_notes }),
             scale_override: None,
+            groove: None,
         });
         project.tracks.push(bass);
 
@@ -460,6 +462,7 @@ impl Studio {
             duration: MusicalTime::from_ticks(8 * PPQ),
             kind: ClipKind::Midi(MidiClip { notes: chord_notes }),
             scale_override: None,
+            groove: None,
         });
         project.tracks.push(chords);
 
@@ -757,6 +760,7 @@ impl Studio {
                 fade_out_ms: 0,
             }),
             scale_override: None,
+            groove: None,
         };
         if self.view == View::Session {
             track
@@ -826,6 +830,7 @@ impl Studio {
             duration: MusicalTime::from_ticks(16 * PPQ),
             kind: ClipKind::Midi(MidiClip::default()),
             scale_override: None,
+            groove: None,
         };
         if self.view == View::Session {
             track
@@ -1000,11 +1005,14 @@ impl Studio {
                         {
                             let origin = (self.session_active.get(&track.id) == Some(&clip.id))
                                 .then_some(self.playhead_frame);
-                            let voice = daw_engine::session::SessionVoice::new(
+                            let groove = self.clip_groove_plan(clip);
+                            let voice = daw_engine::session::SessionVoice::new_grooved(
                                 clock.clone(),
                                 lane,
                                 clip,
                                 origin,
+                                groove.as_ref(),
+                                &self.project.tempo_map,
                             );
                             self.session_meters.insert(clip.id, voice.meter());
                             spec.session = Some(voice);
@@ -1230,28 +1238,26 @@ impl Studio {
                 let ClipKind::Midi(midi) = &clip.kind else {
                     continue;
                 };
-                for note in &midi.notes {
-                    if note.muted
-                        || note.pitch > 127
-                        || note.duration.ticks() <= 0
-                        || note.start.ticks() >= clip.duration.ticks()
-                    {
-                        continue;
-                    }
-                    let start = clip.start.ticks().saturating_add(note.start.ticks());
-                    let end = clip.start.ticks().saturating_add(
-                        note.start
-                            .ticks()
-                            .saturating_add(note.duration.ticks())
-                            .min(clip.duration.ticks()),
-                    );
-                    let frame = |ticks| {
+                // Groove is applied here, non-destructively, on the song grid.
+                let groove = self.clip_groove_plan(clip);
+                let notes = daw_core::groove_clip_notes(
+                    &midi.notes,
+                    clip.duration.ticks(),
+                    clip.start.ticks(),
+                    groove.as_ref(),
+                    &self.project.tempo_map,
+                );
+                for note in notes {
+                    let frame = |ticks: i64| {
                         self.project
                             .tempo_map
-                            .sample_frame_at(MusicalTime::from_ticks(ticks), self.sample_rate)
+                            .sample_frame_at(
+                                MusicalTime::from_ticks(clip.start.ticks().saturating_add(ticks)),
+                                self.sample_rate,
+                            )
                             .ok()
                     };
-                    if let (Some(on), Some(off)) = (frame(start), frame(end)) {
+                    if let (Some(on), Some(off)) = (frame(note.start), frame(note.end)) {
                         events.push((
                             on,
                             EngineCommand::NoteOn {
@@ -2457,6 +2463,7 @@ include!("studio_meters.rs");
 include!("studio_automation.rs");
 include!("studio_editing.rs");
 include!("studio_library_dnd.rs");
+include!("studio_groove.rs");
 
 #[cfg(test)]
 mod sample_rate_selection_tests {

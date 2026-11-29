@@ -566,6 +566,7 @@ mod editing_tests {
                 gain: 1.0, fade_in_ms: 0, fade_out_ms: 0,
             }),
             scale_override: None,
+            groove: None,
         });
         let frame = |studio: &mut Studio, events: Vec<Event>| {
             let mut top = 0.0;

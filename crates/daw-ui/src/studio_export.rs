@@ -176,6 +176,7 @@ mod export_tests {
                 fade_out_ms: 0,
             }),
             scale_override: None,
+            groove: None,
         });
         studio.project.tracks.push(take);
         studio.project.tracks.push(Track::new(group_id, "Vocals bus", TrackKind::Group));
