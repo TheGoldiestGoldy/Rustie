@@ -318,13 +318,13 @@ pub struct BuiltinInstrument {
     /// DRUM RACK pads. Only set when `bank` is `DRUM_RACK_BANK`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drum_rack: Option<crate::drum_rack::DrumRackState>,
+    /// SAMPLER settings. Only set when `bank` is `SAMPLER_BANK`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampler: Option<crate::sampler::SamplerState>,
     /// Normalized 0..=1 parameters of a Rusty native device (PNO-1, EPN-1,
     /// SYN-1, FM-1). `preset` holds the factory preset name it started from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_params: Option<Vec<f32>>,
-    /// SAMPLER settings. Only set when `bank` is `SAMPLER_BANK`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sampler: Option<crate::sampler::SamplerState>,
 }
 
 impl BuiltinInstrument {
@@ -334,8 +334,8 @@ impl BuiltinInstrument {
             preset: preset.into(),
             lnf1_params: None,
             drum_rack: None,
-            native_params: None,
             sampler: None,
+            native_params: None,
         }
     }
 
@@ -357,15 +357,6 @@ impl BuiltinInstrument {
         }
     }
 
-    /// A Rusty native device (PNO-1, EPN-1, SYN-1 or FM-1) with its
-    /// parameters, starting from the named factory preset.
-    pub fn native(bank: impl Into<String>, preset: impl Into<String>, params: Vec<f32>) -> Self {
-        Self {
-            native_params: Some(params),
-            ..Self::new(bank, preset)
-        }
-    }
-
     /// A native SAMPLER assignment.
     pub fn sampler(state: crate::sampler::SamplerState) -> Self {
         Self {
@@ -374,6 +365,15 @@ impl BuiltinInstrument {
                 crate::drum_rack::SAMPLER_BANK,
                 crate::drum_rack::SAMPLER_BANK,
             )
+        }
+    }
+
+    /// A Rusty native device (PNO-1, EPN-1, SYN-1 or FM-1) with its
+    /// parameters, starting from the named factory preset.
+    pub fn native(bank: impl Into<String>, preset: impl Into<String>, params: Vec<f32>) -> Self {
+        Self {
+            native_params: Some(params),
+            ..Self::new(bank, preset)
         }
     }
 

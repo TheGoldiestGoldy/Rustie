@@ -56,24 +56,6 @@ impl InstrumentSources<'_> {
                         )),
                     })
                 }
-                // PNO-1, EPN-1, SYN-1 and FM-1 (studio_native_devices.rs).
-                bank if daw_engine::NativeKind::from_bank(bank).is_some() => {
-                    let kind = daw_engine::NativeKind::from_bank(bank)?;
-                    let values = native_values_for(instrument, kind);
-                    let handle = self
-                        .native_handles
-                        .entry(track_id)
-                        .or_insert_with(|| NativeParamStore::new(&values))
-                        .clone();
-                    handle.set_values(&values);
-                    Some(Source::SoundFont {
-                        instrument: daw_engine::build_native_instrument(
-                            kind,
-                            self.sample_rate,
-                            handle,
-                        ),
-                    })
-                }
                 daw_core::DRUM_RACK_BANK => {
                     let fallback = daw_core::DrumRackState::default();
                     let state = instrument.drum_rack.as_ref().unwrap_or(&fallback);
@@ -121,6 +103,24 @@ impl InstrumentSources<'_> {
                             sample,
                             handle,
                         )),
+                    })
+                }
+                // PNO-1, EPN-1, SYN-1 and FM-1 (studio_native_devices.rs).
+                bank if daw_engine::NativeKind::from_bank(bank).is_some() => {
+                    let kind = daw_engine::NativeKind::from_bank(bank)?;
+                    let values = native_values_for(instrument, kind);
+                    let handle = self
+                        .native_handles
+                        .entry(track_id)
+                        .or_insert_with(|| NativeParamStore::new(&values))
+                        .clone();
+                    handle.set_values(&values);
+                    Some(Source::SoundFont {
+                        instrument: daw_engine::build_native_instrument(
+                            kind,
+                            self.sample_rate,
+                            handle,
+                        ),
                     })
                 }
                 // A device registered in daw-core without a source yet keeps

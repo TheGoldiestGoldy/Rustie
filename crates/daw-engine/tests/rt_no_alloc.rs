@@ -647,40 +647,6 @@ fn compressor_loop_wrap_and_automation_ramps_are_allocation_free() {
 }
 
 #[test]
-fn native_devices_render_play_and_take_parameter_updates_without_allocating() {
-    use daw_engine::{NativeKind, NativeParamStore, build_native_instrument};
-    for kind in NativeKind::ALL {
-        let values = kind.default_values();
-        let store = NativeParamStore::new(&values);
-        // Construction decodes sample tables and may allocate; render may not.
-        let mut device = build_native_instrument(kind, 48_000, store.clone());
-        let mut changed = values.clone();
-        changed[0] = 1.0 - changed[0];
-        let mut left = [0.0_f32; 1];
-        let mut right = [0.0_f32; 1];
-        let mut peak = 0.0_f32;
-        assert_no_alloc(|| {
-            device.note_on(60, 110);
-            device.note_on(67, 90);
-            device.control_change(64, 127);
-            device.pitch_bend(10_000);
-            for frame in 0..9_600 {
-                if frame == 4_000 {
-                    store.set_values(&changed);
-                    device.note_off(60);
-                    device.program_change(1);
-                    device.control_change(64, 0);
-                }
-                device.render(&mut left, &mut right);
-                peak = peak.max(left[0].abs()).max(right[0].abs());
-            }
-            device.all_notes_off();
-        });
-        assert!(peak > 0.0001, "{kind:?} stayed silent");
-    }
-}
-
-#[test]
 fn sidechain_keyed_compressor_renders_and_meters_without_allocations() {
     use daw_core::SidechainConfig;
     use daw_core::model::{BuiltinEffect, BuiltinEffectKind};
@@ -792,4 +758,38 @@ fn swung_session_midi_loops_without_allocating() {
         heard |= block.iter().any(|x| x.abs() > 0.001);
     }
     assert!(heard);
+}
+
+#[test]
+fn native_devices_render_play_and_take_parameter_updates_without_allocating() {
+    use daw_engine::{NativeKind, NativeParamStore, build_native_instrument};
+    for kind in NativeKind::ALL {
+        let values = kind.default_values();
+        let store = NativeParamStore::new(&values);
+        // Construction decodes sample tables and may allocate; render may not.
+        let mut device = build_native_instrument(kind, 48_000, store.clone());
+        let mut changed = values.clone();
+        changed[0] = 1.0 - changed[0];
+        let mut left = [0.0_f32; 1];
+        let mut right = [0.0_f32; 1];
+        let mut peak = 0.0_f32;
+        assert_no_alloc(|| {
+            device.note_on(60, 110);
+            device.note_on(67, 90);
+            device.control_change(64, 127);
+            device.pitch_bend(10_000);
+            for frame in 0..9_600 {
+                if frame == 4_000 {
+                    store.set_values(&changed);
+                    device.note_off(60);
+                    device.program_change(1);
+                    device.control_change(64, 0);
+                }
+                device.render(&mut left, &mut right);
+                peak = peak.max(left[0].abs()).max(right[0].abs());
+            }
+            device.all_notes_off();
+        });
+        assert!(peak > 0.0001, "{kind:?} stayed silent");
+    }
 }
