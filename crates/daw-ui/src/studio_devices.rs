@@ -818,7 +818,10 @@ fn eg_device_knob(
     let span = (max - min).max(f32::EPSILON);
     let mut changed = false;
     ui.push_id(id_salt, |ui| {
-        ui.vertical_centered(|ui| {
+        // A fixed-width column: a centred layout would otherwise claim the
+        // whole row and push the next knob (and a resizable window) outward.
+        ui.allocate_ui_with_layout(Vec2::new(58.0, 84.0),
+            egui::Layout::top_down(egui::Align::Center), |ui| {
             ui.set_width(58.0);
             let mut normal = ((*value - min) / span).clamp(0.0, 1.0);
             let response = eg_knob(ui, &mut normal, 38.0, false).on_hover_text(hover);
