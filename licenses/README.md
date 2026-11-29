@@ -8,3 +8,4 @@ Unmodified SPDX licence texts (from the SPDX License List, via the `spdx-license
 | `MIT.txt` | MIT |
 | `MPL-2.0.txt` | MPL-2.0 (Symphonia decoders) |
 | `CC0-1.0.txt` | CC0-1.0 |
+| `Unlicense.txt` | Unlicense (midly, the MIDI file reader and writer) |

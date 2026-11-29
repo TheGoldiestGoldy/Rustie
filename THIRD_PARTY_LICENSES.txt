@@ -29,7 +29,7 @@ IBM Plex Mono Regular and Medium
   Text: [23b0a9d0c6d3]
 
 
-PART 2. RUST CRATES (283)
+PART 2. RUST CRATES (284)
 ------------------------
 
 ab_glyph 0.2.32
@@ -788,6 +788,11 @@ midir 0.11.1
   Licence: MIT
   Repository: https://github.com/Boddlnagg/midir
   LICENSE: [6fe6f623b1fa]
+
+midly 0.5.3
+  Licence: Unlicense
+  Repository: https://github.com/negamartin/midly
+  Unlicense (canonical SPDX text; the crate ships no licence file): [b5065838cbac]
 
 miniz_oxide 0.8.9
   Licence: MIT OR Zlib OR Apache-2.0
@@ -1669,7 +1674,7 @@ zvariant_utils 4.2.0
   LICENSE: [23f18e03dc49]
 
 
-PART 3. LICENCE AND NOTICE TEXTS (166 unique)
+PART 3. LICENCE AND NOTICE TEXTS (167 unique)
 ----------------------------------------
 
 ========================================================================
@@ -7538,6 +7543,35 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+
+========================================================================
+[b5065838cbac] first used by: midly Unlicense
+========================================================================
+
+This is free and unencumbered software released into the public domain.
+
+Anyone is free to copy, modify, publish, use, compile, sell, or
+distribute this software, either in source code form or as a compiled
+binary, for any purpose, commercial or non-commercial, and by any
+means.
+
+In jurisdictions that recognize copyright laws, the author or authors
+of this software dedicate any and all copyright interest in the
+software to the public domain. We make this dedication for the benefit
+of the public at large and to the detriment of our heirs and
+successors. We intend this dedication to be an overt act of
+relinquishment in perpetuity of all present and future rights to this
+software under copyright law.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES OR
+OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+OTHER DEALINGS IN THE SOFTWARE.
+
+For more information, please refer to <https://unlicense.org/>
 
 ========================================================================
 [4108245a1f2d] first used by: miniz_oxide LICENSE

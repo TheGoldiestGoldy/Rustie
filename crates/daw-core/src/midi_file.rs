@@ -1,0 +1,565 @@
+//! Standard MIDI File import and export (via the Unlicense `midly` crate).
+//!
+//! Import turns every (track, channel) pair that carries notes or controller
+//! data into one [`ImportedMidiTrack`] with notes, CC, pitch-bend and channel
+//! pressure lanes, rescaled to Rusty's PPQ. Export writes a Type 1 file at PPQ
+//! 960 with a conductor track (tempo and time signature) and one track per
+//! Rusty MIDI track.
+
+use std::collections::BTreeMap;
+
+use midly::num::{u4, u7, u14, u15, u24, u28};
+use midly::{
+    Format, Header, MetaMessage, MidiMessage, PitchBend, Smf, Timing, TrackEvent, TrackEventKind,
+};
+
+use crate::controllers::{
+    ControllerLane, ControllerTarget, DEFAULT_PITCH_BEND_RANGE, clip_controller_events,
+    pitch_bend_range_rpn,
+};
+use crate::model::{MidiClip, MidiNote};
+use crate::time::{MusicalTime, PPQ};
+
+/// General MIDI percussion channel (channel 10, zero based 9).
+pub const GM_DRUM_CHANNEL: u8 = 9;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportedMidiTrack {
+    pub name: String,
+    /// Zero-based MIDI channel.
+    pub channel: u8,
+    pub program: Option<u8>,
+    /// Bend range found in an RPN 0 message, if the file sets one.
+    pub pitch_bend_range: Option<u8>,
+    pub clip: MidiClip,
+    /// Clip-relative end of the last event, in Rusty ticks.
+    pub length_ticks: i64,
+}
+
+impl ImportedMidiTrack {
+    pub fn is_drums(&self) -> bool {
+        self.channel == GM_DRUM_CHANNEL
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportedMidi {
+    /// First tempo in the file (120 BPM when it has none).
+    pub bpm: f64,
+    /// First time signature, `(numerator, denominator)`.
+    pub time_signature: Option<(u8, u8)>,
+    pub tracks: Vec<ImportedMidiTrack>,
+}
+
+/// Controllers that configure the synth rather than perform: RPN/NRPN and
+/// data entry, bank select and channel-mode messages. They are not lanes.
+fn is_setup_controller(cc: u8) -> bool {
+    matches!(cc, 0 | 6 | 32 | 38 | 96..=101 | 120..=127)
+}
+
+/// What one (track, channel) yields: name, program, bend range, clip, length.
+type Finished = (Option<String>, Option<u8>, Option<u8>, MidiClip, i64);
+
+#[derive(Default)]
+struct Builder {
+    name: Option<String>,
+    program: Option<u8>,
+    notes: Vec<MidiNote>,
+    held: BTreeMap<u8, Vec<(i64, u8)>>,
+    lanes: BTreeMap<ControllerTarget, ControllerLane>,
+    rpn: (u8, u8),
+    bend_range: Option<u8>,
+    last_tick: i64,
+}
+
+impl Builder {
+    fn close(&mut self, key: u8, tick: i64) {
+        if let Some(stack) = self.held.get_mut(&key)
+            && !stack.is_empty()
+        {
+            // First in, first out: overlapping same-pitch notes end in order.
+            let (start, velocity) = stack.remove(0);
+            self.notes.push(MidiNote {
+                pitch: key,
+                start: MusicalTime::from_ticks(start),
+                duration: MusicalTime::from_ticks((tick - start).max(1)),
+                velocity: velocity.clamp(1, 127),
+                muted: false,
+            });
+        }
+    }
+
+    fn controller(&mut self, target: ControllerTarget, tick: i64, raw: u16) {
+        let lane = self
+            .lanes
+            .entry(target)
+            .or_insert_with(|| ControllerLane::new(target));
+        let value = target.from_raw(raw);
+        if lane.points.last().is_some_and(|p| p.value == value) {
+            return;
+        }
+        lane.set_point(tick, value, true);
+    }
+
+    fn finish(mut self, end: i64) -> Option<Finished> {
+        let keys: Vec<u8> = self.held.keys().copied().collect();
+        for key in keys {
+            while self.held.get(&key).is_some_and(|s| !s.is_empty()) {
+                self.close(key, end.max(self.last_tick));
+            }
+        }
+        if self.notes.is_empty() && self.lanes.is_empty() {
+            return None;
+        }
+        self.notes.sort_by_key(|n| (n.start.ticks(), n.pitch));
+        let length = self
+            .notes
+            .iter()
+            .map(|n| n.start.ticks() + n.duration.ticks())
+            .max()
+            .unwrap_or(0)
+            .max(self.last_tick);
+        let clip = MidiClip {
+            notes: self.notes,
+            controllers: self.lanes.into_values().collect(),
+        };
+        Some((self.name, self.program, self.bend_range, clip, length))
+    }
+}
+
+fn text(bytes: &[u8]) -> Option<String> {
+    let name = String::from_utf8_lossy(bytes).trim().to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+/// Parse a .mid/.midi file.
+pub fn import_midi(bytes: &[u8]) -> Result<ImportedMidi, String> {
+    let smf = Smf::parse(bytes).map_err(|e| format!("Not a readable MIDI file: {e}"))?;
+    let mut bpm = None;
+    let mut time_signature = None;
+    // Ticks per second for SMPTE-timed files, converted through 120 BPM.
+    let scale: Box<dyn Fn(u64) -> i64> = match smf.header.timing {
+        Timing::Metrical(ppq) => {
+            let ppq = u64::from(ppq.as_int().max(1));
+            Box::new(move |t: u64| {
+                ((t as u128 * PPQ as u128 + ppq as u128 / 2) / ppq as u128) as i64
+            })
+        }
+        Timing::Timecode(fps, sub) => {
+            let per_second = f64::from(fps.as_f32()) * f64::from(sub.max(1));
+            Box::new(move |t: u64| (t as f64 / per_second * 2.0 * PPQ as f64).round() as i64)
+        }
+    };
+    let mut out = Vec::new();
+    for (index, track) in smf.tracks.iter().enumerate() {
+        let mut channels: BTreeMap<u8, Builder> = BTreeMap::new();
+        let mut track_name = None;
+        let mut raw_tick = 0_u64;
+        let mut end = 0_i64;
+        for event in track {
+            raw_tick += u64::from(event.delta.as_int());
+            let tick = scale(raw_tick);
+            end = tick;
+            match event.kind {
+                TrackEventKind::Meta(MetaMessage::Tempo(us)) => {
+                    if bpm.is_none() && us.as_int() > 0 {
+                        bpm = Some(60_000_000.0 / f64::from(us.as_int()));
+                    }
+                }
+                TrackEventKind::Meta(MetaMessage::TimeSignature(num, den, _, _)) => {
+                    if time_signature.is_none() && num > 0 && den < 8 {
+                        time_signature = Some((num, 1_u8 << den));
+                    }
+                }
+                TrackEventKind::Meta(MetaMessage::TrackName(name)) => {
+                    if track_name.is_none() {
+                        track_name = text(name);
+                    }
+                }
+                TrackEventKind::Midi { channel, message } => {
+                    let b = channels.entry(channel.as_int()).or_default();
+                    b.last_tick = b.last_tick.max(tick);
+                    match message {
+                        MidiMessage::NoteOn { key, vel } if vel.as_int() > 0 => {
+                            b.held
+                                .entry(key.as_int())
+                                .or_default()
+                                .push((tick, vel.as_int()));
+                        }
+                        MidiMessage::NoteOn { key, .. } | MidiMessage::NoteOff { key, .. } => {
+                            b.close(key.as_int(), tick);
+                        }
+                        MidiMessage::Controller { controller, value } => {
+                            let (cc, value) = (controller.as_int(), value.as_int());
+                            match cc {
+                                101 => b.rpn.0 = value,
+                                100 => b.rpn.1 = value,
+                                6 if b.rpn == (0, 0) => b.bend_range = Some(value.clamp(1, 48)),
+                                _ if is_setup_controller(cc) => {}
+                                _ => b.controller(ControllerTarget::Cc(cc), tick, u16::from(value)),
+                            }
+                        }
+                        MidiMessage::PitchBend { bend } => {
+                            b.controller(ControllerTarget::PitchBend, tick, bend.0.as_int());
+                        }
+                        MidiMessage::ChannelAftertouch { vel } => {
+                            b.controller(
+                                ControllerTarget::ChannelPressure,
+                                tick,
+                                u16::from(vel.as_int()),
+                            );
+                        }
+                        MidiMessage::ProgramChange { program } => {
+                            b.program.get_or_insert(program.as_int());
+                        }
+                        MidiMessage::Aftertouch { .. } => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        let several = channels.len() > 1;
+        for (channel, builder) in channels {
+            let Some((name, program, bend_range, clip, length)) = builder.finish(end) else {
+                continue;
+            };
+            let base = name.or_else(|| track_name.clone()).unwrap_or_else(|| {
+                if channel == GM_DRUM_CHANNEL {
+                    "Drums".into()
+                } else {
+                    format!("MIDI {}", index + 1)
+                }
+            });
+            let name = if several {
+                format!("{base} ch{}", channel + 1)
+            } else {
+                base
+            };
+            out.push(ImportedMidiTrack {
+                name,
+                channel,
+                program,
+                pitch_bend_range: bend_range,
+                clip,
+                length_ticks: length,
+            });
+        }
+    }
+    if out.is_empty() {
+        return Err("The MIDI file has no notes or controller data".into());
+    }
+    Ok(ImportedMidi {
+        bpm: bpm.unwrap_or(120.0),
+        time_signature,
+        tracks: out,
+    })
+}
+
+/// One Rusty track to write: its clips placed at absolute song ticks.
+pub struct ExportMidiTrack<'a> {
+    pub name: &'a str,
+    /// Zero-based MIDI channel.
+    pub channel: u8,
+    pub pitch_bend_range: u8,
+    /// `(clip start tick, clip length ticks, clip)`.
+    pub clips: Vec<(i64, i64, &'a MidiClip)>,
+}
+
+/// Messages at one tick sort note-off, controller, note-on.
+fn order(message: &MidiMessage) -> u8 {
+    match message {
+        MidiMessage::NoteOff { .. } => 0,
+        MidiMessage::NoteOn { .. } => 2,
+        _ => 1,
+    }
+}
+
+fn u7c(value: u16) -> u7 {
+    u7::new(value.min(127) as u8)
+}
+
+/// Write a Type 1 Standard MIDI File at PPQ 960. Muted notes and notes
+/// beyond a clip's end are left out, as in playback.
+pub fn export_midi(
+    bpm: f64,
+    time_signature: (u8, u8),
+    tracks: &[ExportMidiTrack<'_>],
+) -> Result<Vec<u8>, String> {
+    let mut smf = Smf::new(Header::new(
+        Format::Parallel,
+        Timing::Metrical(u15::new(PPQ as u16)),
+    ));
+    let tempo = (60_000_000.0 / bpm.clamp(10.0, 999.0)).round() as u32;
+    let den_pow = time_signature.1.max(1).trailing_zeros() as u8;
+    smf.tracks.push(vec![
+        TrackEvent {
+            delta: u28::new(0),
+            kind: TrackEventKind::Meta(MetaMessage::Tempo(u24::new(tempo))),
+        },
+        TrackEvent {
+            delta: u28::new(0),
+            kind: TrackEventKind::Meta(MetaMessage::TimeSignature(
+                time_signature.0.max(1),
+                den_pow,
+                24,
+                8,
+            )),
+        },
+        TrackEvent {
+            delta: u28::new(0),
+            kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+        },
+    ]);
+    for track in tracks {
+        let channel = u4::new(track.channel.min(15));
+        let mut timed: Vec<(i64, MidiMessage)> = Vec::new();
+        if track.pitch_bend_range != DEFAULT_PITCH_BEND_RANGE {
+            for (cc, value) in pitch_bend_range_rpn(track.pitch_bend_range) {
+                timed.push((
+                    0,
+                    MidiMessage::Controller {
+                        controller: u7::new(cc),
+                        value: u7::new(value),
+                    },
+                ));
+            }
+        }
+        for &(start, len, clip) in &track.clips {
+            let len = len.max(1);
+            for note in clip.notes.iter().filter(|n| !n.muted) {
+                let on = note.start.ticks();
+                if on < 0 || on >= len {
+                    continue;
+                }
+                let off = (on + note.duration.ticks().max(1)).min(len);
+                timed.push((
+                    start + on,
+                    MidiMessage::NoteOn {
+                        key: u7c(u16::from(note.pitch)),
+                        vel: u7c(u16::from(note.velocity.max(1))),
+                    },
+                ));
+                timed.push((
+                    start + off,
+                    MidiMessage::NoteOff {
+                        key: u7c(u16::from(note.pitch)),
+                        vel: u7::new(0),
+                    },
+                ));
+            }
+            for event in clip_controller_events(&clip.controllers, len, true) {
+                let message = match event.target {
+                    ControllerTarget::Cc(cc) => MidiMessage::Controller {
+                        controller: u7c(u16::from(cc)),
+                        value: u7c(event.raw),
+                    },
+                    ControllerTarget::PitchBend => MidiMessage::PitchBend {
+                        bend: PitchBend(u14::new(event.raw.min(16_383))),
+                    },
+                    ControllerTarget::ChannelPressure => MidiMessage::ChannelAftertouch {
+                        vel: u7c(event.raw),
+                    },
+                };
+                timed.push((start + event.tick, message));
+            }
+        }
+        timed.sort_by_key(|(tick, message)| (*tick, order(message)));
+        let mut events = vec![TrackEvent {
+            delta: u28::new(0),
+            kind: TrackEventKind::Meta(MetaMessage::TrackName(track.name.as_bytes())),
+        }];
+        let mut previous = 0_i64;
+        for (tick, message) in timed {
+            let tick = tick.max(0);
+            let delta = u32::try_from(tick - previous)
+                .ok()
+                .filter(|d| *d < 1 << 28)
+                .ok_or("A MIDI event is too far from the previous one")?;
+            previous = tick;
+            events.push(TrackEvent {
+                delta: u28::new(delta),
+                kind: TrackEventKind::Midi { channel, message },
+            });
+        }
+        events.push(TrackEvent {
+            delta: u28::new(0),
+            kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+        });
+        smf.tracks.push(events);
+    }
+    let mut bytes = Vec::new();
+    smf.write_std(&mut bytes)
+        .map_err(|e| format!("Could not encode the MIDI file: {e}"))?;
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn note(pitch: u8, start: i64, duration: i64, velocity: u8) -> MidiNote {
+        MidiNote {
+            pitch,
+            start: MusicalTime::from_ticks(start),
+            duration: MusicalTime::from_ticks(duration),
+            velocity,
+            muted: false,
+        }
+    }
+
+    #[test]
+    fn export_import_round_trip_keeps_notes_cc_bend_and_tempo() {
+        let mut clip = MidiClip::new(vec![
+            note(60, 0, PPQ, 100),
+            note(64, 0, PPQ, 70),
+            note(67, PPQ, PPQ / 2, 127),
+        ]);
+        let mut bend = ControllerLane::new(ControllerTarget::PitchBend);
+        bend.set_point(0, 0.5, false);
+        bend.set_point(PPQ, 1.0, false);
+        clip.controllers.push(bend.clone());
+        clip.controller_mut(ControllerTarget::Cc(1))
+            .set_point(PPQ / 2, 0.75, true);
+        let tracks = [ExportMidiTrack {
+            name: "Keys",
+            channel: 0,
+            pitch_bend_range: 12,
+            clips: vec![(4 * PPQ, 2 * PPQ, &clip)],
+        }];
+        let bytes = export_midi(97.0, (3, 4), &tracks).unwrap();
+        let imported = import_midi(&bytes).unwrap();
+        assert!((imported.bpm - 97.0).abs() < 0.01);
+        assert_eq!(imported.time_signature, Some((3, 4)));
+        assert_eq!(imported.tracks.len(), 1);
+        let track = &imported.tracks[0];
+        assert_eq!(track.name, "Keys");
+        assert_eq!(track.pitch_bend_range, Some(12));
+        // Exported at absolute song time: shift back by the clip start.
+        let notes: Vec<_> = track
+            .clip
+            .notes
+            .iter()
+            .map(|n| {
+                (
+                    n.pitch,
+                    n.start.ticks() - 4 * PPQ,
+                    n.duration.ticks(),
+                    n.velocity,
+                )
+            })
+            .collect();
+        assert_eq!(
+            notes,
+            vec![(60, 0, PPQ, 100), (64, 0, PPQ, 70), (67, PPQ, PPQ / 2, 127)]
+        );
+        let bend_in = track.clip.controller(ControllerTarget::PitchBend).unwrap();
+        for tick in [0, PPQ / 4, PPQ / 2, PPQ - 30] {
+            let want = ControllerTarget::PitchBend.to_raw(bend.value_at(tick).unwrap());
+            let got = ControllerTarget::PitchBend.to_raw(bend_in.value_at(tick + 4 * PPQ).unwrap());
+            assert!(want.abs_diff(got) <= 300, "tick {tick}: {want} vs {got}");
+        }
+        // The bend returns to centre at the clip end.
+        assert_eq!(
+            ControllerTarget::PitchBend.to_raw(bend_in.value_at(6 * PPQ).unwrap()),
+            8192
+        );
+        let modw = track.clip.controller(ControllerTarget::Cc(1)).unwrap();
+        assert_eq!(
+            ControllerTarget::Cc(1).to_raw(modw.value_at(5 * PPQ).unwrap()),
+            95
+        );
+    }
+
+    #[test]
+    fn format_0_drum_and_piano_split_by_channel_and_rescale_ppq() {
+        // Hand-built Type 0 file at PPQ 96: piano on ch1, kick on ch10.
+        let mut smf = Smf::new(Header::new(
+            Format::SingleTrack,
+            Timing::Metrical(u15::new(96)),
+        ));
+        let ev = |delta: u32, channel: u8, message| TrackEvent {
+            delta: u28::new(delta),
+            kind: TrackEventKind::Midi {
+                channel: u4::new(channel),
+                message,
+            },
+        };
+        smf.tracks.push(vec![
+            TrackEvent {
+                delta: u28::new(0),
+                kind: TrackEventKind::Meta(MetaMessage::Tempo(u24::new(500_000))),
+            },
+            ev(
+                0,
+                0,
+                MidiMessage::NoteOn {
+                    key: u7::new(60),
+                    vel: u7::new(90),
+                },
+            ),
+            ev(
+                0,
+                9,
+                MidiMessage::NoteOn {
+                    key: u7::new(36),
+                    vel: u7::new(120),
+                },
+            ),
+            ev(
+                24,
+                9,
+                MidiMessage::NoteOn {
+                    key: u7::new(36),
+                    vel: u7::new(0),
+                },
+            ),
+            ev(
+                72,
+                0,
+                MidiMessage::NoteOff {
+                    key: u7::new(60),
+                    vel: u7::new(0),
+                },
+            ),
+            ev(
+                0,
+                0,
+                MidiMessage::Controller {
+                    controller: u7::new(64),
+                    value: u7::new(127),
+                },
+            ),
+            ev(
+                0,
+                0,
+                MidiMessage::Controller {
+                    controller: u7::new(7),
+                    value: u7::new(100),
+                },
+            ),
+            TrackEvent {
+                delta: u28::new(0),
+                kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+            },
+        ]);
+        let mut bytes = Vec::new();
+        smf.write_std(&mut bytes).unwrap();
+        let imported = import_midi(&bytes).unwrap();
+        assert_eq!(imported.bpm, 120.0);
+        assert_eq!(imported.tracks.len(), 2);
+        let piano = &imported.tracks[0];
+        let drums = &imported.tracks[1];
+        assert_eq!(piano.channel, 0);
+        assert!(drums.is_drums());
+        assert_eq!(piano.clip.notes[0].duration.ticks(), PPQ);
+        assert_eq!(drums.clip.notes[0].duration.ticks(), PPQ / 4);
+        assert!(piano.clip.controller(ControllerTarget::Cc(64)).is_some());
+        assert!(piano.name.ends_with("ch1"));
+    }
+
+    #[test]
+    fn garbage_is_an_error_not_a_panic() {
+        assert!(import_midi(b"not a midi file").is_err());
+        assert!(import_midi(&[]).is_err());
+    }
+}

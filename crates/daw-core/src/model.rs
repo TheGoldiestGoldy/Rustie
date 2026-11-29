@@ -237,6 +237,21 @@ pub struct Track {
     /// projects have no armed track.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub armed: bool,
+    /// Pitch-bend range in semitones, sent as RPN 0 to SoundFonts and read
+    /// by the native devices. Old projects use the MIDI default of 2.
+    #[serde(
+        default = "default_bend_range",
+        skip_serializing_if = "is_default_bend_range"
+    )]
+    pub pitch_bend_range: u8,
+}
+
+fn default_bend_range() -> u8 {
+    crate::controllers::DEFAULT_PITCH_BEND_RANGE
+}
+
+fn is_default_bend_range(value: &u8) -> bool {
+    *value == crate::controllers::DEFAULT_PITCH_BEND_RANGE
 }
 
 /// Parameters a track automation lane can drive during Arrangement playback.
@@ -394,6 +409,7 @@ impl Track {
             instrument: None,
             automation: Vec::new(),
             armed: false,
+            pitch_bend_range: default_bend_range(),
         }
     }
 }
@@ -540,9 +556,53 @@ fn audio_unity_gain() -> f32 {
     1.0
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MidiClip {
     pub notes: Vec<MidiNote>,
+    /// CC, pitch-bend and aftertouch lanes. Old projects have none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub controllers: Vec<crate::controllers::ControllerLane>,
+}
+
+impl MidiClip {
+    pub fn new(notes: Vec<MidiNote>) -> Self {
+        Self {
+            notes,
+            controllers: Vec::new(),
+        }
+    }
+
+    pub fn controller(
+        &self,
+        target: crate::controllers::ControllerTarget,
+    ) -> Option<&crate::controllers::ControllerLane> {
+        self.controllers.iter().find(|lane| lane.target == target)
+    }
+
+    /// The lane for `target`, created empty when missing.
+    pub fn controller_mut(
+        &mut self,
+        target: crate::controllers::ControllerTarget,
+    ) -> &mut crate::controllers::ControllerLane {
+        let index = match self
+            .controllers
+            .iter()
+            .position(|lane| lane.target == target)
+        {
+            Some(index) => index,
+            None => {
+                self.controllers
+                    .push(crate::controllers::ControllerLane::new(target));
+                self.controllers.len() - 1
+            }
+        };
+        &mut self.controllers[index]
+    }
+
+    /// Drop lanes that no longer hold any point.
+    pub fn prune_controllers(&mut self) {
+        self.controllers.retain(|lane| !lane.points.is_empty());
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -665,6 +725,61 @@ mod new_effect_persistence_tests {
             RecordInputChannels::Stereo
         );
         assert!(recovered.tracks[0].instrument.is_none());
+    }
+}
+
+#[cfg(test)]
+mod controller_persistence_tests {
+    use super::*;
+    use crate::controllers::{ControllerLane, ControllerTarget};
+
+    #[test]
+    fn controller_lanes_and_bend_range_round_trip_and_old_json_loads() {
+        let mut project = Project::new("Bends", Tempo::default());
+        let mut track = Track::new(1, "Lead", TrackKind::Midi);
+        track.pitch_bend_range = 12;
+        let mut midi = MidiClip::new(Vec::new());
+        let mut lane = ControllerLane::new(ControllerTarget::PitchBend);
+        lane.set_point(0, 0.5, false);
+        lane.set_point(960, 1.0, false);
+        midi.controllers.push(lane);
+        midi.controller_mut(ControllerTarget::Cc(64))
+            .set_point(0, 1.0, true);
+        track.clips.push(Clip {
+            id: 2,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(3840),
+            kind: ClipKind::Midi(midi),
+            scale_override: None,
+            groove: None,
+        });
+        project.tracks.push(track);
+        let text = serde_json::to_string(&project).unwrap();
+        let loaded: Project = serde_json::from_str(&text).unwrap();
+        assert_eq!(loaded, project);
+        // A project written before controller lanes existed.
+        let mut old = serde_json::to_value(&project).unwrap();
+        let track = old["tracks"][0].as_object_mut().unwrap();
+        track.remove("pitch_bend_range");
+        track["clips"][0]["kind"]["Midi"]
+            .as_object_mut()
+            .unwrap()
+            .remove("controllers");
+        let old: Project = serde_json::from_value(old).unwrap();
+        assert_eq!(old.tracks[0].pitch_bend_range, 2);
+        let ClipKind::Midi(midi) = &old.tracks[0].clips[0].kind else {
+            panic!()
+        };
+        assert!(midi.controllers.is_empty());
+        // Default range and empty lanes are not written at all.
+        let plain = Track::new(3, "Plain", TrackKind::Midi);
+        let text = serde_json::to_string(&plain).unwrap();
+        assert!(!text.contains("pitch_bend_range"));
+        assert!(
+            !serde_json::to_string(&MidiClip::default())
+                .unwrap()
+                .contains("controllers")
+        );
     }
 }
 

@@ -32,6 +32,10 @@ The fonts are unmodified, and none is sold on its own. See `assets/fonts/README.
 
 Rusty uses the Symphonia audio decoders (`symphonia` and `symphonia-*` 0.5.5), which are licensed under MPL-2.0. They are used unmodified from crates.io. Their source is available at https://github.com/pdeljanov/Symphonia and on crates.io at the exact versions pinned in `Cargo.lock`. The MPL-2.0 text is included in `THIRD_PARTY_LICENSES.txt`.
 
+## Public-domain components
+
+Standard MIDI file import and export use `midly` 0.5.3 (https://github.com/negamartin/midly), released under the Unlicense (public domain dedication). It is used unmodified from crates.io with default features off. The Unlicense text is in `THIRD_PARTY_LICENSES.txt` and `licenses/Unlicense.txt`.
+
 ## Design references (no code copied)
 
 - The SAMPLER's low-pass filter follows the trapezoidal-integrated state-variable filter described in Andrew Simper, "Linear Trapezoidal Integrated SVF" (Cytomic technical paper, 2013, https://cytomic.com/technical-papers). The paper is a public description of the method; Rusty's implementation in `crates/daw-engine/src/sampler.rs` is written from it.
