@@ -436,6 +436,41 @@ fn main() -> eframe::Result {
             eprintln!("Warm Play exceeded the 100 ms budget");
             std::process::exit(3);
         }
+        // Repeated click-to-seek while playing: the Arrangement seek barrier
+        // must land without reopening the stream.
+        let mut seek_ms = Vec::new();
+        for attempt in 0..20_u64 {
+            let target = (attempt % 7 + 1) * u64::from(sample_rate) / 2;
+            let queued_at = std::time::Instant::now();
+            if driver
+                .controller()
+                .seek_arrangement(target, 1_000 + attempt)
+                .is_err()
+            {
+                eprintln!("Seek queue unexpectedly full");
+                std::process::exit(2);
+            }
+            match wait_for_probe_transport(wait_ms, || {
+                let telemetry = driver.telemetry();
+                telemetry.arrangement_seek_revision.load(Ordering::Acquire) == 1_000 + attempt
+                    && telemetry.project_frame.load(Ordering::Relaxed) > target
+            }) {
+                Some(()) => seek_ms.push(queued_at.elapsed().as_secs_f64() * 1000.0),
+                None => {
+                    eprintln!("Seek {attempt} did not land within {wait_ms} ms");
+                    std::process::exit(2);
+                }
+            }
+        }
+        let worst_seek = seek_ms.iter().copied().fold(0.0_f64, f64::max);
+        println!(
+            "Repeated seek while playing: runs={}; worst_ms={worst_seek:.2}",
+            seek_ms.len()
+        );
+        if worst_seek > 50.0 {
+            eprintln!("Seek exceeded the 50 ms budget");
+            std::process::exit(3);
+        }
         let _ = driver.controller().immediate(EngineCommand::Stop);
         return Ok(());
     }

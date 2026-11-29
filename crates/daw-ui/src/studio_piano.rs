@@ -232,7 +232,7 @@ impl Studio {
                         } else {
                             Color32::from_rgb(196, 198, 202)
                         });
-                    let label = format!("{}{}", PIANO_NAMES[key], pitch / 12 - 1);
+                    let label = format!("{}{}", PIANO_NAMES[key], i32::from(pitch) / 12 - 1);
                     painter.text(Pos2::new(rect.left() + 9.0, y + 2.0),
                         egui::Align2::LEFT_TOP, label, FontId::monospace(11.0),
                         if (root_note && self.scale_highlight) || is_black {

@@ -1260,6 +1260,37 @@ mod track_lane_context_tests {
     }
 
     #[test]
+    fn empty_lane_click_seeks_to_the_exact_frame_after_zoom_and_scroll() {
+        let ctx = egui::Context::default();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project.tempo_map = daw_core::TempoMap::new(Tempo::from_bpm(127.0).unwrap());
+        studio.project.tracks.insert(0, Track::new(77, "Empty", TrackKind::Audio));
+        for zoom in [24.0, 56.0, 140.0] {
+            studio.zoom = zoom;
+            for _ in 0..2 { arrangement_frame(&ctx, &mut studio, vec![], egui::Modifiers::NONE); }
+            let mouse = Pos2::new(800.0, 300.0);
+            arrangement_frame(&ctx, &mut studio, vec![egui::Event::PointerMoved(mouse), egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point, delta: Vec2::new(-120.0, 0.0), modifiers: egui::Modifiers::NONE,
+            }], egui::Modifiers::NONE);
+            for _ in 0..20 { arrangement_frame(&ctx, &mut studio, vec![], egui::Modifiers::NONE); }
+            let ruler = ctx.read_response(egui::Id::new("arrangement_seek_ruler")).unwrap().rect;
+            let lane = ctx.read_response(egui::Id::new(("arrangement_track_lane", 77_u64))).unwrap().rect;
+            // An empty track, somewhere in the visible part of the scrolled lane.
+            let pos = Pos2::new(900.0, lane.center().y);
+            studio.selected_clip = None;
+            studio.playhead_frame = 0;
+            for pressed in [true, false] {
+                arrangement_frame(&ctx, &mut studio, vec![egui::Event::PointerMoved(pos), pointer_button(pos, pressed, egui::Modifiers::NONE)], egui::Modifiers::NONE);
+            }
+            let expected = timeline_seek_frame(pos.x, ruler.left() - TRACK_HEADER_W,
+                studio.zoom, &studio.project.tempo_map, studio.sample_rate);
+            assert!(expected > 0);
+            assert_eq!(studio.playhead_frame, expected, "zoom {zoom}");
+            assert!(studio.selected_clip.is_none(), "an empty lane click must not select a clip");
+        }
+    }
+
+    #[test]
     fn timeline_x_maps_to_exact_playback_seconds() {
         let origin = 20.0;
         let start = origin + TRACK_HEADER_W;
