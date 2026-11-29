@@ -14,6 +14,8 @@ export RUSTY_BUILD_REVISION="$SHA"
 TARGET_DIR="${RUSTY_TARGET_DIR:-$HOME/.cache/rustie-target-integration}"
 export CARGO_TARGET_DIR="$TARGET_DIR"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
+# The licence bundle must match Cargo.lock before anything is installed.
+python3 scripts/generate-third-party-notices.py --check
 cargo build --release -p daw-ui -p daw-plugin-host
 BIN="$TARGET_DIR/release"
 ACTUAL="$("$BIN/daw-ui" --version)"
@@ -30,7 +32,10 @@ if [[ ! -d "$DEST" ]]; then
   trap 'rm -rf -- "$STAGE"' EXIT
   install -m 0755 "$BIN/daw-ui" "$STAGE/rusty"
   install -m 0755 "$BIN/daw-plugin-host" "$STAGE/rusty-plugin-host"
-  (cd "$STAGE" && sha256sum rusty rusty-plugin-host > SHA256SUMS)
+  # Legal notices travel with every installed build.
+  install -m 0644 LICENSE-MIT LICENSE-APACHE THIRD_PARTY_LICENSES.txt THIRD_PARTY_NOTICES.md "$STAGE/"
+  (cd "$STAGE" && sha256sum rusty rusty-plugin-host LICENSE-MIT LICENSE-APACHE \
+    THIRD_PARTY_LICENSES.txt THIRD_PARTY_NOTICES.md > SHA256SUMS)
   test "$("$STAGE/rusty" --version)" = "$ACTUAL"
   mv -- "$STAGE" "$DEST"
   trap - EXIT
