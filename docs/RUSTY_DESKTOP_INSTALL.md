@@ -4,7 +4,7 @@
 
 ## One command, from nothing to the apps menu
 
-On Debian, Ubuntu or Pop!_OS, paste this into a terminal:
+On Debian/Ubuntu or Arch/CachyOS, paste this into a terminal:
 
 ```sh
 bash <(curl -fsSL https://raw.githubusercontent.com/TheGoldiestGoldy/Rustie/main/scripts/bootstrap-rusty.sh)

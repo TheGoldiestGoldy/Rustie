@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One command from nothing to Rusty in the app menu, on Debian, Ubuntu or Pop!_OS.
+# One command from nothing to Rusty in the app menu, on Debian/Ubuntu or Arch/CachyOS.
 #
 #   bash <(curl -fsSL https://raw.githubusercontent.com/TheGoldiestGoldy/Rustie/main/scripts/bootstrap-rusty.sh)
 #
@@ -36,8 +36,23 @@ if command -v apt-get >/dev/null 2>&1; then
   else
     say "Build packages already installed"
   fi
+elif command -v pacman >/dev/null 2>&1; then
+  # Arch, CachyOS, Manjaro. pipewire-jack or jack2 both provide libjack.
+  ARCH_PACKAGES=(base-devel pkgconf alsa-lib libpulse libxkbcommon wayland libx11
+    libxi libxcursor libxrandr libxinerama mesa git curl python zenity desktop-file-utils)
+  missing=()
+  for p in "${ARCH_PACKAGES[@]}"; do
+    pacman -Qq "$p" >/dev/null 2>&1 || pacman -Qqg "$p" >/dev/null 2>&1 || missing+=("$p")
+  done
+  pacman -Qq pipewire-jack >/dev/null 2>&1 || pacman -Qq jack2 >/dev/null 2>&1 || missing+=(pipewire-jack)
+  if ((${#missing[@]})); then
+    say "Installing build packages: ${missing[*]}"
+    sudo pacman -S --needed --noconfirm "${missing[@]}"
+  else
+    say "Build packages already installed"
+  fi
 else
-  echo "No apt-get found. Install the equivalents of: ${PACKAGES[*]}" >&2
+  echo "No apt-get or pacman found. Install the equivalents of: ${PACKAGES[*]}" >&2
   echo "then re-run this script." >&2
   exit 1
 fi
