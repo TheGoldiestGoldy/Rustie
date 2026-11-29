@@ -1,5 +1,13 @@
 # Changelog
 
+## Wave 1, lane B: small loading window — 29 November 2026
+
+- Rusty now opens as a small 420 x 140 loading window (black, dot-matrix RUSTY wordmark, version and commit, one segmented ember progress bar, stage label and detail). It grows into the main window (saved size or 1540 x 940, decorations on, centred where the platform allows) only when every stage has finished: FONTS, AUDIO ENGINE (output stream open and delivering buffers), LIBRARY, PLUG-IN SCAN, PROJECT (`--project` parsed and its audio decoded), SOUNDFONTS (project banks and the default bank parsed), READY.
+- Slow work runs on worker threads; the bar moves only when work completes. Each stage has a timeout; a failure shows the reason with RETRY and CONTINUE. CONTINUE opens Rusty without that step and repeats the reason in the main window's error bar.
+- `pactl` sample-rate queries now time out after 2 s instead of blocking.
+- The main window's size is remembered between launches (`~/.config/rustie/window-size`).
+- CLI paths (`--check-project`, `--probe-*`, `--version`) are unchanged and stay headless.
+
 ## Wave 1, lane B: sidechain — 29 November 2026
 
 - COMP can now be keyed from another track (KEY selector, KEY HPF, KEY GAIN, LISTEN, key LED). Typical use: put COMP on the bass, set KEY to the kick, lower THRESH until the needle moves.

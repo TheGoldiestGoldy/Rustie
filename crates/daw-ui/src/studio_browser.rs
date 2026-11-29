@@ -20,53 +20,63 @@ fn discover_plugin_bundles(root: &Path, extension: &str, found: &mut Vec<PathBuf
     }
 }
 
+/// Bounded sample discovery: a giant Downloads folder must not freeze the GUI.
+/// Pure file-system work, so the loading window runs it on a worker thread.
+fn scan_sample_files(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = roots.iter().cloned().map(|path| (path, 0_usize)).collect::<Vec<_>>();
+    let mut visited = 0_usize;
+    while let Some((dir, depth)) = pending.pop() {
+        if visited >= 180 || found.len() >= 2400 {
+            break;
+        }
+        visited += 1;
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten().take(800) {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_symlink() { continue; }
+            if kind.is_dir() && depth < 3 {
+                if !entry.file_name().to_string_lossy().starts_with('.') {
+                    pending.push((path, depth + 1));
+                }
+            } else if kind.is_file() && path.extension().and_then(|e| e.to_str())
+                .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(),
+                    "wav" | "aif" | "aiff" | "flac" | "mp3" | "ogg" | "m4a"))
+            {
+                found.push(path);
+                if found.len() >= 2400 { break; }
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// Bundle discovery in the standard CLAP/VST3/LV2/VST folders and CLAP_PATH.
+fn scan_plugin_bundles() -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    for (format_dir, extension) in [("clap", "clap"), ("vst3", "vst3"), ("lv2", "lv2"), ("vst", "so")] {
+        let roots = [home.join(format!(".{format_dir}")), Path::new("/usr/lib").join(format_dir),
+            Path::new("/usr/local/lib").join(format_dir)];
+        for root in roots { discover_plugin_bundles(&root, extension, &mut found); }
+    }
+    if let Some(paths) = std::env::var_os("CLAP_PATH") {
+        for root in std::env::split_paths(&paths).filter(|p| !p.as_os_str().is_empty()) {
+            discover_plugin_bundles(&root, "clap", &mut found);
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
 impl Studio {
     fn refresh_library(&mut self) {
-        self.sample_paths.clear();
-        self.plugin_paths.clear();
-
-        // Bounded discovery: a giant Downloads folder must not freeze the GUI.
-        let mut pending = self.sample_roots.iter().cloned()
-            .map(|path| (path, 0_usize)).collect::<Vec<_>>();
-        let mut visited = 0_usize;
-        while let Some((dir, depth)) = pending.pop() {
-            if visited >= 180 || self.sample_paths.len() >= 2400 {
-                break;
-            }
-            visited += 1;
-            let Ok(entries) = fs::read_dir(&dir) else { continue };
-            for entry in entries.flatten().take(800) {
-                let path = entry.path();
-                let Ok(kind) = entry.file_type() else { continue };
-                if kind.is_symlink() { continue; }
-                if kind.is_dir() && depth < 3 {
-                    if !entry.file_name().to_string_lossy().starts_with('.') {
-                        pending.push((path, depth + 1));
-                    }
-                } else if kind.is_file() && path.extension().and_then(|e| e.to_str())
-                    .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(),
-                        "wav" | "aif" | "aiff" | "flac" | "mp3" | "ogg" | "m4a"))
-                {
-                    self.sample_paths.push(path);
-                    if self.sample_paths.len() >= 2400 { break; }
-                }
-            }
-        }
-        self.sample_paths.sort();
-        self.sample_paths.dedup();
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-        for (format_dir, extension) in [("clap", "clap"), ("vst3", "vst3"), ("lv2", "lv2"), ("vst", "so")] {
-            let roots = [home.join(format!(".{format_dir}")), Path::new("/usr/lib").join(format_dir),
-                Path::new("/usr/local/lib").join(format_dir)];
-            for root in roots { discover_plugin_bundles(&root, extension, &mut self.plugin_paths); }
-        }
-        if let Some(paths) = std::env::var_os("CLAP_PATH") {
-            for root in std::env::split_paths(&paths).filter(|p| !p.as_os_str().is_empty()) {
-                discover_plugin_bundles(&root, "clap", &mut self.plugin_paths);
-            }
-        }
-        self.plugin_paths.sort();
-        self.plugin_paths.dedup();
+        self.sample_paths = scan_sample_files(&self.sample_roots);
+        self.plugin_paths = scan_plugin_bundles();
         self.browser_ready = true;
     }
 

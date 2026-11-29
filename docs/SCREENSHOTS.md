@@ -46,6 +46,20 @@ Debug build under Xvfb at 1600x1000, demo project. COMP on Sine Bassline keyed f
 
 ![COMP with SIDECHAIN KEY selector, LISTEN, KEY HPF and KEY GAIN](screenshots/ember-grid-comp-sidechain.png)
 
+### Loading window (29 November, wave 1 lane B)
+
+Debug build under Xvfb/X11 at 1600x1000, opening a project with six audio files. The bar is at the PROJECT stage while the audio decodes on a worker thread.
+
+![Small loading window: RUSTY dot-matrix wordmark, version, segmented ember progress bar at PROJECT](screenshots/loading-window.png)
+
+With ALSA configuration removed, the audio stage fails and offers RETRY and CONTINUE.
+
+![Loading window with AUDIO ENGINE failed, RETRY and CONTINUE keys](screenshots/loading-window-failed.png)
+
+The main window after the loading window finished, at 1540 x 940 and centred.
+
+![Main window opened after loading, project with audio track](screenshots/loading-then-main-window.png)
+
 ## 22 November: microphone workflow candidate
 
 The mic agent captured these in a native GUI acceptance run against base `bf52dee0003b` plus its working-tree mic changes. The title's base SHA alone does **not** reproduce that candidate. These captures predate the final combined mic/seek snapshot and are labeled accordingly. The QA media itself is not published.

@@ -7,6 +7,7 @@ Legend: Implemented = functional in source and compiled; Partial = usable but wi
 | Feature | Status | Evidence / constraints |
 |---|---|---|
 | Rust native launch / ALSA/Pulse/JACK backend selector | Implemented | `studio.rs`, `daw-engine`, backend health depends on machine |
+| Loading window | Implemented / Wayland pending | 420 x 140 undecorated window driven by real startup stages (fonts, audio buffers, library, plug-in folders, project decode, SoundFonts) on worker threads, with per-stage timeouts and RETRY / CONTINUE. Opens the main window by viewport commands in the same process. Verified under Xvfb/X11; resize and decorations under Wayland await owner check. |
 | Global transport, BPM, project save/open | Implemented | `studio_views.rs`, `studio.rs` |
 | Arrangement scroll, timeline seek, zoom, clip move, selected-clip trim/split/copy and undo | Verified in current GUI for seek, split, undo and redo | Native pointer and keyboard input at 127 BPM and 6/8 verified the split and saved clip counts. Audible continuity during edits awaits owner acceptance. |
 | Arrangement multi-clip editing and history | Implemented / playback review pending | Shift-click to select clips across tracks. Move, copy/paste, duplicate, split and delete a selection. Undo/redo restores its clips. Trim works on individual edges. |

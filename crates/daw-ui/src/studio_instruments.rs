@@ -48,10 +48,25 @@ impl Studio {
         if self.soundfont_ready {
             return;
         }
-        self.soundfont_ready = true;
+        let banks = Self::find_soundfont_banks();
+        self.install_soundfont_banks(banks);
+    }
+
+    /// Walk the SoundFont search roots. Pure file-system work, so the loading
+    /// window runs it on a worker thread.
+    fn find_soundfont_banks() -> Vec<PathBuf> {
+        let mut banks = Vec::new();
         for root in Self::soundfont_search_roots() {
-            discover_soundfont_files(&root, &mut self.soundfont_banks);
+            discover_soundfont_files(&root, &mut banks);
         }
+        banks.sort();
+        banks.dedup();
+        banks
+    }
+
+    fn install_soundfont_banks(&mut self, banks: Vec<PathBuf>) {
+        self.soundfont_ready = true;
+        self.soundfont_banks.extend(banks);
         self.soundfont_banks.sort();
         self.soundfont_banks.dedup();
         if self.soundfont_banks.is_empty() {

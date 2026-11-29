@@ -87,6 +87,32 @@ impl PianoGrid {
     }
 }
 
+/// Run `command` and collect its stdout, killing it if it has not exited
+/// within `limit`. Returns `None` when it cannot start or times out.
+fn command_output_within(command: &mut Command, limit: Duration) -> Option<std::process::Output> {
+    use std::process::Stdio;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
 /// Bar length in musical ticks for any numerator/denominator. 6/8 is three
 /// quarter notes, not six, so rulers and snap helpers share this one rule.
 fn bar_ticks_for(signature: TimeSignature) -> i64 {
@@ -269,11 +295,14 @@ impl Studio {
         {
             return rate;
         }
-        let (Ok(info), Ok(sinks)) = (
-            Command::new("pactl").arg("info").output(),
-            Command::new("pactl")
-                .args(["list", "short", "sinks"])
-                .output(),
+        // A wedged sound server must not stall startup or the stall watchdog.
+        let limit = Duration::from_secs(2);
+        let (Some(info), Some(sinks)) = (
+            command_output_within(Command::new("pactl").arg("info"), limit),
+            command_output_within(
+                Command::new("pactl").args(["list", "short", "sinks"]),
+                limit,
+            ),
         ) else {
             return 48_000;
         };
@@ -363,6 +392,9 @@ impl Studio {
         ));
     }
 
+    /// Synchronous construction for tests. The app itself starts through
+    /// the loading window (`RustyApp`, studio_boot.rs).
+    #[cfg(test)]
     pub fn new(cc: &eframe::CreationContext<'_>, initial_project_path: Option<PathBuf>) -> Self {
         install_midnight_ember_theme(&cc.egui_ctx);
         // Ctrl+= / Ctrl+- zoom the timeline and editors, not the whole UI.
@@ -374,6 +406,15 @@ impl Studio {
             studio.load_project_path(path);
         }
         studio
+    }
+
+    /// Studio for the loading window: theme and fonts only. Sample rate,
+    /// audio, library, SoundFonts and the project arrive from boot workers.
+    fn new_deferred(cc: &eframe::CreationContext<'_>) -> Self {
+        install_midnight_ember_theme(&cc.egui_ctx);
+        cc.egui_ctx
+            .options_mut(|options| options.zoom_with_keyboard = false);
+        Self::with_sample_rate(48_000)
     }
 
     fn with_sample_rate(sample_rate: u32) -> Self {
@@ -651,11 +692,10 @@ impl Studio {
         }
     }
 
-    fn decode_cached(&mut self, path: &Path) -> Result<(), String> {
-        if self.media.contains_key(path) {
-            return Ok(());
-        }
-        let source = decode_to_source(path, self.sample_rate, 0)
+    /// Decode one audio file at `sample_rate` and compute its overview
+    /// peaks. Pure, so the loading window can run it off the UI thread.
+    fn prepare_audio_file(path: &Path, sample_rate: u32) -> Result<PreparedAudio, String> {
+        let source = decode_to_source(path, sample_rate, 0)
             .map_err(|e| format!("{}: {e}", path.display()))?;
         let Source::Samples { frames, .. } = source else {
             return Err("Audio decoder did not return sample data".into());
@@ -669,13 +709,18 @@ impl Studio {
                     .fold(0.0_f32, |peak, f| peak.max(f.left.abs()).max(f.right.abs()))
             })
             .collect();
-        self.media.insert(
-            path.to_path_buf(),
-            PreparedAudio {
-                samples: frames,
-                peaks,
-            },
-        );
+        Ok(PreparedAudio {
+            samples: frames,
+            peaks,
+        })
+    }
+
+    fn decode_cached(&mut self, path: &Path) -> Result<(), String> {
+        if self.media.contains_key(path) {
+            return Ok(());
+        }
+        let prepared = Self::prepare_audio_file(path, self.sample_rate)?;
+        self.media.insert(path.to_path_buf(), prepared);
         Ok(())
     }
 
@@ -1650,20 +1695,68 @@ impl Studio {
                 Some("Finish and save the current WAV take before opening another project.".into());
             return;
         }
-        let candidate: Result<Project, String> = fs::read(&path)
-            .map_err(|e| e.to_string())
-            .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string()));
-        let Some(mut project) = self.apply_error(candidate) else {
-            return;
+        let project = match Self::read_project_file(&path) {
+            Ok(project) => project,
+            Err(error) => {
+                self.status = "Operation failed".into();
+                self.error = Some(error);
+                return;
+            }
         };
-        if let Err(error) = project.prepare_session() {
-            self.error = Some(format!("Invalid Session project: {error}"));
-            return;
+        // Prepared peaks are necessary for visible waveforms before Play.
+        // Missing media is reported, not silently drawn as empty audio.
+        let mut media = HashMap::new();
+        let mut missing = Vec::new();
+        for source in Self::project_audio_sources(&project) {
+            match Self::prepare_audio_file(&source, self.sample_rate) {
+                Ok(prepared) => {
+                    media.insert(source, prepared);
+                }
+                Err(err) => missing.push(err),
+            }
         }
-        if let Err(error) = project.validate_groups() {
-            self.error = Some(format!("Invalid project group routing: {error}"));
-            return;
-        }
+        self.install_project(path, project, media, missing);
+    }
+
+    /// Read, parse and validate a project file without touching the Studio.
+    fn read_project_file(path: &Path) -> Result<Project, String> {
+        let bytes = fs::read(path).map_err(|e| e.to_string())?;
+        let mut project: Project = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        project
+            .prepare_session()
+            .map_err(|error| format!("Invalid Session project: {error}"))?;
+        project
+            .validate_groups()
+            .map_err(|error| format!("Invalid project group routing: {error}"))?;
+        Ok(project)
+    }
+
+    /// Every audio file a project references, each once.
+    fn project_audio_sources(project: &Project) -> Vec<PathBuf> {
+        let mut sources = project
+            .tracks
+            .iter()
+            .flat_map(Track::all_clips)
+            .filter_map(|clip| match &clip.kind {
+                ClipKind::Audio(a) => Some(a.source.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        sources.sort();
+        sources.dedup();
+        sources
+    }
+
+    /// Make a validated project current. `media` holds its decoded audio at
+    /// the Studio's sample rate; `missing` lists files that failed to decode.
+    fn install_project(
+        &mut self,
+        path: PathBuf,
+        project: Project,
+        media: HashMap<PathBuf, PreparedAudio>,
+        missing: Vec<String>,
+    ) {
+        self.error = None;
         self.stop_playback();
         self.history = ProjectHistory::new(&project);
         self.last_autosaved_project = project.clone();
@@ -1674,7 +1767,7 @@ impl Studio {
         self.live_plugin_errors.clear();
         self.live_plugin_runtimes.clear();
         self.live_clap_controls.clear();
-        self.media.clear();
+        self.media = media;
         self.session_active.clear();
         self.session_meters.clear();
         self.piano_selected = None;
@@ -1694,24 +1787,6 @@ impl Studio {
             .first()
             .and_then(|t| t.playback_clips(self.view == View::Session).next())
             .map(|c| c.id);
-        // Prepared peaks are necessary for visible waveforms before Play.
-        // Missing media is reported, not silently drawn as empty audio.
-        let sources = self
-            .project
-            .tracks
-            .iter()
-            .flat_map(Track::all_clips)
-            .filter_map(|clip| match &clip.kind {
-                ClipKind::Audio(a) => Some(a.source.clone()),
-                _ => None,
-            })
-            .collect::<std::collections::HashSet<_>>();
-        let mut missing = Vec::new();
-        for source in sources {
-            if let Err(err) = self.decode_cached(&source) {
-                missing.push(err);
-            }
-        }
         if missing.is_empty() {
             self.status = "Project opened • audio waveforms ready".into();
         } else {
@@ -2432,6 +2507,7 @@ include!("studio_automation.rs");
 include!("studio_editing.rs");
 include!("studio_library_dnd.rs");
 include!("studio_sidechain.rs");
+include!("studio_boot.rs");
 
 #[cfg(test)]
 mod sample_rate_selection_tests {
