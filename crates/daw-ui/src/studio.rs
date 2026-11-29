@@ -1816,10 +1816,10 @@ impl Studio {
                 }
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("EDITOR").strong().size(11.0).color(ACCENT));
-                    ui.selectable_value(&mut self.detail, Detail::Clip, "▥  Piano roll / Clip");
-                    ui.selectable_value(&mut self.detail, Detail::Fx, "⛓  FX chain")
+                    ui.selectable_value(&mut self.detail, Detail::Clip, "PIANO ROLL / CLIP");
+                    ui.selectable_value(&mut self.detail, Detail::Fx, "FX CHAIN")
                         .on_hover_text("Effects and plug-in inserts on the selected track");
-                    ui.selectable_value(&mut self.detail, Detail::Mixer, "☷  Mixer");
+                    ui.selectable_value(&mut self.detail, Detail::Mixer, "MIXER");
 
                     ui.separator();
                     if self.detail == Detail::Fx {

@@ -882,7 +882,8 @@ impl Studio {
                             Pos2::new(row_rect.left() + 137.0, row_y + 7.0), Vec2::splat(22.0));
                         let armed = track.armed;
                         if ui.put(rect, |ui: &mut egui::Ui| eg_key(ui, ("arm", key_track),
-                            Vec2::splat(22.0), "●", armed, EgKeyStyle::Record))
+                            Vec2::splat(22.0), "●", armed,
+                            if armed { EgKeyStyle::Record } else { EgKeyStyle::Toggle }))
                             .on_hover_text(if armed {
                                 "Armed: REC records into this track. Click to disarm."
                             } else {
