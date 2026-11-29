@@ -18,7 +18,7 @@ impl Studio {
                     ui.label(body);
                     ui.add_space(4.0);
                 }
-                if ui.button("Skip tutorial").on_hover_text("Dismiss this guide. Reopen it with Help.").clicked() { close = true; }
+                if ui.button("Skip tutorial").help("SKIP", "Dismiss this guide. Reopen it with Help.").clicked() { close = true; }
             });
         if close { self.dismiss_tutorial(); }
     }

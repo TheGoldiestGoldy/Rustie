@@ -1,7 +1,7 @@
 //! Precompiled DAG for track/return/master routing. Construct or edit ONLY off the audio thread.
 //! Every buffer, edge delay, and node is allocated before the processor starts.
 
-use crate::effects::EffectRack;
+use crate::effects::{EffectRack, KEY_SLOTS, KeyInputs};
 use crate::instruments::Instrument;
 use crate::live_plugin::LiveMidiMessage;
 use crate::monitor::RecordingMonitor;
@@ -473,6 +473,8 @@ pub enum GraphError {
     RoutingCycle,
     ExcessiveLatency,
     NonFiniteParameter,
+    /// Sidechain to or from an unknown node, a self-key, or a bad slot.
+    InvalidSidechain,
 }
 
 #[derive(Debug)]
@@ -532,6 +534,11 @@ pub struct AudioGraph {
     nodes: Vec<NodeSpec>,
     edges: Vec<Edge>,
     outgoing: Vec<Vec<usize>>,
+    /// Sidechain taps per source node: `(destination index, key slot)`.
+    /// Separate from audio edges; the key never reaches the mix.
+    key_outgoing: Vec<Vec<(usize, usize)>>,
+    /// Per-node key accumulators, cleared by the node that consumes them.
+    keys: Vec<KeyInputs>,
     topological_order: Vec<usize>,
     scratch: Vec<StereoFrame>,
     /// Post-fader peak of each node since the last publish. Sized at build time.
@@ -557,19 +564,28 @@ impl AudioGraph {
         &mut self,
         slots: &crate::engine::NodePeaks,
         reduction: &crate::engine::NodePeaks,
+        key_levels: &crate::engine::NodePeaks,
     ) {
         let slots = slots.slots();
         let reduction = reduction.slots();
+        let key_levels = key_levels.slots();
         for (index, slot) in slots.iter().enumerate() {
-            let (value, gr) = match (self.nodes.get_mut(index), self.node_peaks.get_mut(index)) {
+            let (value, gr, key) = match (self.nodes.get_mut(index), self.node_peaks.get_mut(index))
+            {
                 (Some(node), Some(peak)) => {
                     let id = u64::from(node.id) << 32;
                     let packed = id | u64::from(peak.to_bits());
                     *peak = 0.0;
                     let gr = node.effects.take_gain_reduction_db();
-                    (packed, id | u64::from(gr.to_bits()))
+                    let key = node.effects.take_key_level();
+                    (
+                        packed,
+                        id | u64::from(gr.to_bits()),
+                        id | u64::from(key.to_bits()),
+                    )
                 }
                 _ => (
+                    crate::engine::NodePeaks::EMPTY,
                     crate::engine::NodePeaks::EMPTY,
                     crate::engine::NodePeaks::EMPTY,
                 ),
@@ -578,6 +594,20 @@ impl AudioGraph {
             if let Some(gr_slot) = reduction.get(index) {
                 gr_slot.store(gr, std::sync::atomic::Ordering::Relaxed);
             }
+            if let Some(key_slot) = key_levels.get(index) {
+                key_slot.store(key, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Whether a sidechain key is routed from node `from` into node `to`.
+    pub fn has_sidechain(&self, from: u32, to: u32) -> bool {
+        match (
+            self.nodes.iter().position(|n| n.id == from),
+            self.nodes.iter().position(|n| n.id == to),
+        ) {
+            (Some(a), Some(b)) => self.key_outgoing[a].iter().any(|&(dest, _)| dest == b),
+            _ => false,
         }
     }
 
@@ -725,6 +755,9 @@ impl AudioGraph {
         for edge in &mut self.edges {
             edge.delay.clear();
         }
+        for key in &mut self.keys {
+            key.frames = [StereoFrame::ZERO; KEY_SLOTS];
+        }
     }
 
     /// One frame of signal flow, no allocation, file IO, locks, or sleeping.
@@ -764,7 +797,20 @@ impl AudioGraph {
             };
             let mut result = self.scratch[index];
             result.add(source);
-            result = node.effects.process(result).scaled(gate);
+            let keys = &mut self.keys[index];
+            result = if keys.connected == 0 {
+                node.effects.process(result)
+            } else {
+                let keyed = node.effects.process_keyed(result, keys);
+                keys.frames = [StereoFrame::ZERO; KEY_SLOTS];
+                keyed
+            }
+            .scaled(gate);
+            // Sidechain tap: post-effects, pre-fader, so a muted or quiet
+            // key track still drives the compressor it keys.
+            for &(destination, slot) in &self.key_outgoing[index] {
+                self.keys[destination].frames[slot].add(result);
+            }
             result.left *= node.gain * if node.pan > 0.0 { 1.0 - node.pan } else { 1.0 };
             result.right *= node.gain * if node.pan < 0.0 { 1.0 + node.pan } else { 1.0 };
             self.scratch[index] = result;
@@ -786,6 +832,7 @@ pub struct GraphBuilder {
     sample_rate: u32,
     nodes: Vec<NodeSpec>,
     routes: Vec<Route>,
+    sidechains: Vec<(u32, u32, usize)>,
 }
 
 impl GraphBuilder {
@@ -794,6 +841,7 @@ impl GraphBuilder {
             sample_rate,
             nodes: Vec::new(),
             routes: Vec::new(),
+            sidechains: Vec::new(),
         }
     }
 
@@ -804,6 +852,22 @@ impl GraphBuilder {
 
     pub fn route(&mut self, from: u32, to: u32, gain: f32) -> &mut Self {
         self.routes.push(Route { from, to, gain });
+        self
+    }
+
+    /// Key the first sidechain-enabled compressor slot (effect position 0)
+    /// of node `to` from node `from`. See [`Self::sidechain_slot`].
+    pub fn sidechain(&mut self, from: u32, to: u32) -> &mut Self {
+        self.sidechain_slot(from, to, 0)
+    }
+
+    /// Route `from`'s post-effects, pre-fader signal into key slot `slot`
+    /// (the compressor's position in the effect list) of node `to`. Keys are
+    /// not audio routes: they never reach the mix, but they do order the
+    /// graph (the key source renders first) and take part in cycle checks.
+    /// Several sources into the same slot are summed.
+    pub fn sidechain_slot(&mut self, from: u32, to: u32, slot: usize) -> &mut Self {
+        self.sidechains.push((from, to, slot));
         self
     }
 
@@ -873,6 +937,29 @@ impl GraphBuilder {
             outgoing[a].push(routes.len());
             routes.push((a, b, route.gain));
         }
+        let mut key_outgoing = vec![Vec::<(usize, usize)>::new(); count];
+        let mut keys = vec![KeyInputs::default(); count];
+        for (from, to, slot) in self.sidechains {
+            let a = self
+                .nodes
+                .iter()
+                .position(|n| n.id == from)
+                .ok_or(GraphError::InvalidSidechain)?;
+            let b = self
+                .nodes
+                .iter()
+                .position(|n| n.id == to)
+                .ok_or(GraphError::InvalidSidechain)?;
+            if a == b || slot >= KEY_SLOTS {
+                return Err(GraphError::InvalidSidechain);
+            }
+            if key_outgoing[a].contains(&(b, slot)) {
+                continue;
+            }
+            degrees[b] += 1;
+            key_outgoing[a].push((b, slot));
+            keys[b].connected |= 1 << slot;
+        }
 
         // Kahn's DAG ordering, deterministic based on user node insertion order.
         let mut queue = std::collections::VecDeque::new();
@@ -884,8 +971,9 @@ impl GraphBuilder {
         let mut order = Vec::with_capacity(count);
         while let Some(a) = queue.pop_front() {
             order.push(a);
-            for &edge_index in &outgoing[a] {
-                let (_, b, _) = routes[edge_index];
+            let audio = outgoing[a].iter().map(|&edge| routes[edge].1);
+            let key = key_outgoing[a].iter().map(|&(b, _)| b);
+            for b in audio.chain(key) {
                 degrees[b] -= 1;
                 if degrees[b] == 0 {
                     queue.push_back(b);
@@ -934,6 +1022,8 @@ impl GraphBuilder {
             nodes: self.nodes,
             edges,
             outgoing,
+            key_outgoing,
+            keys,
             topological_order: order,
             master,
         })
@@ -1145,6 +1235,124 @@ mod tests {
         assert_eq!(g.delay_for_route(1, 3), Some(32));
         assert_eq!(g.delay_for_route(2, 3), Some(0));
         assert_eq!(g.delay_for_route(1, 2), Some(0));
+    }
+
+    fn tone(id: u32, frequency_hz: f32) -> NodeSpec {
+        NodeSpec::audio(
+            id,
+            Source::Tone {
+                frequency_hz,
+                phase: 0.0,
+            },
+        )
+    }
+
+    /// Pad compressor that never compresses the 0.15-peak tone on its own,
+    /// but ducks hard from a +18 dB key.
+    fn pad_comp(keyed: bool) -> EffectRack {
+        let mut comp = daw_core::BuiltinEffect::new(daw_core::BuiltinEffectKind::Compressor);
+        comp.threshold_db = -10.0;
+        comp.ratio = 8.0;
+        comp.attack_ms = 1.0;
+        comp.release_ms = 60.0;
+        if keyed {
+            let mut key = daw_core::SidechainConfig::new(1);
+            key.key_gain_db = 18.0;
+            comp.sidechain = Some(key);
+        }
+        let mut eq = daw_core::BuiltinEffect::new(daw_core::BuiltinEffectKind::Eq3);
+        eq.gains_db[2] = 3.0;
+        EffectRack::prepare(&[eq, comp], 48_000)
+    }
+
+    fn pad_graph(keyed: bool, key_route: bool) -> AudioGraph {
+        let mut b = GraphBuilder::new(48_000);
+        let mut pad = tone(2, 330.0);
+        pad.effects = pad_comp(keyed);
+        // Insert the pad first: the key must still render before it.
+        let mut kick = tone(1, 50.0);
+        kick.gain = 0.0; // muted ghost kick keys pre-fader
+        b.add_node(pad)
+            .add_node(kick)
+            .add_node(NodeSpec::master(99));
+        b.route(2, 99, 1.0).route(1, 99, 1.0);
+        if key_route {
+            b.sidechain_slot(1, 2, 1);
+        }
+        b.build().unwrap()
+    }
+
+    fn energy(graph: &mut AudioGraph, frames: u64) -> f32 {
+        (0..frames)
+            .map(|frame| graph.render_frame(frame))
+            .skip(frames as usize / 2)
+            .map(|s| s.left * s.left)
+            .sum()
+    }
+
+    #[test]
+    fn kick_keyed_compressor_ducks_the_pad_through_a_sidechain_route() {
+        let mut keyed = pad_graph(true, true);
+        assert!(keyed.has_sidechain(1, 2));
+        assert!(!keyed.has_sidechain(2, 1));
+        let mut open = pad_graph(true, false);
+        let ducked = energy(&mut keyed, 24_000);
+        let dry = energy(&mut open, 24_000);
+        let reduction_db = 10.0 * (dry / ducked).log10();
+        assert!(reduction_db > 6.0, "pad ducked by {reduction_db} dB");
+        // The key itself never reaches the mix: the muted kick stays silent.
+        let mut pad_muted = pad_graph(true, true);
+        pad_muted.set_gain(2, 0.0);
+        assert_eq!(energy(&mut pad_muted, 4_800), 0.0);
+        // reset() clears pending key frames and detector state.
+        keyed.reset();
+        let first = keyed.render_frame(0);
+        assert!(first.left.is_finite());
+    }
+
+    #[test]
+    fn graphs_without_a_key_route_are_bit_identical_to_plain_compression() {
+        // Missing source track = key config without a route: self-key fallback.
+        let mut reference = pad_graph(false, false);
+        let mut missing = pad_graph(true, false);
+        for frame in 0..9_600 {
+            assert_eq!(reference.render_frame(frame), missing.render_frame(frame));
+        }
+    }
+
+    #[test]
+    fn sidechains_reject_self_keys_unknown_nodes_bad_slots_and_cycles() {
+        let build = |keys: &[(u32, u32, usize)]| {
+            let mut b = GraphBuilder::new(48_000);
+            b.add_node(tone(1, 50.0))
+                .add_node(tone(2, 330.0))
+                .add_node(NodeSpec::returns(3))
+                .add_node(NodeSpec::master(99));
+            b.route(1, 3, 1.0).route(2, 99, 1.0).route(3, 99, 1.0);
+            for &(from, to, slot) in keys {
+                b.sidechain_slot(from, to, slot);
+            }
+            b.build().map(|_| ())
+        };
+        assert_eq!(build(&[(1, 2, 0)]), Ok(()));
+        assert_eq!(
+            build(&[(3, 2, 0), (3, 2, 0)]),
+            Ok(()),
+            "group bus as key, deduped"
+        );
+        assert_eq!(build(&[(2, 2, 0)]), Err(GraphError::InvalidSidechain));
+        assert_eq!(build(&[(7, 2, 0)]), Err(GraphError::InvalidSidechain));
+        assert_eq!(
+            build(&[(1, 2, KEY_SLOTS)]),
+            Err(GraphError::InvalidSidechain)
+        );
+        // Key loops between tracks, and a bus keying a track that feeds it.
+        assert_eq!(
+            build(&[(1, 2, 0), (2, 1, 0)]),
+            Err(GraphError::RoutingCycle)
+        );
+        assert_eq!(build(&[(3, 1, 0)]), Err(GraphError::RoutingCycle));
+        assert_eq!(build(&[(99, 2, 0)]), Err(GraphError::RoutingCycle));
     }
 
     #[test]

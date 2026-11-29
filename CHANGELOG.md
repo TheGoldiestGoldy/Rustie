@@ -1,5 +1,41 @@
 # Changelog
 
+## 29 November 2026: Groove and swing
+
+- SWING in the top bar: a knob and readout from 50% (straight) to 75%, where 66% is a triplet feel, and a 1/16 or 1/8 grid key. It swings every MIDI clip: drum rack, sampler, LNF-1, SoundFonts and live plug-in instruments, because it moves note times, not sounds.
+- Per-clip GROOVE in the piano roll: PROJECT (follow the knob) or Straight, Swing 8, Swing 16, Shuffle, Push, Lazy and Humanize (seeded, repeatable timing and velocity), with an amount knob. A clip's template wins over the project swing.
+- Playback, Session clips and WAV export play the same swung timing; the stored notes stay where you drew them. Ember ghost markers in the piano roll show where each note plays. COMMIT GROOVE writes the timing into the notes and sets the clip to Straight; Ctrl+Z undoes it.
+- Same-pitch notes never overlap after swing, so nothing double-triggers or drops at loop wraps and clip edges. Old projects load straight.
+
+## 29 November 2026: DRUM RACK and SAMPLER
+
+- New native DRUM RACK: 16 pads on notes 36-51 with factory kits (synthesized in memory) or Library samples, per-pad tune, decay, gain, pan, choke group and mute, a pad LED per hit, and pad names on piano-roll rows. Hi-hats share choke group 1 by default.
+- New native SAMPLER: one sample across the keyboard with start/end and loop markers, ADSR, low-pass filter, velocity, mono/glide and a playable keyboard. Library samples open in it from the right-click menu.
+- Both live in a new DEVICE tab of the bottom editor and in the Library's Instruments list. Samples decode off the audio thread; a missing file shows a warning on its pad and never breaks playback. Saved in projects (old projects load unchanged), undoable, and rendered by WAV export.
+
+## Wave 1, lane B: hover-help readout — 29 November 2026
+
+- New LCD readout in the top bar, just left of the output scope, at the scope's height. It describes whatever the pointer is over in two short mono lines: an ember UPPERCASE title and a plain sentence. Knobs show their live value while you turn them. With nothing under the pointer it reads "Point at anything for help."
+- Generic source: `Response::help(TITLE, body)` for titled copy; any plain `.on_hover_text` tooltip is read back automatically (titled by the panel: TOP BAR, LIBRARY, ARRANGEMENT, SESSION, EDITOR, DEVICE, MIXER, DEVICES); buttons with no tooltip show their own label. The most specific widget wins.
+- Copy written for the transport and top bar, track headers, clips, lanes, ruler, loop bracket, automation lanes, Session grid, mixer strips, Library rows, editor tabs and piano-roll tools, and every device knob (COMP incl. the sidechain row, EQ3, EQ8, reverbs, LNF-1).
+- View menu (or right-click the readout): Readout, Tooltips or Readout and tooltips. In readout mode floating tooltips appear only when the text does not fit or the readout is hidden. Saved in `~/.config/rustie/hover-help`.
+- Top bar fits narrower windows: the time signature is now set by clicking the 4/4 on the tempo LCD (the two drop-downs are gone), and below about 1480 px keys, LCDs and the scope shrink. The readout gives way first and hides below 168 px; nothing overlaps at 1280 px.
+
+## Wave 1, lane B: small loading window — 29 November 2026
+
+- Rusty now opens as a small 420 x 140 loading window (black, dot-matrix RUSTY wordmark, version and commit, one segmented ember progress bar, stage label and detail). It grows into the main window (saved size or 1540 x 940, decorations on, centred where the platform allows) only when every stage has finished: FONTS, AUDIO ENGINE (output stream open and delivering buffers), LIBRARY, PLUG-IN SCAN, PROJECT (`--project` parsed and its audio decoded), SOUNDFONTS (project banks and the default bank parsed), READY.
+- Slow work runs on worker threads; the bar moves only when work completes. Each stage has a timeout; a failure shows the reason with RETRY and CONTINUE. CONTINUE opens Rusty without that step and repeats the reason in the main window's error bar.
+- `pactl` sample-rate queries now time out after 2 s instead of blocking.
+- The main window's size is remembered between launches (`~/.config/rustie/window-size`).
+- CLI paths (`--check-project`, `--probe-*`, `--version`) are unchanged and stay headless.
+
+## Wave 1, lane B: sidechain — 29 November 2026
+
+- COMP can now be keyed from another track (KEY selector, KEY HPF, KEY GAIN, LISTEN, key LED). Typical use: put COMP on the bass, set KEY to the kick, lower THRESH until the needle moves.
+- Engine: `GraphBuilder::sidechain` / `sidechain_slot` key routes, separate from audio routes; they take part in render ordering and cycle checks. `EffectRack::process_keyed` feeds the key to the compressor's detector (peak hold plus branching fall, then the existing attack/release ballistics), so gain moves smoothly with no zipper noise. Graphs without keys run the unchanged path.
+- Model: `BuiltinEffect.sidechain: Option<SidechainConfig>` (serde default, omitted when unset); older projects load unchanged.
+- Telemetry: per-node `node_key_level` for the key LED.
+
 ## Development snapshot — 22 November 2026
 
 - Published the integrated native DAW source accumulated since the initial public scaffold: Arrangement editing, independent Session persistence/launches, recording, native effects, SoundFont support and tested isolated CLAP/VST3 paths.

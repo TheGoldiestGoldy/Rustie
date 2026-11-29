@@ -25,6 +25,12 @@ pub struct Project {
     /// Arrangement loop bracket. Older projects have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arrangement_loop: Option<ArrangementLoop>,
+    /// Project swing. Older projects load straight (50%).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::groove::GrooveSettings::is_default"
+    )]
+    pub groove: crate::groove::GrooveSettings,
     pub tracks: Vec<Track>,
 }
 
@@ -64,6 +70,7 @@ impl Project {
             metronome_volume: default_metronome_volume(),
             session: Some(crate::session::Session::default()),
             arrangement_loop: None,
+            groove: crate::groove::GrooveSettings::default(),
             tracks: Vec::new(),
         }
     }
@@ -440,6 +447,43 @@ pub struct BuiltinEffect {
     pub release_ms: f32,
     #[serde(default)]
     pub makeup_db: f32,
+    /// COMP only: detect from another track's signal instead of this one.
+    /// Old projects omit it and keep the self-keyed compressor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidechain: Option<SidechainConfig>,
+}
+
+/// External key for a compressor. The key is the source track's signal
+/// after its own effects and before its fader, so a muted "ghost" kick
+/// still ducks. A missing source track falls back to the self key.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SidechainConfig {
+    /// Track whose audio drives the detector (audio, MIDI or group track).
+    pub source_track: u64,
+    /// Key high-pass cutoff in Hz; 0 = off, otherwise 30..=500.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub hpf_hz: f32,
+    /// Monitor the filtered key in place of the compressor output.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub listen: bool,
+    /// Gain applied to the key before detection, in dB (-24..=24).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub key_gain_db: f32,
+}
+
+impl SidechainConfig {
+    pub fn new(source_track: u64) -> Self {
+        Self {
+            source_track,
+            hpf_hz: 0.0,
+            listen: false,
+            key_gain_db: 0.0,
+        }
+    }
+}
+
+fn is_zero_f32(value: &f32) -> bool {
+    *value == 0.0
 }
 
 fn default_comp_threshold() -> f32 {
@@ -488,6 +532,7 @@ impl BuiltinEffect {
             attack_ms: default_comp_attack(),
             release_ms: default_comp_release(),
             makeup_db: 0.0,
+            sidechain: None,
         }
     }
 }
@@ -499,6 +544,9 @@ pub struct Clip {
     pub duration: MusicalTime,
     pub kind: ClipKind,
     pub scale_override: Option<ScaleDefinition>,
+    /// Per-clip groove; when present it wins over the project swing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groove: Option<crate::groove::ClipGroove>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -655,6 +703,43 @@ mod new_effect_persistence_tests {
             RecordInputChannels::Stereo
         );
         assert!(recovered.tracks[0].instrument.is_none());
+    }
+
+    #[test]
+    fn sidechain_key_round_trips_and_old_compressors_have_none() {
+        let mut project = Project::new("Ducking", Tempo::default());
+        let mut bass = Track::new(2, "Bass", TrackKind::Audio);
+        let mut comp = BuiltinEffect::new(BuiltinEffectKind::Compressor);
+        comp.sidechain = Some(SidechainConfig {
+            source_track: 1,
+            hpf_hz: 120.0,
+            listen: true,
+            key_gain_db: -3.0,
+        });
+        bass.effects.push(comp);
+        let mut plain = BuiltinEffect::new(BuiltinEffectKind::Compressor);
+        plain.sidechain = Some(SidechainConfig::new(1));
+        bass.effects.push(plain);
+        bass.effects
+            .push(BuiltinEffect::new(BuiltinEffectKind::Compressor));
+        project.tracks.push(bass);
+        let json = serde_json::to_string(&project).unwrap();
+        let recovered: Project = serde_json::from_str(&json).unwrap();
+        assert_eq!(recovered, project);
+        // Defaults stay out of the file; an unkeyed COMP writes no key at all.
+        let value = serde_json::to_value(&project).unwrap();
+        let effects = value["tracks"][0]["effects"].as_array().unwrap();
+        assert_eq!(
+            effects[1]["sidechain"],
+            serde_json::json!({"source_track": 1})
+        );
+        assert!(effects[2].get("sidechain").is_none());
+
+        // A compressor saved before sidechain support loads unkeyed.
+        let old = r#"{"kind":"Compressor","threshold_db":-20.0,"ratio":3.0}"#;
+        let effect: BuiltinEffect = serde_json::from_str(old).unwrap();
+        assert!(effect.sidechain.is_none());
+        assert_eq!(effect.ratio, 3.0);
     }
 }
 

@@ -33,24 +33,24 @@ fn clip_context_menu(ui: &mut egui::Ui, target: ClipMenuTarget,
     track_context_menu(ui, track, kind, parent, groups, track_action);
     ui.separator();
     ui.label(egui::RichText::new("CLIP ACTIONS").size(10.0).color(STUDIO_DIM));
-    if ui.button("Copy clip").on_hover_text(
-        "Copy this clip to the clipboard. Paste at the playhead with Ctrl+V").clicked() {
+    if ui.button("Copy clip").help("COPY CLIP", 
+        "Copy this clip. Ctrl+V pastes it at the playhead.").clicked() {
         *clip_action = Some(ClipAction::Copy { track, clip });
         ui.close();
     }
-    if ui.button("Duplicate clip").on_hover_text(
-        "Add a copy after the original clip; source media stays untouched").clicked() {
+    if ui.button("Duplicate clip").help("DUPLICATE CLIP", 
+        "Place a copy right after this clip.").clicked() {
         *clip_action = Some(ClipAction::Duplicate { track, clip });
         ui.close();
     }
     if ui.add_enabled(can_split, egui::Button::new("Split clip at playhead"))
-        .on_hover_text("Cut into two clips here without modifying the audio source")
+        .help("SPLIT", "Cut into two clips here without modifying the audio source")
         .clicked() {
         *clip_action = Some(ClipAction::SplitAtPlayhead { track, clip });
         ui.close();
     }
-    if ui.button("Delete clip…").on_hover_text(
-        "Remove this clip after confirmation. Its original audio file is not deleted")
+    if ui.button("Delete clip…").help("DELETE CLIP", 
+        "Remove this clip. The audio file stays on disk.")
         .clicked() {
         *clip_action = Some(ClipAction::Delete { track, clip });
         ui.close();
@@ -860,6 +860,7 @@ mod clip_edit_tests {
                 warped: false,
             }),
             scale_override: None,
+            groove: None,
         });
         studio.project.tracks.push(audio);
         studio.next_id = studio.project.next_object_id().unwrap();
@@ -1016,6 +1017,7 @@ mod clip_edit_tests {
                     gain: 1.0, fade_in_ms: 0, fade_out_ms: 0,
                 }),
                 scale_override: None,
+                groove: None,
             });
             project.tracks.push(track);
             let before = project.clone();

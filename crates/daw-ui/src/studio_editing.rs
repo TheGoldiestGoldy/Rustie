@@ -120,7 +120,7 @@ fn grid_menu(ui: &mut egui::Ui, current: ArrangeGrid, snap: bool, choice: &mut O
             }
         }
         ui.separator();
-        if ui.radio(!snap, "Snap off").on_hover_text("Q toggles snapping").clicked() {
+        if ui.radio(!snap, "Snap off").help("SNAP OFF", "Turn snapping off. Key Q toggles it.").clicked() {
             *choice = Some(GridChoice::SnapOff);
             ui.close();
         }
@@ -566,6 +566,7 @@ mod editing_tests {
                 gain: 1.0, fade_in_ms: 0, fade_out_ms: 0,
             }),
             scale_override: None,
+            groove: None,
         });
         let frame = |studio: &mut Studio, events: Vec<Event>| {
             let mut top = 0.0;

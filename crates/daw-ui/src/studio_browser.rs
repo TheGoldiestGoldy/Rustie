@@ -20,53 +20,63 @@ fn discover_plugin_bundles(root: &Path, extension: &str, found: &mut Vec<PathBuf
     }
 }
 
+/// Bounded sample discovery: a giant Downloads folder must not freeze the GUI.
+/// Pure file-system work, so the loading window runs it on a worker thread.
+fn scan_sample_files(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = roots.iter().cloned().map(|path| (path, 0_usize)).collect::<Vec<_>>();
+    let mut visited = 0_usize;
+    while let Some((dir, depth)) = pending.pop() {
+        if visited >= 180 || found.len() >= 2400 {
+            break;
+        }
+        visited += 1;
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten().take(800) {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_symlink() { continue; }
+            if kind.is_dir() && depth < 3 {
+                if !entry.file_name().to_string_lossy().starts_with('.') {
+                    pending.push((path, depth + 1));
+                }
+            } else if kind.is_file() && path.extension().and_then(|e| e.to_str())
+                .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(),
+                    "wav" | "aif" | "aiff" | "flac" | "mp3" | "ogg" | "m4a"))
+            {
+                found.push(path);
+                if found.len() >= 2400 { break; }
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// Bundle discovery in the standard CLAP/VST3/LV2/VST folders and CLAP_PATH.
+fn scan_plugin_bundles() -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    for (format_dir, extension) in [("clap", "clap"), ("vst3", "vst3"), ("lv2", "lv2"), ("vst", "so")] {
+        let roots = [home.join(format!(".{format_dir}")), Path::new("/usr/lib").join(format_dir),
+            Path::new("/usr/local/lib").join(format_dir)];
+        for root in roots { discover_plugin_bundles(&root, extension, &mut found); }
+    }
+    if let Some(paths) = std::env::var_os("CLAP_PATH") {
+        for root in std::env::split_paths(&paths).filter(|p| !p.as_os_str().is_empty()) {
+            discover_plugin_bundles(&root, "clap", &mut found);
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
 impl Studio {
     fn refresh_library(&mut self) {
-        self.sample_paths.clear();
-        self.plugin_paths.clear();
-
-        // Bounded discovery: a giant Downloads folder must not freeze the GUI.
-        let mut pending = self.sample_roots.iter().cloned()
-            .map(|path| (path, 0_usize)).collect::<Vec<_>>();
-        let mut visited = 0_usize;
-        while let Some((dir, depth)) = pending.pop() {
-            if visited >= 180 || self.sample_paths.len() >= 2400 {
-                break;
-            }
-            visited += 1;
-            let Ok(entries) = fs::read_dir(&dir) else { continue };
-            for entry in entries.flatten().take(800) {
-                let path = entry.path();
-                let Ok(kind) = entry.file_type() else { continue };
-                if kind.is_symlink() { continue; }
-                if kind.is_dir() && depth < 3 {
-                    if !entry.file_name().to_string_lossy().starts_with('.') {
-                        pending.push((path, depth + 1));
-                    }
-                } else if kind.is_file() && path.extension().and_then(|e| e.to_str())
-                    .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(),
-                        "wav" | "aif" | "aiff" | "flac" | "mp3" | "ogg" | "m4a"))
-                {
-                    self.sample_paths.push(path);
-                    if self.sample_paths.len() >= 2400 { break; }
-                }
-            }
-        }
-        self.sample_paths.sort();
-        self.sample_paths.dedup();
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-        for (format_dir, extension) in [("clap", "clap"), ("vst3", "vst3"), ("lv2", "lv2"), ("vst", "so")] {
-            let roots = [home.join(format!(".{format_dir}")), Path::new("/usr/lib").join(format_dir),
-                Path::new("/usr/local/lib").join(format_dir)];
-            for root in roots { discover_plugin_bundles(&root, extension, &mut self.plugin_paths); }
-        }
-        if let Some(paths) = std::env::var_os("CLAP_PATH") {
-            for root in std::env::split_paths(&paths).filter(|p| !p.as_os_str().is_empty()) {
-                discover_plugin_bundles(&root, "clap", &mut self.plugin_paths);
-            }
-        }
-        self.plugin_paths.sort();
-        self.plugin_paths.dedup();
+        self.sample_paths = scan_sample_files(&self.sample_roots);
+        self.plugin_paths = scan_plugin_bundles();
         self.browser_ready = true;
     }
 
@@ -75,11 +85,13 @@ impl Studio {
         let mut import: Option<PathBuf> = None;
         let mut add_folder = false;
         let mut add_instrument: Option<InstrumentPreset> = None;
-        let mut add_native: Option<(daw_engine::NativeKind, usize)> = None;
+        let mut add_builtin: Option<(daw_engine::NativeKind, usize)> = None;
         let mut rescan_soundfonts = false;
         let mut add_fx = None;
         let mut refresh = false;
         let mut select_plugin = None;
+        let mut add_native: Option<&'static str> = None;
+        let mut open_in_sampler: Option<PathBuf> = None;
         let query = self.search.trim().to_lowercase();
 
         egui::SidePanel::left("studio_browser")
@@ -93,17 +105,18 @@ impl Studio {
             // Width changes only when the user presses the header +/- buttons.
             .exact_width(self.browser_width).resizable(false)
             .show(ctx, |ui| {
+                help_region(ui, ui.max_rect(), "LIBRARY");
                 ui.horizontal(|ui| {
                     let (label, _) = ui.allocate_exact_size(Vec2::new(64.0, 14.0), Sense::hover());
                     eg_label(ui.painter(), label.left_center(), egui::Align2::LEFT_CENTER, "library", EG_ASH);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("↻").on_hover_text("Rescan library").clicked() {
+                        if ui.small_button("↻").help("RESCAN", "Look again for new samples and plug-ins.").clicked() {
                             refresh = true;
                         }
-                        if ui.small_button("›").on_hover_text("Widen library").clicked() {
+                        if ui.small_button("›").help("WIDER", "Make the Library wider.").clicked() {
                             self.browser_width = (self.browser_width + 24.0).min(350.0);
                         }
-                        if ui.small_button("‹").on_hover_text("Narrow library").clicked() {
+                        if ui.small_button("‹").help("NARROWER", "Make the Library narrower.").clicked() {
                             self.browser_width = (self.browser_width - 24.0).max(220.0);
                         }
                     });
@@ -112,7 +125,7 @@ impl Studio {
                 ui.add(egui::TextEdit::singleline(&mut self.search)
                     .hint_text("Search this category  ·  Ctrl+F")
                     .id(egui::Id::new("source_search"))
-                    .desired_width(f32::INFINITY)).on_hover_text("Filter the selected library category. Choose All content to search across categories.");
+                    .desired_width(f32::INFINITY)).help("SEARCH", "Filter this category. Pick All to search everything.");
                 ui.add_space(12.0);
 
                 let counts = [
@@ -162,7 +175,7 @@ impl Studio {
                             let count_text = count.map_or_else(|| "··".to_string(), |count| format!("{count:02}"));
                             painter.text(rect.left_bottom() + Vec2::new(6.0, -4.0), egui::Align2::LEFT_BOTTOM,
                                 count_text, eg_mono(9.5), if selected { EG_EMBER } else { EG_SMOKE });
-                            if response.on_hover_text(format!("Browse {title}")).clicked() {
+                            if response.help("CATEGORY", format!("Show {title} in the list below.")).clicked() {
                                 self.browser_section = *value;
                             }
                         }
@@ -190,9 +203,27 @@ impl Studio {
                         if show_instruments {
                             // Rusty built-in instruments: always available, no files needed.
                             eg_group_row(ui, "built-in instruments", Some(daw_engine::NativeKind::ALL.len()));
-                            self.native_instrument_browser(ui, &query, &mut add_native);
+                            self.native_instrument_browser(ui, &query, &mut add_builtin);
                             ui.add_space(10.0);
                             eg_group_row(ui, "instruments", None);
+                            // Native devices first: they need no SoundFont.
+                            for device in daw_core::NATIVE_DEVICES {
+                                // PNO-1, EPN-1, SYN-1 and FM-1 are listed above.
+                                if daw_engine::NativeKind::from_bank(device.bank).is_some() {
+                                    continue;
+                                }
+                                if !format!("{} {}", device.name, device.summary).to_lowercase().contains(&query) {
+                                    continue;
+                                }
+                                let idle = self.recorder.is_none() && self.midi_take.is_none();
+                                let row = eg_list_row(ui, EgGlyph::Square, device.name, "NATIVE", false, idle)
+                                    .on_hover_text(format!("{} Click to load it on the selected MIDI track, or drag it onto a MIDI track or empty space.", device.summary))
+                                    .on_disabled_hover_text("Finish the active take to change instruments.");
+                                row.dnd_set_drag_payload(LibraryItem::Native(device.bank));
+                                if row.clicked() {
+                                    add_native = Some(device.bank);
+                                }
+                            }
                             self.instrument_rack_browser(
                                 ui,
                                 &query,
@@ -209,7 +240,7 @@ impl Studio {
                                 }
                                 let idle = self.recorder.is_none() && self.midi_take.is_none();
                                 let row = eg_list_row(ui, EgGlyph::Circle, kind.label(), "+ ADD", false, idle)
-                                    .on_hover_text(format!("{} · Click to add to the selected track, or drag onto a track, the FX chain or a mixer strip", effect_description(kind)))
+                                    .help(kind.label(), format!("{} Click to add it to the selected track, or drag it onto a track, the FX chain or a mixer strip.", effect_description(kind)))
                                     .on_disabled_hover_text("Finish the active take to add effects.");
                                 row.dnd_set_drag_payload(LibraryItem::Effect(kind));
                                 if row.clicked() {
@@ -232,7 +263,7 @@ impl Studio {
                                     _ => ("LV2", "Bundle discovered. This format cannot be loaded by this host.", false),
                                 };
                                 let row = eg_list_row(ui, EgGlyph::Square, &label, format, false, usable)
-                                    .on_hover_text(format!("{hint}. Drag onto a track to insert it."))
+                                    .help("PLUG-IN", format!("{hint}. Drag onto a track to insert it."))
                                     .on_disabled_hover_text(hint);
                                 if usable {
                                     row.dnd_set_drag_payload(LibraryItem::Plugin(path.clone()));
@@ -257,9 +288,25 @@ impl Studio {
                                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                                 let tag = path.extension().map(|ext| ext.to_string_lossy().to_uppercase()).unwrap_or_default();
                                 let row = eg_list_row(ui, EgGlyph::Wave, &name, &tag, false, true)
-                                    .on_hover_text(format!("Import: {}\nOr drag onto an Audio track", path.display()));
+                                    .help("SAMPLE", format!("{}. Click to import it, or drag it onto an audio track or a drum pad. Right-click: Open in Sampler.", path.display()));
                                 row.dnd_set_drag_payload(LibraryItem::Sample(path.clone()));
                                 if row.clicked() { import = Some(path.clone()); }
+                                row.context_menu(|ui| {
+                                    if ui.button("Open in Sampler")
+                                        .on_hover_text("Make a new MIDI track with a SAMPLER playing this file.")
+                                        .clicked()
+                                    {
+                                        open_in_sampler = Some(path.clone());
+                                        ui.close();
+                                    }
+                                    if ui.button("Import to an audio track")
+                                        .on_hover_text("Place this file on an audio track.")
+                                        .clicked()
+                                    {
+                                        import = Some(path.clone());
+                                        ui.close();
+                                    }
+                                });
                             }
                             if self.sample_paths.is_empty() {
                                 ui.label(egui::RichText::new("Add a folder to discover audio")
@@ -275,13 +322,13 @@ impl Studio {
                                     ui.label(egui::RichText::new(format!("▱  {}",
                                         path.file_name().unwrap_or_default().to_string_lossy()))
                                         .size(11.0).color(STUDIO_TEXT))
-                                        .on_hover_text(path.display().to_string());
+                                        .help("FOLDER", format!("Indexed folder: {}.", path.display()));
                                 }
                             }
                             ui.add_space(5.0);
                             ui.horizontal_wrapped(|ui| {
-                                if ui.small_button("+ Folder").on_hover_text("Index a folder of samples").clicked() { add_folder = true; }
-                                if ui.small_button("+ Audio file").on_hover_text("Import a file onto an audio track").clicked() {
+                                if ui.small_button("+ Folder").help("ADD FOLDER", "Add a folder of samples to the Library.").clicked() { add_folder = true; }
+                                if ui.small_button("+ Audio file").help("ADD AUDIO FILE", "Import an audio file onto an audio track.").clicked() {
                                     import = Self::pick_path(false, true);
                                 }
                             });
@@ -303,13 +350,19 @@ impl Studio {
         }
         if refresh { self.refresh_library(); }
         if rescan_soundfonts { self.rescan_soundfonts(); }
-        if let Some((kind, preset)) = add_native {
+        if let Some((kind, preset)) = add_builtin {
             self.assign_native_device(kind, preset);
         }
         if let Some(preset) = add_instrument {
             self.assign_preset_to_selected_or_new(preset);
         }
         if let Some(kind) = add_fx { self.add_builtin_effect(kind); }
+        if let Some(bank) = add_native {
+            let target = self.selected_track.filter(|id| self.project.tracks.iter()
+                .any(|track| track.id == *id && track.kind == TrackKind::Midi));
+            self.load_native_device(target, bank);
+        }
+        if let Some(path) = open_in_sampler { self.open_in_sampler(path); }
         if let Some(path) = select_plugin {
             self.select_plugin_bundle(path);
             self.detail = Detail::Fx;

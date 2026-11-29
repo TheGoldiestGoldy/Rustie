@@ -128,10 +128,10 @@ fn automation_lane_ui(
     ] {
         let response = ui.interact(key_rect,
             egui::Id::new(("automation-key", track.id, lane_index, salt)), Sense::click())
-            .on_hover_text(if salt == "on" {
-                "Play this automation lane (off keeps the track fader)"
+            .help(if salt == "on" { "AUTOMATION ON" } else { "REMOVE LANE" }, if salt == "on" {
+                "Play this automation lane. Off leaves the track's own setting in charge."
             } else {
-                "Remove this automation lane"
+                "Remove this automation lane and its points."
             });
         let fill = if response.hovered() { EG_STEEL } else { EG_GRAPHITE };
         painter.rect_filled(key_rect, 2.0, fill);
@@ -188,6 +188,8 @@ fn automation_lane_ui(
 
     let response = ui.interact(body, egui::Id::new(("automation-lane", track.id, lane_index)),
         Sense::click_and_drag());
+    help_at(ui, header, "AUTOMATION", format!("{} changes over time on this track.", lane.target.label()));
+    help_at(ui, body, "AUTOMATION", "Click adds a point, drag moves, right-click removes.");
     let pointer = response.interact_pointer_pos().or(response.hover_pos());
     let hit = pointer.and_then(|pos| {
         points.iter().position(|p| p.distance(pos) <= GRAB_PX)
@@ -299,7 +301,7 @@ fn loop_bracket_ui(
         }
     }
     let response = ui.interact(zone, egui::Id::new("arrangement_loop_zone"), Sense::click_and_drag())
-        .on_hover_text("Loop bracket: drag to draw, drag an edge to resize, drag inside to move, double-click to switch the loop on or off");
+        .help("LOOP BRACKET", "Drag to draw or move the loop. Double-click: on/off.");
     let pointer = response.interact_pointer_pos().or(response.hover_pos());
     let edge_hit = |pos: Pos2| -> Option<LoopDragKind> {
         let range = current.filter(|r| r.is_valid())?;

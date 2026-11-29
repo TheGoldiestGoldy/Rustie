@@ -1,0 +1,447 @@
+// Sidechain keys: which track keys which COMP, cycle checks, and the graph
+// routes they compile to. The engine side lives in daw-engine graph.rs
+// (`GraphBuilder::sidechain_slot`) and effects.rs (`KeyPath`).
+
+/// Every enabled, keyed COMP in the project as
+/// `(keyed track, effect slot, source track)`, in track and chain order.
+fn project_sidechains(project: &daw_core::Project) -> Vec<(u64, usize, u64)> {
+    project
+        .tracks
+        .iter()
+        .flat_map(|track| {
+            track
+                .effects
+                .iter()
+                .take(daw_engine::effects::KEY_SLOTS)
+                .enumerate()
+                .filter(|(_, effect)| {
+                    effect.enabled && effect.kind == BuiltinEffectKind::Compressor
+                })
+                .filter_map(move |(slot, effect)| {
+                    effect
+                        .sidechain
+                        .as_ref()
+                        .map(|key| (track.id, slot, key.source_track))
+                })
+        })
+        .collect()
+}
+
+/// True when keying `to` from `from` would make the graph loop: `to`
+/// already feeds `from` through group routing or other accepted keys.
+/// Self-keys count as loops.
+fn sidechain_would_cycle(
+    project: &daw_core::Project,
+    accepted: &[(u64, u64)],
+    from: u64,
+    to: u64,
+) -> bool {
+    if from == to {
+        return true;
+    }
+    let mut stack = vec![to];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(track_id) = stack.pop() {
+        if track_id == from {
+            return true;
+        }
+        if !seen.insert(track_id) {
+            continue;
+        }
+        if let Some(track) = project.tracks.iter().find(|t| t.id == track_id)
+            && let Some(group) = project.group_of(track)
+        {
+            stack.push(group.id);
+        }
+        stack.extend(
+            accepted
+                .iter()
+                .filter(|(source, _)| *source == track_id)
+                .map(|(_, keyed)| *keyed),
+        );
+    }
+    false
+}
+
+/// Track-level key routes that are safe to compile, as
+/// `(keyed track, slot, source track)`. Missing sources, self-keys and keys
+/// that would loop are dropped, so those compressors fall back to self-key.
+fn resolved_sidechains(project: &daw_core::Project) -> Vec<(u64, usize, u64)> {
+    let mut accepted_pairs: Vec<(u64, u64)> = Vec::new();
+    let mut resolved = Vec::new();
+    for (keyed, slot, source) in project_sidechains(project) {
+        let source_ok = project
+            .tracks
+            .iter()
+            .any(|t| t.id == source && sidechain_source_kind(t.kind));
+        if !source_ok {
+            continue;
+        }
+        let known = accepted_pairs.contains(&(source, keyed));
+        if !known && sidechain_would_cycle(project, &accepted_pairs, source, keyed) {
+            continue;
+        }
+        if !known {
+            accepted_pairs.push((source, keyed));
+        }
+        resolved.push((keyed, slot, source));
+    }
+    resolved
+}
+
+fn sidechain_source_kind(kind: TrackKind) -> bool {
+    matches!(kind, TrackKind::Audio | TrackKind::Midi | TrackKind::Group)
+}
+
+/// Add the key routes for every resolved sidechain. `nodes` maps each track
+/// to the graph nodes that carry its effect rack (audio clips, MIDI nodes,
+/// group bus); every source node feeds every keyed node.
+fn add_sidechain_routes(
+    builder: &mut GraphBuilder,
+    project: &daw_core::Project,
+    nodes: &HashMap<u64, Vec<u32>>,
+) {
+    for (keyed, slot, source) in resolved_sidechains(project) {
+        let (Some(sources), Some(targets)) = (nodes.get(&source), nodes.get(&keyed)) else {
+            continue;
+        };
+        for &from in sources {
+            for &to in targets {
+                builder.sidechain_slot(from, to, slot);
+            }
+        }
+    }
+}
+
+const KEY_HPF_HELP: &str =
+    "Cuts lows from the key so only punches duck. Double-click: off.";
+const LISTEN_HELP: &str = "Hear the filtered key instead, to tune the HPF.";
+const KEY_SOURCE_HELP: &str = "Track that drives this COMP. NONE uses itself.";
+const KEY_GAIN_HELP: &str = "Key level into the detector. Double-click resets.";
+
+/// One entry of a COMP's KEY selector.
+#[derive(Clone, Debug, PartialEq)]
+struct KeyChoice {
+    track_id: u64,
+    name: String,
+    /// Picking it would make the graph loop; shown disabled.
+    loops: bool,
+}
+
+/// KEY selector entries for the COMP at `slot` on `track_id`: every other
+/// audio, MIDI or group track, flagged when keying from it would loop given
+/// the project's other keys.
+fn sidechain_choices(project: &daw_core::Project, track_id: u64, slot: usize) -> Vec<KeyChoice> {
+    let others: Vec<(u64, u64)> = project_sidechains(project)
+        .into_iter()
+        .filter(|(keyed, other_slot, _)| !(*keyed == track_id && *other_slot == slot))
+        .map(|(keyed, _, source)| (source, keyed))
+        .collect();
+    project
+        .tracks
+        .iter()
+        .filter(|t| t.id != track_id && sidechain_source_kind(t.kind))
+        .map(|t| KeyChoice {
+            track_id: t.id,
+            name: t.name.to_uppercase(),
+            loops: sidechain_would_cycle(project, &others, t.id, track_id),
+        })
+        .collect()
+}
+
+impl Studio {
+    /// Latest loudest key level reaching any keyed COMP on this track,
+    /// as linear peak, for the KEY LED.
+    fn track_key_level(&self, track_id: u64) -> f32 {
+        let (Some(driver), Some(track)) = (
+            self.driver.as_ref(),
+            self.project.tracks.iter().find(|t| t.id == track_id),
+        ) else {
+            return 0.0;
+        };
+        let telemetry = driver.telemetry();
+        Self::track_meter_nodes(track)
+            .into_iter()
+            .filter_map(|node| telemetry.node_key_level.peak_of(node))
+            .filter(|level| level.is_finite())
+            .fold(0.0_f32, f32::max)
+    }
+
+    /// KEY row of a COMP card: source selector, HPF, key gain, LISTEN and the
+    /// key LED. `choices` comes from [`sidechain_choices`]. Returns true when
+    /// a setting changed.
+    fn draw_comp_key_row(
+        ui: &mut egui::Ui,
+        choices: &[KeyChoice],
+        track_id: u64,
+        index: usize,
+        sidechain: &mut Option<daw_core::SidechainConfig>,
+        key_level: f32,
+        enabled: bool,
+    ) -> bool {
+        let mut changed = false;
+        let current = sidechain.as_ref().map(|key| key.source_track);
+        let current_choice = current.and_then(|id| choices.iter().find(|c| c.track_id == id));
+        let missing = current.is_some() && current_choice.is_none();
+        let looped = current_choice.is_some_and(|choice| choice.loops);
+        let current_name = current.map(|_| {
+            current_choice.map_or_else(|| "MISSING · SELF".to_owned(), |c| c.name.clone())
+        });
+        ui.add_space(2.0);
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    let title = egui::RichText::new("SIDECHAIN KEY")
+                        .font(eg_mono(9.0))
+                        .color(EG_ASH);
+                    ui.label(title)
+                        .help("SIDECHAIN KEY", "Which track's signal drives this compressor.");
+                    // Key LED: lit when key signal reaches the detector.
+                    let lit = enabled && current.is_some() && key_level > 0.003;
+                    let (led, led_response) =
+                        ui.allocate_exact_size(Vec2::new(14.0, 14.0), Sense::hover());
+                    eg_led(ui.painter(), led.center(), lit, EG_EMBER);
+                    led_response.help("KEY LED", "Lights while key signal reaches the compressor.");
+                });
+                egui::ComboBox::from_id_salt(("comp-key", track_id, index))
+                    .width(132.0)
+                    .selected_text(
+                        egui::RichText::new(current_name.as_deref().unwrap_or("NONE · SELF"))
+                            .font(eg_mono(10.0))
+                            .color(if current.is_some() { EG_EMBER } else { EG_BONE }),
+                    )
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(current.is_none(), "NONE · SELF")
+                            .help("KEY", "Detect from this track's own signal.")
+                            .clicked()
+                        {
+                            *sidechain = None;
+                            changed = true;
+                        }
+                        for choice in choices {
+                            let response = ui
+                                .add_enabled(
+                                    !choice.loops,
+                                    egui::Button::selectable(
+                                        current == Some(choice.track_id),
+                                        choice.name.as_str(),
+                                    ),
+                                )
+                                .help("KEY SOURCE", "Duck this track whenever that track plays.")
+                                .on_disabled_hover_text(
+                                    "Not available: this key would feed back into itself.",
+                                );
+                            if response.clicked() {
+                                match sidechain.as_mut() {
+                                    Some(key) => key.source_track = choice.track_id,
+                                    None => {
+                                        let key = daw_core::SidechainConfig::new(choice.track_id);
+                                        *sidechain = Some(key);
+                                    }
+                                }
+                                changed = true;
+                            }
+                        }
+                    })
+                    .response
+                    .help("SIDECHAIN KEY", KEY_SOURCE_HELP);
+                if let Some(key) = sidechain.as_mut() {
+                    let listen = eg_key(
+                        ui,
+                        ("comp-listen", track_id, index),
+                        Vec2::new(54.0, 22.0),
+                        "LISTEN",
+                        key.listen,
+                        EgKeyStyle::Toggle,
+                    )
+                    .help("LISTEN", LISTEN_HELP);
+                    if listen.clicked() {
+                        key.listen = !key.listen;
+                        changed = true;
+                    }
+                }
+                if looped {
+                    ui.label(
+                        egui::RichText::new("KEY LOOP · USING SELF KEY")
+                            .font(eg_mono(9.0))
+                            .color(EG_EMBER_HI),
+                    );
+                } else if missing {
+                    ui.label(
+                        egui::RichText::new("KEY TRACK GONE · USING SELF KEY")
+                            .font(eg_mono(9.0))
+                            .color(EG_EMBER_HI),
+                    );
+                }
+            });
+            if let Some(key) = sidechain.as_mut() {
+                ui.add_space(8.0);
+                // 0 on the HPF knob means off; anything above snaps into 30..500 Hz.
+                changed |= eg_device_knob(
+                    ui,
+                    ("comp-key-hpf", track_id, index),
+                    "KEY HPF",
+                    &mut key.hpf_hz,
+                    0.0..=500.0,
+                    0.0,
+                    |v| if v < 30.0 { "OFF".to_owned() } else { format!("{v:.0} Hz") },
+                    KEY_HPF_HELP,
+                );
+                if key.hpf_hz > 0.0 && key.hpf_hz < 30.0 {
+                    key.hpf_hz = if key.hpf_hz < 15.0 { 0.0 } else { 30.0 };
+                }
+                changed |= eg_device_knob(
+                    ui,
+                    ("comp-key-gain", track_id, index),
+                    "KEY GAIN",
+                    &mut key.key_gain_db,
+                    -24.0..=24.0,
+                    0.0,
+                    |v| format!("{v:+.1} dB"),
+                    KEY_GAIN_HELP,
+                );
+            }
+        });
+        changed
+    }
+}
+
+#[cfg(test)]
+mod sidechain_tests {
+    use super::*;
+
+    fn comp_keyed_by(source: u64) -> BuiltinEffect {
+        let mut comp = BuiltinEffect::new(BuiltinEffectKind::Compressor);
+        comp.sidechain = Some(daw_core::SidechainConfig::new(source));
+        comp
+    }
+
+    #[test]
+    fn loops_self_keys_and_missing_sources_are_dropped() {
+        let mut project = daw_core::Project::new("keys", daw_core::time::Tempo::default());
+        let mut group = Track::new(10, "Bus", TrackKind::Group);
+        let kick = Track::new(1, "Kick", TrackKind::Audio);
+        let mut bass = Track::new(2, "Bass", TrackKind::Audio);
+        bass.group_id = Some(10);
+        bass.effects.push(comp_keyed_by(1));
+        let mut pad = Track::new(3, "Pad", TrackKind::Midi);
+        pad.effects.push(comp_keyed_by(99)); // missing
+        pad.effects.push(comp_keyed_by(3)); // self
+        // The bus keyed from its own child is fine: bass renders first anyway.
+        group.effects.push(comp_keyed_by(2));
+        project.tracks.extend([kick, bass, pad, group]);
+        assert!(!sidechain_would_cycle(&project, &[], 1, 2));
+        assert!(sidechain_would_cycle(&project, &[], 10, 2), "child keyed from its own bus");
+        assert!(!sidechain_would_cycle(&project, &[], 2, 10), "bus keyed from its child");
+        assert!(sidechain_would_cycle(&project, &[(1, 2)], 2, 1));
+        assert_eq!(
+            resolved_sidechains(&project),
+            vec![(2, 0, 1), (10, 0, 2)],
+            "missing source and self-key fall back to self"
+        );
+        // A key pair that loops (only reachable by editing the file, the KEY
+        // selector disables it) resolves in track order: the earlier track's
+        // key stands and the later one self-keys. Never a graph error.
+        project.tracks[0].effects.push(comp_keyed_by(2));
+        assert_eq!(resolved_sidechains(&project), vec![(1, 0, 2), (10, 0, 2)]);
+        assert!(sidechain_choices(&project, 2, 0).iter().any(|c| c.track_id == 1 && c.loops));
+        assert!(sidechain_choices(&project, 2, 0).iter().all(|c| c.track_id != 2));
+    }
+
+    fn write_sine_wav(path: &std::path::Path, freq: f32, amp: f32, frames: usize) {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut wav = hound::WavWriter::create(path, spec).unwrap();
+        for i in 0..frames {
+            let x = (std::f32::consts::TAU * freq * i as f32 / 48_000.0).sin() * amp;
+            wav.write_sample(x).unwrap();
+        }
+        wav.finalize().unwrap();
+    }
+
+    fn audio_track(id: u64, clip_id: u64, name: &str, source: std::path::PathBuf) -> Track {
+        let mut track = Track::new(id, name, TrackKind::Audio);
+        track.clips.push(Clip {
+            id: clip_id,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(PPQ * 4),
+            kind: ClipKind::Audio(AudioClip {
+                source,
+                warped: false,
+                source_offset_frames: 0,
+                gain: 1.0,
+                fade_in_ms: 0,
+                fade_out_ms: 0,
+            }),
+            scale_override: None,
+            groove: None,
+        });
+        track
+    }
+
+    #[test]
+    fn ghost_kick_ducks_the_bass_in_the_compiled_and_exported_graph() {
+        let dir = std::env::temp_dir().join(format!("rusty-sidechain-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let kick_wav = dir.join("kick.wav");
+        let bass_wav = dir.join("bass.wav");
+        write_sine_wav(&kick_wav, 50.0, 0.9, 96_000);
+        write_sine_wav(&bass_wav, 110.0, 0.05, 96_000);
+
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        studio.project = daw_core::Project::new("Ducking", daw_core::time::Tempo::default());
+        let mut kick = audio_track(1, 11, "Kick", kick_wav);
+        kick.muted = true; // ghost kick: keys pre-fader, never heard
+        let mut bass = audio_track(2, 21, "Bass", bass_wav);
+        let mut comp = BuiltinEffect::new(BuiltinEffectKind::Compressor);
+        comp.threshold_db = -30.0;
+        comp.ratio = 10.0;
+        comp.attack_ms = 2.0;
+        bass.effects.push(comp);
+        let mut synth = Track::new(3, "Pad", TrackKind::Midi);
+        synth.effects.push(comp_keyed_by(1));
+        studio.project.tracks.extend([kick, bass, synth]);
+        studio.next_id = 100;
+
+        let bass_energy = |studio: &mut Studio| {
+            let mut graph = studio.compiled_graph_with_live(false).unwrap();
+            (0..48_000_u64)
+                .map(|frame| graph.render_frame(frame).left)
+                .skip(24_000)
+                .map(|x| x * x)
+                .sum::<f32>()
+        };
+        let self_keyed = bass_energy(&mut studio);
+        studio.project.tracks[1].effects[0].sidechain = Some(daw_core::SidechainConfig::new(1));
+        let graph = studio.compiled_graph_with_live(false).unwrap();
+        let kick_node = Studio::clip_audio_node(11).unwrap();
+        assert!(graph.has_sidechain(kick_node, Studio::clip_audio_node(21).unwrap()));
+        assert!(graph.has_sidechain(kick_node, Studio::track_midi_node(3).unwrap()));
+        let ducked = bass_energy(&mut studio);
+        let reduction_db = 10.0 * (self_keyed / ducked).log10();
+        assert!(reduction_db > 15.0, "bass ducked by {reduction_db} dB");
+
+        // Offline export renders the same keyed graph.
+        let path = dir.join("mix.wav");
+        let peak = render_mix_to_wav(
+            studio.compiled_graph_with_live(false).unwrap(),
+            &[],
+            48_000,
+            &path,
+            48_000,
+        )
+        .unwrap();
+        assert!(peak > 0.0 && peak < 0.05 * 0.5, "exported bass peak {peak}");
+
+        // Deleting the key track falls back to self-key without a graph error.
+        studio.project.tracks.remove(0);
+        assert!((bass_energy(&mut studio) - self_keyed).abs() <= self_keyed * 1e-6);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

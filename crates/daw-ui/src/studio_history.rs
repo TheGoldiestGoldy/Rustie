@@ -134,6 +134,7 @@ impl Studio {
             self.project.tracks.iter().any(|t| t.id == *track && t.session_slots.values().any(|c|c.id == *clip)));
         self.dirty = true;
         self.status = if redo {"Redid project edit".into()} else {"Undid project edit".into()};
+        self.sync_native_handles();
         self.restart_for_edit();
     }
 }
@@ -182,6 +183,7 @@ mod history_tests {
                 start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ),
             }]}),
             scale_override: None,
+            groove: None,
         });
         project.tracks.push(track);
         let mut history = ProjectHistory::new(&project);

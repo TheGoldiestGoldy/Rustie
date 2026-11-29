@@ -7,7 +7,7 @@
 // and numbered page keys. Parameter edits go straight to the device's
 // lock-free store, so knobs are heard while dragging with no graph rebuild.
 
-use daw_engine::{NativeKind, NativeParamStore};
+use daw_engine::{NativeKind as BuiltinKind, NativeParamStore};
 
 const NATIVE_INK: Color32 = EG_CHASSIS_INK;
 const NATIVE_DIM: Color32 = Color32::from_rgb(111, 108, 102);
@@ -16,7 +16,7 @@ const NATIVE_EDGE: Color32 = Color32::from_rgb(189, 186, 178);
 /// Saved values for `kind`, falling back to the stored preset name and then
 /// to the first factory preset. Always returns exactly one value per
 /// parameter.
-fn native_values_for(instrument: &BuiltinInstrument, kind: NativeKind) -> Vec<f32> {
+fn native_values_for(instrument: &BuiltinInstrument, kind: BuiltinKind) -> Vec<f32> {
     match instrument.native_params.as_deref() {
         Some(values) => kind.sanitize(values),
         None => kind
@@ -52,7 +52,7 @@ struct NativePanelState {
 
 impl Studio {
     /// The Rusty native device on `track_id`, if any.
-    fn native_device_of(&self, track_id: u64) -> Option<(NativeKind, Vec<f32>, String)> {
+    fn native_device_of(&self, track_id: u64) -> Option<(BuiltinKind, Vec<f32>, String)> {
         let instrument = self
             .project
             .tracks
@@ -60,13 +60,13 @@ impl Studio {
             .find(|track| track.id == track_id && track.kind == TrackKind::Midi)?
             .instrument
             .as_ref()?;
-        let kind = NativeKind::from_bank(&instrument.bank)?;
+        let kind = BuiltinKind::from_bank(&instrument.bank)?;
         Some((kind, native_values_for(instrument, kind), instrument.preset.clone()))
     }
 
     /// Put `kind` with factory preset `preset` on the selected MIDI track, or
     /// on a new MIDI track when none is selected.
-    fn assign_native_device(&mut self, kind: NativeKind, preset: usize) {
+    fn assign_native_device(&mut self, kind: BuiltinKind, preset: usize) {
         if self.recorder.is_some() || self.midi_take.is_some() {
             self.status = "Finish the take before changing instruments".into();
             return;
@@ -131,11 +131,11 @@ impl Studio {
         &self,
         ui: &mut egui::Ui,
         query: &str,
-        add: &mut Option<(NativeKind, usize)>,
+        add: &mut Option<(BuiltinKind, usize)>,
     ) {
         let query = query.to_lowercase();
         let idle = self.recorder.is_none() && self.midi_take.is_none();
-        for kind in NativeKind::ALL {
+        for kind in BuiltinKind::ALL {
             let Some(device) = daw_core::native_device(kind.bank()) else { continue };
             let device_matches = query.is_empty()
                 || format!("{} {} {}", device.name, kind.role(), device.summary)
@@ -167,7 +167,7 @@ impl Studio {
                 kind.presets().len()
             ))
             .on_disabled_hover_text("Finish the active take to change instruments.");
-            row.dnd_set_drag_payload(LibraryItem::Native(kind, 0));
+            row.dnd_set_drag_payload(LibraryItem::Device(kind, 0));
             if row.clicked() {
                 *add = Some((kind, 0));
             }
@@ -191,7 +191,7 @@ impl Studio {
                                 .sense(Sense::click_and_drag()),
                         )
                         .on_hover_text(format!("Load {} {name}", device.name));
-                    button.dnd_set_drag_payload(LibraryItem::Native(kind, index));
+                    button.dnd_set_drag_payload(LibraryItem::Device(kind, index));
                     if button.clicked() {
                         *add = Some((kind, index));
                     }
@@ -339,7 +339,7 @@ impl Studio {
         ui.add_space(6.0);
         let mut chosen = None;
         ui.horizontal_wrapped(|ui| {
-            for kind in NativeKind::ALL {
+            for kind in BuiltinKind::ALL {
                 let Some(device) = daw_core::native_device(kind.bank()) else { continue };
                 let (rect, response) =
                     ui.allocate_exact_size(Vec2::new(160.0, 84.0), Sense::click());
@@ -371,7 +371,7 @@ impl Studio {
 /// preset arrows are clicked.
 fn draw_native_lcd(
     ui: &mut egui::Ui,
-    kind: NativeKind,
+    kind: BuiltinKind,
     values: &[f32],
     preset_index: Option<usize>,
     preset_name: &str,
@@ -483,13 +483,13 @@ mod native_device_tests {
         let mut studio = studio();
         studio.selected_track = None;
         let tracks = studio.project.tracks.len();
-        studio.assign_native_device(NativeKind::Poly, 3);
+        studio.assign_native_device(BuiltinKind::Poly, 3);
         assert_eq!(studio.project.tracks.len(), tracks + 1);
         let id = studio.selected_track.unwrap();
         let (kind, values, preset) = studio.native_device_of(id).unwrap();
-        assert_eq!(kind, NativeKind::Poly);
-        assert_eq!(preset, NativeKind::Poly.presets()[3].name);
-        assert_eq!(values, NativeKind::Poly.presets()[3].values);
+        assert_eq!(kind, BuiltinKind::Poly);
+        assert_eq!(preset, BuiltinKind::Poly.presets()[3].name);
+        assert_eq!(values, BuiltinKind::Poly.presets()[3].values);
         assert!(studio.soundfont_rebuild_pending);
         assert_eq!(studio.device_tab, DeviceTab::Native);
     }
@@ -498,7 +498,7 @@ mod native_device_tests {
     fn knob_edits_reach_the_shared_store_and_survive_a_save() {
         let mut studio = studio();
         studio.selected_track = None;
-        studio.assign_native_device(NativeKind::Piano, 0);
+        studio.assign_native_device(BuiltinKind::Piano, 0);
         let id = studio.selected_track.unwrap();
         let mut values = studio.native_device_of(id).unwrap().1;
         values[4] = 0.111;
@@ -507,14 +507,14 @@ mod native_device_tests {
         let json = serde_json::to_string(&studio.project).unwrap();
         let project: Project = serde_json::from_str(&json).unwrap();
         let instrument = project.tracks.iter().find(|t| t.id == id).unwrap().instrument.clone().unwrap();
-        assert_eq!(native_values_for(&instrument, NativeKind::Piano)[4], 0.111);
+        assert_eq!(native_values_for(&instrument, BuiltinKind::Piano)[4], 0.111);
     }
 
     #[test]
     fn old_assignments_without_values_use_their_preset() {
-        let instrument = BuiltinInstrument::new(NativeKind::Fm.bank(), "Harpsichord");
-        let index = NativeKind::Fm.preset_index("Harpsichord").unwrap();
-        assert_eq!(native_values_for(&instrument, NativeKind::Fm), NativeKind::Fm.presets()[index].values);
+        let instrument = BuiltinInstrument::new(BuiltinKind::Fm.bank(), "Harpsichord");
+        let index = BuiltinKind::Fm.preset_index("Harpsichord").unwrap();
+        assert_eq!(native_values_for(&instrument, BuiltinKind::Fm), BuiltinKind::Fm.presets()[index].values);
     }
 
     #[test]
@@ -528,7 +528,7 @@ mod native_device_tests {
         let ctx = eg_test_context();
         let creation = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut studio = Studio::new(&creation, None);
-        for kind in [None, Some(NativeKind::Piano), Some(NativeKind::EPiano), Some(NativeKind::Poly), Some(NativeKind::Fm)] {
+        for kind in [None, Some(BuiltinKind::Piano), Some(BuiltinKind::EPiano), Some(BuiltinKind::Poly), Some(BuiltinKind::Fm)] {
             if let Some(kind) = kind {
                 studio.selected_track = None;
                 studio.assign_native_device(kind, 1);

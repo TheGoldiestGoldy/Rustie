@@ -60,6 +60,16 @@ The five drum kits (Boom, Punch, Tight, Dust, Steel) are synthesised in code by 
 
 Rusty uses the Symphonia audio decoders (`symphonia` and `symphonia-*` 0.5.5), which are licensed under MPL-2.0. They are used unmodified from crates.io. Their source is available at https://github.com/pdeljanov/Symphonia and on crates.io at the exact versions pinned in `Cargo.lock`. The MPL-2.0 text is included in `THIRD_PARTY_LICENSES.txt`.
 
+## Designs studied (no code copied)
+
+| Rusty part | Based on | Licence | What was used |
+|---|---|---|---|
+| COMP sidechain key detector (`crates/daw-engine/src/effects.rs`, `KeyPath`) | [`dasp_envelope`](https://github.com/RustAudio/dasp) `Detector` (RustAudio dasp project) | MIT OR Apache-2.0 | The structure of the envelope follower: rectify the stereo frame to a peak level, then a branching one-pole that picks a rise or fall coefficient by comparing the new level with the last envelope (`env = level + (env - level) * coeff`, coefficient `exp(-1 / frames)`). Rusty adds its own peak hold in front of the fall so low kick keys do not ripple. The code was written from scratch; `dasp_envelope` is not a dependency. |
+| COMP key high-pass | Robert Bristow-Johnson, *Audio EQ Cookbook* (published formulas, already used for EQ8) | Formulas, no licence needed | Second-order high-pass coefficients with Butterworth Q. |
+
+- The SAMPLER's low-pass filter follows the trapezoidal-integrated state-variable filter described in Andrew Simper, "Linear Trapezoidal Integrated SVF" (Cytomic technical paper, 2013, https://cytomic.com/technical-papers). The paper is a public description of the method; Rusty's implementation in `crates/daw-engine/src/sampler.rs` is written from it.
+- DRUM RACK and SAMPLER interpolation uses the standard four-point, third-order Hermite formula (public domain mathematics).
+
 ## Not distributed
 
 - No third-party plug-in binary (CLAP, VST3 or VST2), SoundFont bank or sample library is distributed. The only third-party sample data are the two small mda tables credited above. Plug-ins and SoundFonts are found on the user's own system at run time.

@@ -322,6 +322,9 @@ pub struct BuiltinInstrument {
     /// SYN-1, FM-1). `preset` holds the factory preset name it started from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_params: Option<Vec<f32>>,
+    /// SAMPLER settings. Only set when `bank` is `SAMPLER_BANK`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampler: Option<crate::sampler::SamplerState>,
 }
 
 impl BuiltinInstrument {
@@ -332,27 +335,25 @@ impl BuiltinInstrument {
             lnf1_params: None,
             drum_rack: None,
             native_params: None,
+            sampler: None,
         }
     }
 
     pub fn lnf1(params: [f32; 20]) -> Self {
         Self {
-            bank: LNF1_BANK.into(),
-            preset: LNF1_BANK.into(),
             lnf1_params: Some(params),
-            drum_rack: None,
-            native_params: None,
+            ..Self::new(LNF1_BANK, LNF1_BANK)
         }
     }
 
     /// A native DRUM RACK assignment with the given pads.
     pub fn drum_rack(state: crate::drum_rack::DrumRackState) -> Self {
         Self {
-            bank: crate::drum_rack::DRUM_RACK_BANK.into(),
-            preset: crate::drum_rack::DRUM_RACK_BANK.into(),
-            lnf1_params: None,
             drum_rack: Some(state),
-            native_params: None,
+            ..Self::new(
+                crate::drum_rack::DRUM_RACK_BANK,
+                crate::drum_rack::DRUM_RACK_BANK,
+            )
         }
     }
 
@@ -362,6 +363,17 @@ impl BuiltinInstrument {
         Self {
             native_params: Some(params),
             ..Self::new(bank, preset)
+        }
+    }
+
+    /// A native SAMPLER assignment.
+    pub fn sampler(state: crate::sampler::SamplerState) -> Self {
+        Self {
+            sampler: Some(state),
+            ..Self::new(
+                crate::drum_rack::SAMPLER_BANK,
+                crate::drum_rack::SAMPLER_BANK,
+            )
         }
     }
 

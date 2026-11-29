@@ -83,13 +83,21 @@ impl Studio {
         let mut changed_scale = false;
         let mut action: Option<PianoEdit> = None;
         let notes = midi.notes.clone();
+        // Where the groove plays each note, for ghost markers (stored
+        // positions stay editable).
+        let ghosts = self.groove_ghosts(clip);
+        // A drum-rack track names its pad rows (notes 36..51) after the pads.
+        let pad_labels = self.project.tracks.iter()
+            .find(|track| track.all_clips().any(|candidate| candidate.id == clip.id))
+            .and_then(|track| self.drum_pad_labels(track.id));
 
         // Ember/Grid toolbar: display-face title, keys for toggles, mono
         // labels that whisper and values that speak.
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("PIANO ROLL").font(eg_display(13.0)).color(EG_BONE));
             ui.label(egui::RichText::new(format!("{:02} NOTES", notes.len()))
-                .font(eg_mono(9.5)).color(EG_ASH));
+                .font(eg_mono(9.5)).color(EG_ASH))
+                .help("NOTES", "Number of notes in this clip.");
             ui.add_space(EG_GRID);
             ui.label(egui::RichText::new("SCALE").font(eg_mono(9.0)).color(EG_ASH));
             egui::ComboBox::from_id_salt("piano_root")
@@ -100,7 +108,7 @@ impl Studio {
                             changed_scale = true;
                         }
                     }
-                });
+                }).response.help("ROOT", "Root note of the clip's scale.");
             egui::ComboBox::from_id_salt("piano_mode")
                 .selected_text(egui::RichText::new(format!("{mode:?}").to_uppercase()).font(eg_mono(11.0)))
                 .width(116.0).show_ui(ui, |ui| {
@@ -108,19 +116,19 @@ impl Studio {
                         if ui.selectable_value(&mut mode, value, format!("{value:?}"))
                             .changed() { changed_scale = true; }
                     }
-                });
+                }).response.help("SCALE", "Scale used for tinting, folding and the in-key guard.");
             ui.add_space(EG_GRID);
             let key = Vec2::new(78.0, 24.0);
             if eg_key(ui, "piano-highlight", key, "HIGHLIGHT", self.scale_highlight, EgKeyStyle::Toggle)
-                .on_hover_text("Tint rows in the scale; the root row is ember").clicked() {
+                .help("SCALE TINT", "Tint the rows in the scale. The root row is ember.").clicked() {
                 self.scale_highlight = !self.scale_highlight;
             }
             if eg_key(ui, "piano-fold", Vec2::new(54.0, 24.0), "FOLD", self.fold, EgKeyStyle::Toggle)
-                .on_hover_text("Show only the pitches in the scale").clicked() {
+                .help("FOLD", "Show only the pitches in the scale.").clicked() {
                 self.fold = !self.fold;
             }
             if eg_key(ui, "piano-in-key", Vec2::new(64.0, 24.0), "IN KEY", self.scale_lock, EgKeyStyle::Toggle)
-                .on_hover_text("Only allow drawing notes in the scale").clicked() {
+                .help("IN KEY", "Only allow new notes in the scale.").clicked() {
                 self.scale_lock = !self.scale_lock;
             }
             ui.add_space(EG_GRID);
@@ -132,7 +140,7 @@ impl Studio {
                         PianoGrid::Sixteenth, PianoGrid::ThirtySecond] {
                         ui.selectable_value(&mut self.piano_grid, grid, grid.label());
                     }
-                });
+                }).response.help("GRID", "Notes snap to this step when you draw or move them.");
             ui.label(egui::RichText::new("LENGTH").font(eg_mono(9.0)).color(EG_ASH));
             egui::ComboBox::from_id_salt("piano_length")
                 .selected_text(egui::RichText::new(self.piano_note_length.label()).font(eg_mono(11.0)))
@@ -142,7 +150,9 @@ impl Studio {
                         PianoGrid::Sixteenth, PianoGrid::ThirtySecond] {
                         ui.selectable_value(&mut self.piano_note_length, grid, grid.label());
                     }
-                });
+                }).response.help("NOTE LENGTH", "Length of new notes you draw.");
+            ui.add_space(EG_GRID);
+            self.clip_groove_section(ui, clip);
         });
 
         if changed_scale {
@@ -164,17 +174,18 @@ impl Studio {
                     PIANO_NAMES[(note.pitch % 12) as usize], i32::from(note.pitch) / 12 - 1))
                     .font(eg_mono(11.0)).color(EG_EMBER));
                 if eg_key(ui, "piano-dup", Vec2::new(46.0, 22.0), "DUP", false, EgKeyStyle::Toggle)
-                    .on_hover_text("Duplicate the selected note").clicked() {
+                    .help("DUPLICATE NOTE", "Copy the selected note right after itself.").clicked() {
                     action = Some(PianoEdit::Duplicate(index));
                 }
                 if eg_key(ui, "piano-del", Vec2::new(46.0, 22.0), "DEL", false, EgKeyStyle::Toggle)
-                    .on_hover_text("Delete the selected note").clicked() {
+                    .help("DELETE NOTE", "Delete the selected note.").clicked() {
                     action = Some(PianoEdit::Delete(index));
                 }
                 let mut velocity = notes[index].velocity;
                 ui.label(egui::RichText::new("VEL").font(eg_mono(9.0)).color(EG_ASH));
                 if ui.add(egui::Slider::new(&mut velocity, 1..=127)
-                    .show_value(true).trailing_fill(true)).changed() {
+                    .show_value(true).trailing_fill(true))
+                    .help("VELOCITY", "How hard the selected note is played, 1 to 127.").changed() {
                     action = Some(PianoEdit::Velocity(index, velocity));
                 }
             }
@@ -229,6 +240,10 @@ impl Studio {
                 let painter = ui.painter_at(rect);
                 painter.rect_filled(rect, 0.0, EG_VOID);
                 let visible = ui.clip_rect();
+                help_at(ui, Rect::from_min_max(rect.min + Vec2::new(PIANO_KEY_W, 0.0), rect.max), "NOTE GRID",
+                    "Click to draw a note. Right-click a note to delete it. Ctrl+scroll zooms.");
+                help_at(ui, Rect::from_min_size(Pos2::new(visible.left(), rect.top()), Vec2::new(PIANO_KEY_W, rect.height())),
+                    "KEYS", "The pitch of each row. The root row is marked in ember.");
                 if let Some(request) = wheel_zoom_request(ui, ZoomTarget::Detail, visible)
                     .or(key_zoom) {
                     let new_zoom = zoom_by(px_beat, request.factor, PIANO_ZOOM);
@@ -274,7 +289,16 @@ impl Studio {
                     // Light-chassis keyboard, like the native devices.
                     let key_rect = Rect::from_min_size(Pos2::new(rect.left(), y),
                         Vec2::new(PIANO_KEY_W - 1.0, PIANO_ROW_H - 1.0));
-                    if is_black {
+                    let pad_label = pad_labels.as_ref().and_then(|labels| labels.get(&pitch));
+                    if let Some(name) = pad_label {
+                        // Flat pad cell: the pad's name instead of a key.
+                        painter.rect_filled(key_rect, 0.0, Color32::from_rgb(247, 246, 242));
+                        painter.rect_filled(Rect::from_min_size(key_rect.min,
+                            Vec2::new(3.0, key_rect.height())), 0.0, EG_EMBER);
+                        let short: String = name.to_uppercase().chars().take(8).collect();
+                        painter.text(Pos2::new(key_rect.left() + 6.0, y + PIANO_ROW_H * 0.5),
+                            egui::Align2::LEFT_CENTER, short, eg_mono(8.5), EG_CHASSIS_INK);
+                    } else if is_black {
                         painter.rect_filled(key_rect, 0.0, Color32::from_rgb(238, 236, 230));
                         painter.rect_filled(Rect::from_min_size(key_rect.min,
                             Vec2::new(PIANO_KEY_W * 0.62, PIANO_ROW_H - 1.0)), 2.0,
@@ -290,7 +314,7 @@ impl Studio {
                     let label = format!("{}{}", PIANO_NAMES[key], i32::from(pitch) / 12 - 1);
                     let label_color = if key == 0 { EG_CHASSIS_INK }
                         else { Color32::from_rgb(160, 157, 150) };
-                    if !is_black {
+                    if !is_black && pad_label.is_none() {
                         painter.text(Pos2::new(key_rect.right() - 7.0, y + PIANO_ROW_H * 0.5),
                             egui::Align2::RIGHT_CENTER, label, eg_mono(9.0), label_color);
                     }
@@ -408,6 +432,21 @@ impl Studio {
                     if selected && !note.muted {
                         eg_crop_marks(&painter, preview_rect.expand(2.0), EG_EMBER);
                     }
+                    if !dragging && let Some(Some((ghost_start, ghost_end))) = ghosts.get(index) {
+                        let gx = rect.left() + PIANO_KEY_W
+                            + *ghost_start as f32 / PPQ as f32 * px_beat;
+                        let gw = ((ghost_end - ghost_start) as f32 / PPQ as f32 * px_beat).max(6.0);
+                        if (gx - note_rect.left()).abs() >= 1.0 {
+                            let ghost = Rect::from_min_size(Pos2::new(gx, note_rect.top()),
+                                Vec2::new(gw, note_rect.height()));
+                            painter.rect_stroke(ghost, 2.0,
+                                Stroke::new(1.0_f32, EG_EMBER.gamma_multiply(0.75)),
+                                egui::StrokeKind::Inside);
+                            painter.line_segment([Pos2::new(gx + 0.5, ghost.top() - 1.0),
+                                Pos2::new(gx + 0.5, ghost.bottom() + 1.0)],
+                                Stroke::new(2.0_f32, EG_EMBER));
+                        }
+                    }
                     if response.clicked() { self.piano_selected = Some(index); }
                     if response.secondary_clicked() { action = Some(PianoEdit::Delete(index)); }
                     if response.drag_stopped() {
@@ -419,12 +458,14 @@ impl Studio {
                         self.piano_selected = Some(index);
                         self.piano_resize_note = None;
                     }
-                    response.on_hover_text(format!(
-                        "{} • beat {:.2} • length {:.2} beats • velocity {}",
-                        PIANO_NAMES[(note.pitch % 12) as usize],
-                        note.start.ticks() as f32 / PPQ as f32 + 1.0,
-                        note.duration.ticks() as f32 / PPQ as f32, note.velocity
-                    ));
+                    if response.hovered() || response.dragged() {
+                        response.help("NOTE", format!(
+                            "{}{} at beat {:.2}, {:.2} beats, velocity {}. Drag to move, drag the right edge to resize.",
+                            PIANO_NAMES[(note.pitch % 12) as usize], i32::from(note.pitch) / 12 - 1,
+                            note.start.ticks() as f32 / PPQ as f32 + 1.0,
+                            note.duration.ticks() as f32 / PPQ as f32, note.velocity
+                        ));
+                    }
                 }
 
                 // Pin the bar ruler to the scroll viewport. A ruler painted
@@ -435,6 +476,7 @@ impl Studio {
                     Vec2::new(width, PIANO_RULER_H),
                 );
                 painter.rect_filled(pinned, 0.0, EG_CARBON);
+                help_at(ui, pinned, "CLIP RULER", "Bar numbers inside this clip.");
                 painter.line_segment([
                     Pos2::new(pinned.left(), pinned.bottom() - 0.5),
                     Pos2::new(pinned.right(), pinned.bottom() - 0.5),
@@ -512,7 +554,7 @@ impl Studio {
         let duration = clip.duration.ticks().max(4 * PPQ) as f32;
         let lane_response = ui.interact(velocity_rect,
             egui::Id::new(("piano_velocity_lane", clip.id)), Sense::click_and_drag())
-            .on_hover_text("Drag a velocity bar up or down to change that note's velocity (1–127). Release outside the panel is clamped safely.");
+            .help("VELOCITY", "Drag a bar to set that note's velocity.");
         let lane_pointer = lane_response.interact_pointer_pos();
         if lane_response.drag_started()
             && let Some(pos) = lane_pointer {
