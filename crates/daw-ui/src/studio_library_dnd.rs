@@ -1,0 +1,205 @@
+// Drag and drop from the Library onto tracks, the FX chain tab and mixer
+// strips. Library rows stay clickable (click = add to the selected track);
+// dragging a row carries a `LibraryItem` that the drop targets accept.
+
+/// Something dragged out of the Library.
+#[derive(Clone, Debug, PartialEq)]
+enum LibraryItem {
+    Instrument(InstrumentPreset),
+    Effect(BuiltinEffectKind),
+    Plugin(PathBuf),
+    Sample(PathBuf),
+}
+
+impl LibraryItem {
+    fn label(&self) -> String {
+        let file = |path: &PathBuf| path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        match self {
+            Self::Instrument(preset) => preset.name.to_string(),
+            Self::Effect(kind) => kind.label().to_string(),
+            Self::Plugin(path) | Self::Sample(path) => file(path),
+        }
+    }
+}
+
+/// Where a Library item may go. `None` is empty Arrangement space, which
+/// creates a fitting new track.
+fn library_item_accepts(item: &LibraryItem, kind: Option<TrackKind>) -> bool {
+    match (item, kind) {
+        (LibraryItem::Instrument(_), Some(TrackKind::Midi) | None) => true,
+        (LibraryItem::Instrument(_), _) => false,
+        (LibraryItem::Effect(_) | LibraryItem::Plugin(_), Some(_)) => true,
+        (LibraryItem::Effect(_) | LibraryItem::Plugin(_), None) => false,
+        (LibraryItem::Sample(_), Some(TrackKind::Audio) | None) => true,
+        (LibraryItem::Sample(_), _) => false,
+    }
+}
+
+/// Drop target helper: while a Library item hovers `rect`, outline it (ember
+/// when it fits, smoke when it does not). Returns the item on release.
+fn library_drop_on(ui: &egui::Ui, rect: Rect, kind: Option<TrackKind>) -> Option<LibraryItem> {
+    let ctx = ui.ctx();
+    let item = egui::DragAndDrop::payload::<LibraryItem>(ctx)?;
+    let pointer = ctx.input(|input| input.pointer.latest_pos())?;
+    if !rect.contains(pointer) || !ui.clip_rect().contains(pointer) {
+        return None;
+    }
+    let fits = library_item_accepts(&item, kind);
+    ui.painter().rect_stroke(rect.shrink(1.0), 2.0,
+        Stroke::new(1.5_f32, if fits { EG_EMBER } else { EG_SMOKE }), egui::StrokeKind::Inside);
+    if ctx.input(|input| input.pointer.any_released()) {
+        egui::DragAndDrop::take_payload::<LibraryItem>(ctx);
+        return Some((*item).clone());
+    }
+    None
+}
+
+/// Label that follows the pointer while a Library item is dragged.
+fn paint_library_drag_ghost(ctx: &egui::Context) {
+    let Some(item) = egui::DragAndDrop::payload::<LibraryItem>(ctx) else { return };
+    let Some(pointer) = ctx.input(|input| input.pointer.latest_pos()) else { return };
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip,
+        egui::Id::new("library_drag_ghost")));
+    let text = format!("+ {}", item.label().to_uppercase());
+    let galley = painter.layout_no_wrap(text, eg_mono(10.0), EG_VOID);
+    let rect = Rect::from_min_size(pointer + Vec2::new(14.0, 10.0),
+        galley.size() + Vec2::new(12.0, 8.0));
+    painter.rect_filled(rect, 2.0, EG_EMBER);
+    painter.galley(rect.min + Vec2::new(6.0, 4.0), galley, EG_VOID);
+}
+
+impl Studio {
+    /// Apply a dropped Library item to `target` (a track id), or to a new
+    /// track when dropped on empty Arrangement space.
+    fn apply_library_drop(&mut self, target: Option<u64>, item: LibraryItem) {
+        if self.recorder.is_some() || self.midi_take.is_some() {
+            self.status = "Finish the take before changing devices".into();
+            return;
+        }
+        let kind = target.and_then(|id| self.project.tracks.iter().find(|t| t.id == id))
+            .map(|track| track.kind);
+        if target.is_some() && kind.is_none() {
+            return;
+        }
+        if !library_item_accepts(&item, kind) {
+            self.status = match item {
+                LibraryItem::Instrument(_) => "Instruments go on MIDI tracks".into(),
+                LibraryItem::Sample(_) => "Audio files go on Audio tracks".into(),
+                _ => "Drop effects onto a track, the FX chain or a mixer strip".into(),
+            };
+            return;
+        }
+        if let Some(id) = target {
+            self.selected_track = Some(id);
+            self.selected_clip = None;
+        }
+        match item {
+            LibraryItem::Instrument(preset) => {
+                if target.is_none() {
+                    // Empty space: a new MIDI track gets the instrument.
+                    self.selected_track = None;
+                }
+                self.assign_preset_to_selected_or_new(preset);
+            }
+            LibraryItem::Effect(kind) => {
+                self.add_builtin_effect(kind);
+            }
+            LibraryItem::Plugin(path) => {
+                self.select_plugin_bundle(path);
+                self.detail = Detail::Fx;
+            }
+            LibraryItem::Sample(path) => {
+                if target.is_none() {
+                    self.selected_track = None;
+                }
+                self.import_audio(path);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod library_dnd_tests {
+    use super::*;
+
+    #[test]
+    fn library_items_only_drop_where_they_fit() {
+        let piano = PRESETS[0];
+        let fx = LibraryItem::Effect(BuiltinEffectKind::Eq3);
+        assert!(library_item_accepts(&LibraryItem::Instrument(piano), Some(TrackKind::Midi)));
+        assert!(library_item_accepts(&LibraryItem::Instrument(piano), None), "new MIDI track");
+        assert!(!library_item_accepts(&LibraryItem::Instrument(piano), Some(TrackKind::Audio)));
+        for kind in [TrackKind::Audio, TrackKind::Midi, TrackKind::Group] {
+            assert!(library_item_accepts(&fx, Some(kind)));
+        }
+        assert!(!library_item_accepts(&fx, None));
+        let wav = LibraryItem::Sample("kick.wav".into());
+        assert!(library_item_accepts(&wav, Some(TrackKind::Audio)));
+        assert!(!library_item_accepts(&wav, Some(TrackKind::Midi)));
+    }
+
+    #[test]
+    fn dropping_an_effect_on_a_track_adds_it_to_that_track() {
+        let creation = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut studio = Studio::new(&creation, None);
+        let target = studio.project.tracks[1].id;
+        studio.selected_track = Some(studio.project.tracks[0].id);
+        studio.apply_library_drop(Some(target), LibraryItem::Effect(BuiltinEffectKind::Compressor));
+        let track = studio.project.tracks.iter().find(|t| t.id == target).unwrap();
+        assert_eq!(track.effects.len(), 1);
+        assert_eq!(track.effects[0].kind, BuiltinEffectKind::Compressor);
+        assert_eq!(studio.selected_track, Some(target));
+        assert_eq!(studio.detail, Detail::Fx, "the FX chain tab shows the new device");
+        assert!(studio.project.tracks[0].effects.is_empty(), "not the previously selected track");
+    }
+
+    #[test]
+    fn an_instrument_dropped_on_an_audio_track_is_refused() {
+        let creation = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut studio = Studio::new(&creation, None);
+        studio.add_audio_track();
+        let audio = studio.selected_track.unwrap();
+        let before = studio.project.clone();
+        studio.apply_library_drop(Some(audio), LibraryItem::Instrument(PRESETS[0]));
+        assert_eq!(studio.project, before);
+        assert!(studio.status.contains("MIDI"));
+    }
+
+    /// Full pointer path: press on a Library row, drag over a drop zone and
+    /// release; the payload arrives exactly once.
+    #[test]
+    fn a_dragged_library_row_is_delivered_to_the_drop_zone() {
+        use egui::{Event, PointerButton, RawInput};
+        let ctx = eg_test_context();
+        let source = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(200.0, 28.0));
+        let zone = Rect::from_min_size(Pos2::new(400.0, 200.0), Vec2::new(300.0, 80.0));
+        let mut delivered = Vec::new();
+        let frame = |events: Vec<Event>, delivered: &mut Vec<LibraryItem>| {
+            let _ = ctx.run(RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0))),
+                events, ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let row = ui.put(source, |ui: &mut egui::Ui| eg_list_row(ui,
+                        EgGlyph::Circle, "EQ3", "+ ADD", false, true));
+                    row.dnd_set_drag_payload(LibraryItem::Effect(BuiltinEffectKind::Eq3));
+                    if let Some(item) = library_drop_on(ui, zone, Some(TrackKind::Audio)) {
+                        delivered.push(item);
+                    }
+                });
+            });
+        };
+        let press = source.center();
+        frame(vec![Event::PointerMoved(press)], &mut delivered);
+        frame(vec![Event::PointerButton { pos: press, button: PointerButton::Primary,
+            pressed: true, modifiers: Default::default() }], &mut delivered);
+        for step in 1..=6 {
+            let pos = press + (zone.center() - press) * (step as f32 / 6.0);
+            frame(vec![Event::PointerMoved(pos)], &mut delivered);
+        }
+        frame(vec![Event::PointerButton { pos: zone.center(), button: PointerButton::Primary,
+            pressed: false, modifiers: Default::default() }], &mut delivered);
+        frame(vec![], &mut delivered);
+        assert_eq!(delivered, vec![LibraryItem::Effect(BuiltinEffectKind::Eq3)]);
+    }
+}

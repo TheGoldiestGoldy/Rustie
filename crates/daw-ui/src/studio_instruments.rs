@@ -653,14 +653,15 @@ impl Studio {
                         } else {
                             preset.name.to_string()
                         };
-                        if ui
-                            .button(egui::RichText::new(label).size(11.5))
+                        let button = ui
+                            .add(egui::Button::new(egui::RichText::new(label).size(11.5))
+                                .sense(Sense::click_and_drag()))
                             .on_hover_text(format!(
-                                "Assign {} (GM program {}) to a MIDI track",
+                                "Assign {} (GM program {}) to a MIDI track. Drag onto a MIDI track, or onto empty space for a new one.",
                                 preset.name, preset.program
-                            ))
-                            .clicked()
-                        {
+                            ));
+                        button.dnd_set_drag_payload(LibraryItem::Instrument(preset));
+                        if button.clicked() {
                             *add = Some(preset);
                         }
                     }

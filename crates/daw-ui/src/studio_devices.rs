@@ -45,6 +45,10 @@ impl Studio {
             self.dirty = true;
             self.fx_rebuild_pending = true;
             self.detail = Detail::Fx;
+        } else if self.selected_track.is_none() {
+            self.status = "Select a track first, or drag the effect onto one".into();
+        } else if self.recorder.is_none() && self.midi_take.is_none() {
+            self.status = "This track already has eight effects".into();
         }
     }
 

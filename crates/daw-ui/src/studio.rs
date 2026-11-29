@@ -44,7 +44,7 @@ enum View {
     Session,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Detail {
     Clip,
     Fx,
@@ -1832,6 +1832,17 @@ impl Studio {
                     return;
                 }
                 if self.detail == Detail::Fx {
+                    let zone = ui.available_rect_before_wrap();
+                    let kind = self.selected_track.and_then(|id| self.project.tracks.iter()
+                        .find(|track| track.id == id)).map(|track| track.kind);
+                    if let Some(item) = library_drop_on(ui, zone, kind) {
+                        let target = self.selected_track;
+                        if target.is_some() {
+                            self.apply_library_drop(target, item);
+                        } else {
+                            self.status = "Select a track for this FX chain first".into();
+                        }
+                    }
                     egui::ScrollArea::vertical()
                         .id_salt("detail_fx_scroll")
                         .auto_shrink([false, false])
@@ -2252,6 +2263,7 @@ impl eframe::App for Studio {
         // editor instead of being clipped above the detail panel.
         self.studio_browser(ctx);
         self.detail_panel(ctx);
+        paint_library_drag_ghost(ctx);
         self.draw_rename_window(ctx);
         self.draw_delete_window(ctx);
         self.draw_clip_delete_window(ctx);
@@ -2405,6 +2417,7 @@ include!("studio_output.rs");
 include!("studio_meters.rs");
 include!("studio_automation.rs");
 include!("studio_editing.rs");
+include!("studio_library_dnd.rs");
 
 #[cfg(test)]
 mod sample_rate_selection_tests {

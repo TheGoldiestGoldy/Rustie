@@ -359,7 +359,7 @@ mod editing_tests {
             }),
             scale_override: None,
         });
-        let mut frame = |studio: &mut Studio, events: Vec<Event>| {
+        let frame = |studio: &mut Studio, events: Vec<Event>| {
             let mut top = 0.0;
             let _ = ctx.run(RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1540.0, 940.0))),

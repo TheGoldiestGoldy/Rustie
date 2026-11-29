@@ -199,11 +199,15 @@ impl Studio {
                         if show_fx {
                             eg_group_row(ui, "effects", None);
                             for kind in BUILTIN_EFFECTS {
-                                if format!("{} {}", kind.label(), effect_description(kind)).to_lowercase().contains(&query)
-                                    && eg_list_row(ui, EgGlyph::Circle, kind.label(), "+ ADD", false, self.can_add_effect())
-                                        .on_hover_text(format!("{} · Add to selected track", effect_description(kind)))
-                                        .on_disabled_hover_text("Select a track with fewer than eight effects and finish any active take.")
-                                        .clicked() {
+                                if !format!("{} {}", kind.label(), effect_description(kind)).to_lowercase().contains(&query) {
+                                    continue;
+                                }
+                                let idle = self.recorder.is_none() && self.midi_take.is_none();
+                                let row = eg_list_row(ui, EgGlyph::Circle, kind.label(), "+ ADD", false, idle)
+                                    .on_hover_text(format!("{} · Click to add to the selected track, or drag onto a track, the FX chain or a mixer strip", effect_description(kind)))
+                                    .on_disabled_hover_text("Finish the active take to add effects.");
+                                row.dnd_set_drag_payload(LibraryItem::Effect(kind));
+                                if row.clicked() {
                                     add_fx = Some(kind);
                                 }
                             }
@@ -222,8 +226,13 @@ impl Studio {
                                     Some("so") => ("VST2", "Render a selected audio or MIDI clip to WAV", true),
                                     _ => ("LV2", "Bundle discovered. This format cannot be loaded by this host.", false),
                                 };
-                                if eg_list_row(ui, EgGlyph::Square, &label, format, false, usable)
-                                    .on_hover_text(hint).on_disabled_hover_text(hint).clicked() {
+                                let row = eg_list_row(ui, EgGlyph::Square, &label, format, false, usable)
+                                    .on_hover_text(format!("{hint}. Drag onto a track to insert it."))
+                                    .on_disabled_hover_text(hint);
+                                if usable {
+                                    row.dnd_set_drag_payload(LibraryItem::Plugin(path.clone()));
+                                }
+                                if row.clicked() {
                                     select_plugin = Some(path.clone());
                                 }
                             }
@@ -242,9 +251,10 @@ impl Studio {
                                 .to_string().to_lowercase().contains(&query)).take(500) {
                                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                                 let tag = path.extension().map(|ext| ext.to_string_lossy().to_uppercase()).unwrap_or_default();
-                                if eg_list_row(ui, EgGlyph::Wave, &name, &tag, false, true)
-                                    .on_hover_text(format!("Import: {}", path.display()))
-                                    .clicked() { import = Some(path.clone()); }
+                                let row = eg_list_row(ui, EgGlyph::Wave, &name, &tag, false, true)
+                                    .on_hover_text(format!("Import: {}\nOr drag onto an Audio track", path.display()));
+                                row.dnd_set_drag_payload(LibraryItem::Sample(path.clone()));
+                                if row.clicked() { import = Some(path.clone()); }
                             }
                             if self.sample_paths.is_empty() {
                                 ui.label(egui::RichText::new("Add a folder to discover audio")

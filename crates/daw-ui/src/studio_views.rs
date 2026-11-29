@@ -609,6 +609,7 @@ impl Studio {
         let mut open_recording_for: Option<u64> = None;
         let mut arm_toggle: Option<u64> = None;
         let mut grid_choice: Option<GridChoice> = None;
+        let mut library_drop: Option<(Option<u64>, LibraryItem)> = None;
         let (grid_now, snap_now) = (self.grid, self.snap);
         let grid_now_ticks = self.arrange_grid_ticks();
         let primary = self.selected_clip;
@@ -920,6 +921,9 @@ impl Studio {
                             active_take.map(|take| take.elapsed.as_str()));
                     }
 
+                    if let Some(item) = library_drop_on(ui, row_rect, Some(track.kind)) {
+                        library_drop = Some((Some(track.id), item));
+                    }
                     for clip in &track.clips {
                         let start = clip.start.ticks() as f32 / PPQ as f32;
                         let duration = clip.duration.ticks() as f32 / PPQ as f32;
@@ -1153,6 +1157,14 @@ impl Studio {
                         "No tracks yet. Add a MIDI instrument or import an audio file.",
                         FontId::proportional(15.0), Color32::from_gray(151));
                 }
+                // Empty space below the tracks: an instrument or sample dropped
+                // here gets a new track of the right kind.
+                let empty_space = Rect::from_min_max(
+                    Pos2::new(canvas.left(), next_row_y), canvas.max);
+                if empty_space.height() > 4.0
+                    && let Some(item) = library_drop_on(ui, empty_space, None) {
+                    library_drop = Some((None, item));
+                }
                 let master_y = canvas.top() + TIMELINE_TOP
                     + track_height.max(TRACK_ROW_H);
                 let master = Rect::from_min_size(Pos2::new(canvas.left(), master_y),
@@ -1259,6 +1271,9 @@ impl Studio {
         }
         if let Some(choice) = grid_choice {
             self.apply_grid_choice(choice);
+        }
+        if let Some((target, item)) = library_drop {
+            self.apply_library_drop(target, item);
         }
         if arm_toggle.is_some() && (self.recorder.is_some() || self.midi_take.is_some()) {
             self.status = "Stop the current take before changing the armed track".into();
