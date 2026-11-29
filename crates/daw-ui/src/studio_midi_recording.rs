@@ -8,6 +8,8 @@ struct MidiTake {
     bpm: f64,
     held: HashMap<(u8, u8), (u64, u8)>,
     notes: Vec<MidiNote>,
+    /// Pitch bend, mod wheel, sustain, other CCs and aftertouch, as played.
+    controllers: std::collections::BTreeMap<ControllerTarget, ControllerLane>,
 }
 
 impl MidiTake {
@@ -15,7 +17,28 @@ impl MidiTake {
         Self {
             track_id, start_frame, sample_rate, bpm,
             held: HashMap::new(), notes: Vec::new(),
+            controllers: Default::default(),
         }
+    }
+
+    /// Record one controller message at its arrival frame. Repeats of the
+    /// same value are dropped; switches (sustain) hold as steps, continuous
+    /// controllers ramp between the recorded points.
+    fn controller(&mut self, target: ControllerTarget, raw: u16, frame: u64) {
+        if let ControllerTarget::Cc(cc) = target
+            && matches!(cc, 0 | 6 | 32 | 38 | 96..=101 | 120..=127)
+        {
+            return;
+        }
+        let tick = self.ticks_at(frame);
+        let lane = self.controllers.entry(target)
+            .or_insert_with(|| ControllerLane::new(target));
+        let value = target.from_raw(raw);
+        if lane.points.last().is_some_and(|point| point.value == value) {
+            return;
+        }
+        let step = target == ControllerTarget::Cc(daw_core::controllers::CC_SUSTAIN);
+        lane.set_point(tick, value, step);
     }
 
     fn ticks_at(&self, frame: u64) -> i64 {
@@ -42,7 +65,7 @@ impl MidiTake {
         });
     }
 
-    fn finish(mut self, frame: u64) -> (u64, Vec<MidiNote>, i64) {
+    fn finish(mut self, frame: u64) -> (u64, MidiClip, i64) {
         let keys = self.held.keys().copied().collect::<Vec<_>>();
         for (channel, note) in keys {
             self.note_off(channel, note, frame);
@@ -53,7 +76,8 @@ impl MidiTake {
                 note.start.ticks().saturating_add(note.duration.ticks()))
                 .max().unwrap_or(0)
         ).max(1);
-        (self.track_id, self.notes, duration)
+        let clip = MidiClip { notes: self.notes, controllers: self.controllers.into_values().collect() };
+        (self.track_id, clip, duration)
     }
 }
 
@@ -100,8 +124,8 @@ impl Studio {
         let Some(take) = self.midi_take.take() else { return; };
         let end_frame = self.midi_transport_frame();
         let start_frame = take.start_frame;
-        let (track_id, notes, duration) = take.finish(end_frame);
-        if notes.is_empty() {
+        let (track_id, midi, duration) = take.finish(end_frame);
+        if midi.notes.is_empty() && midi.controllers.is_empty() {
             self.status = "MIDI take finished without notes; project unchanged".into();
             return;
         }
@@ -121,7 +145,7 @@ impl Studio {
                 id: new_id,
                 start: MusicalTime::from_ticks(start_ticks),
                 duration: MusicalTime::from_ticks(duration),
-                kind: ClipKind::Midi(MidiClip { notes }),
+                kind: ClipKind::Midi(midi),
                 scale_override: None,
                 groove: None,
             });
@@ -146,7 +170,8 @@ mod midi_take_tests {
         take.note_off(0, 60, 72_000);
         take.note_on(0, 64, 80, 72_000);
         take.note_on(0, 64, 99, 84_000);
-        let (track_id, notes, duration) = take.finish(96_000);
+        let (track_id, clip, duration) = take.finish(96_000);
+        let notes = clip.notes;
         assert_eq!(track_id, 9);
         assert_eq!(notes.len(), 3);
         assert_eq!(notes[0].pitch, 60);
@@ -164,12 +189,40 @@ mod midi_take_tests {
     fn zero_length_and_held_notes_never_create_invalid_notes() {
         let mut take = MidiTake::new(1, 0, 44_100, 120.0);
         take.note_on(3, 73, 127, 0);
-        let (_, notes, duration) = take.finish(0);
+        let (_, clip, duration) = take.finish(0);
+        let notes = clip.notes;
         assert_eq!(duration, 1);
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].duration.ticks(), 1);
         let (_, empty, duration) = MidiTake::new(1, 0, 44_100, 120.0).finish(0);
-        assert!(empty.is_empty());
+        assert!(empty.notes.is_empty() && empty.controllers.is_empty());
         assert_eq!(duration, 1);
+    }
+
+    #[test]
+    fn take_records_bend_mod_and_sustain_lanes_from_synthetic_input() {
+        // 120 BPM at 48 kHz: 24 000 frames per beat.
+        let mut take = MidiTake::new(4, 0, 48_000, 120.0);
+        take.note_on(0, 60, 100, 0);
+        take.controller(ControllerTarget::PitchBend, 8192, 0);
+        take.controller(ControllerTarget::PitchBend, 12_288, 12_000);
+        take.controller(ControllerTarget::PitchBend, 12_288, 13_000); // repeat dropped
+        take.controller(ControllerTarget::PitchBend, 16_383, 24_000);
+        take.controller(ControllerTarget::Cc(1), 64, 6_000);
+        take.controller(ControllerTarget::Cc(64), 127, 0);
+        take.controller(ControllerTarget::Cc(64), 0, 48_000);
+        take.controller(ControllerTarget::Cc(101), 0, 0); // RPN setup is not a lane
+        take.note_off(0, 60, 48_000);
+        let (_, clip, _) = take.finish(48_000);
+        let bend = clip.controller(ControllerTarget::PitchBend).unwrap();
+        assert_eq!(bend.points.iter().map(|p| p.time.ticks()).collect::<Vec<_>>(),
+            vec![0, PPQ / 2, PPQ]);
+        assert_eq!(ControllerTarget::PitchBend.to_raw(bend.value_at(PPQ / 2).unwrap()), 12_288);
+        let sustain = clip.controller(ControllerTarget::Cc(64)).unwrap();
+        assert!(sustain.points.iter().all(|p| p.step));
+        assert_eq!(sustain.points[1].time.ticks(), 2 * PPQ);
+        assert!(clip.controller(ControllerTarget::Cc(1)).is_some());
+        assert!(clip.controller(ControllerTarget::Cc(101)).is_none());
+        assert_eq!(clip.notes.len(), 1);
     }
 }

@@ -274,6 +274,7 @@ mod groove_ui_tests {
                     velocity: 100,
                     muted: false,
                 }).collect(),
+                ..Default::default()
             }),
             scale_override: None,
             groove: None,
