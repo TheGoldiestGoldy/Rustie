@@ -9,13 +9,15 @@ use std::{
 
 use daw_core::{
     AudioClip, BuiltinEffect, BuiltinEffectKind, BuiltinInstrument, Clip, ClipKind, DEFAULT_PRESET,
-    InstrumentCategory, InstrumentPreset, MidiClip, MidiNote, MusicalTime, PPQ, PRESETS,
-    PitchClass, Project, ScaleDefinition, ScaleMode, Tempo, TimeSignature, Track, TrackKind,
+    DRUM_PADS, DRUM_RACK_BANK, DrumPad, DrumRackState, InstrumentCategory, InstrumentPreset,
+    MidiClip, MidiNote, MusicalTime, PPQ, PRESETS, PitchClass, Project, SAMPLER_BANK, SampleRef,
+    SamplerState, ScaleDefinition, ScaleMode, Tempo, TimeSignature, Track, TrackKind,
     resolve_preset,
 };
 use daw_engine::{
-    ArrangementSchedule, AudioDriver, DriverConfig, EngineCommand, GraphBuilder,
-    LNF1_INSTRUMENT_BANK, Lnf1Instrument, Lnf1Page, Lnf1ParamHandle, Lnf1ParamStore, NodeSpec,
+    ArrangementSchedule, AudioDriver, DriverConfig, DrumRackHandle, DrumRackInstrument,
+    DrumRackShared, EngineCommand, GraphBuilder, LNF1_INSTRUMENT_BANK, Lnf1Instrument, Lnf1Page,
+    Lnf1ParamHandle, Lnf1ParamStore, NodeSpec, SamplerHandle, SamplerInstrument, SamplerShared,
     ScheduleCursor, SoundFontBank, SoundFontHandle, SoundFontInstrument, SoundFontTone, Source,
     StereoFrame, build_synth_with_tone, decode_to_source, driver::Backend, effects::EffectRack,
     live_plugin::LivePluginControl, load_sound_font, monitor::RecordingMonitor,
@@ -47,6 +49,8 @@ enum View {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Detail {
     Clip,
+    /// The selected MIDI track's native instrument (DRUM RACK, SAMPLER, LNF-1).
+    Device,
     Fx,
     Mixer,
 }
@@ -147,6 +151,12 @@ pub struct Studio {
     /// Lock-free UI-to-audio parameter bridges keyed by track ID.
     lnf1_handles: HashMap<u64, Lnf1ParamHandle>,
     lnf1_page: Lnf1Page,
+    /// DRUM RACK / SAMPLER sample buffers and their lock-free handles.
+    native_samples: NativeSampleCache,
+    drum_rack_handles: HashMap<u64, DrumRackHandle>,
+    sampler_handles: HashMap<u64, SamplerHandle>,
+    drum_ui: DrumRackUi,
+    sampler_ui: SamplerUi,
     keyboard_mouse_note: Option<(u32, u8)>,
     keyboard_held: HashMap<egui::Key, (u32, u8)>,
     sample_rate: u32,
@@ -507,6 +517,11 @@ impl Studio {
             instrument_tones: HashMap::new(),
             lnf1_handles: HashMap::new(),
             lnf1_page: Lnf1Page::Tune,
+            native_samples: NativeSampleCache::default(),
+            drum_rack_handles: HashMap::new(),
+            sampler_handles: HashMap::new(),
+            drum_ui: DrumRackUi::default(),
+            sampler_ui: SamplerUi::default(),
             keyboard_mouse_note: None,
             keyboard_held: HashMap::new(),
             sample_rate,
@@ -1038,6 +1053,9 @@ impl Studio {
                                 lnf1_handles: &mut self.lnf1_handles,
                                 soundfont_handles: &mut self.soundfont_handles,
                                 soundfont_error: &mut self.soundfont_error,
+                                native_samples: &mut self.native_samples,
+                                drum_rack_handles: &mut self.drum_rack_handles,
+                                sampler_handles: &mut self.sampler_handles,
                             })
                             .build(
                                 track.id,
@@ -1808,7 +1826,10 @@ impl Studio {
                 }
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("EDITOR").strong().size(11.0).color(ACCENT));
-                    ui.selectable_value(&mut self.detail, Detail::Clip, "PIANO ROLL / CLIP");
+                    ui.selectable_value(&mut self.detail, Detail::Clip, "PIANO ROLL / CLIP")
+                        .on_hover_text("Edit the selected clip: notes for MIDI, gain and fades for audio");
+                    ui.selectable_value(&mut self.detail, Detail::Device, "DEVICE")
+                        .on_hover_text("The selected MIDI track's native instrument: DRUM RACK, SAMPLER or LNF-1");
                     ui.selectable_value(&mut self.detail, Detail::Fx, "FX CHAIN")
                         .on_hover_text("Effects and plug-in inserts on the selected track");
                     ui.selectable_value(&mut self.detail, Detail::Mixer, "MIXER");
@@ -1828,6 +1849,10 @@ impl Studio {
                 ui.separator();
                 if self.detail == Detail::Mixer {
                     self.mixer_editor(ui);
+                    return;
+                }
+                if self.detail == Detail::Device {
+                    self.native_device_panel(ui);
                     return;
                 }
                 if self.detail == Detail::Fx {
@@ -2108,7 +2133,8 @@ impl eframe::App for Studio {
         if shortcuts.1 && !ctx.wants_keyboard_input() {
             if shortcuts.2 {
                 self.detail = match self.detail {
-                    Detail::Clip => Detail::Fx,
+                    Detail::Clip => Detail::Device,
+                    Detail::Device => Detail::Fx,
                     Detail::Fx => Detail::Mixer,
                     Detail::Mixer => Detail::Clip,
                 };
@@ -2139,8 +2165,12 @@ impl eframe::App for Studio {
                 .collect::<Vec<_>>()
         });
         for path in dropped {
-            self.import_audio(path);
+            if !self.take_sampler_file_drop(ctx, &path) {
+                self.import_audio(path);
+            }
         }
+        self.sampler_ui.drop_rect = None;
+        self.poll_native_samples(ctx);
         self.poll_plugin_job();
         self.poll_plugin_scan();
         self.poll_mix_export();
@@ -2420,6 +2450,8 @@ include!("studio_export.rs");
 include!("studio_instruments.rs");
 include!("studio_lnf1.rs");
 include!("studio_instrument_sources.rs");
+include!("studio_drum_rack.rs");
+include!("studio_sampler.rs");
 include!("studio_output.rs");
 include!("studio_meters.rs");
 include!("studio_automation.rs");

@@ -32,6 +32,11 @@ The fonts are unmodified, and none is sold on its own. See `assets/fonts/README.
 
 Rusty uses the Symphonia audio decoders (`symphonia` and `symphonia-*` 0.5.5), which are licensed under MPL-2.0. They are used unmodified from crates.io. Their source is available at https://github.com/pdeljanov/Symphonia and on crates.io at the exact versions pinned in `Cargo.lock`. The MPL-2.0 text is included in `THIRD_PARTY_LICENSES.txt`.
 
+## Design references (no code copied)
+
+- The SAMPLER's low-pass filter follows the trapezoidal-integrated state-variable filter described in Andrew Simper, "Linear Trapezoidal Integrated SVF" (Cytomic technical paper, 2013, https://cytomic.com/technical-papers). The paper is a public description of the method; Rusty's implementation in `crates/daw-engine/src/sampler.rs` is written from it.
+- DRUM RACK and SAMPLER interpolation uses the standard four-point, third-order Hermite formula (public domain mathematics).
+
 ## Not distributed
 
 - No third-party plug-in (CLAP, VST3 or VST2), SoundFont bank or sample library is distributed. Plug-ins and SoundFonts are found on the user's own system at run time.

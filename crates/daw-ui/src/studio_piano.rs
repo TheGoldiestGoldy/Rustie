@@ -83,6 +83,10 @@ impl Studio {
         let mut changed_scale = false;
         let mut action: Option<PianoEdit> = None;
         let notes = midi.notes.clone();
+        // A drum-rack track names its pad rows (notes 36..51) after the pads.
+        let pad_labels = self.project.tracks.iter()
+            .find(|track| track.all_clips().any(|candidate| candidate.id == clip.id))
+            .and_then(|track| self.drum_pad_labels(track.id));
 
         // Ember/Grid toolbar: display-face title, keys for toggles, mono
         // labels that whisper and values that speak.
@@ -274,7 +278,16 @@ impl Studio {
                     // Light-chassis keyboard, like the native devices.
                     let key_rect = Rect::from_min_size(Pos2::new(rect.left(), y),
                         Vec2::new(PIANO_KEY_W - 1.0, PIANO_ROW_H - 1.0));
-                    if is_black {
+                    let pad_label = pad_labels.as_ref().and_then(|labels| labels.get(&pitch));
+                    if let Some(name) = pad_label {
+                        // Flat pad cell: the pad's name instead of a key.
+                        painter.rect_filled(key_rect, 0.0, Color32::from_rgb(247, 246, 242));
+                        painter.rect_filled(Rect::from_min_size(key_rect.min,
+                            Vec2::new(3.0, key_rect.height())), 0.0, EG_EMBER);
+                        let short: String = name.to_uppercase().chars().take(8).collect();
+                        painter.text(Pos2::new(key_rect.left() + 6.0, y + PIANO_ROW_H * 0.5),
+                            egui::Align2::LEFT_CENTER, short, eg_mono(8.5), EG_CHASSIS_INK);
+                    } else if is_black {
                         painter.rect_filled(key_rect, 0.0, Color32::from_rgb(238, 236, 230));
                         painter.rect_filled(Rect::from_min_size(key_rect.min,
                             Vec2::new(PIANO_KEY_W * 0.62, PIANO_ROW_H - 1.0)), 2.0,
@@ -290,7 +303,7 @@ impl Studio {
                     let label = format!("{}{}", PIANO_NAMES[key], i32::from(pitch) / 12 - 1);
                     let label_color = if key == 0 { EG_CHASSIS_INK }
                         else { Color32::from_rgb(160, 157, 150) };
-                    if !is_black {
+                    if !is_black && pad_label.is_none() {
                         painter.text(Pos2::new(key_rect.right() - 7.0, y + PIANO_ROW_H * 0.5),
                             egui::Align2::RIGHT_CENTER, label, eg_mono(9.0), label_color);
                     }

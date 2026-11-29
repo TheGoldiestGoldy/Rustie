@@ -52,7 +52,7 @@ impl Studio {
         if let Some(instrument) = self.project.tracks.iter()
             .filter_map(|track| track.instrument.as_ref())
             .find(|instrument| {
-                instrument.bank != LNF1_INSTRUMENT_BANK
+                instrument.native_device().is_none()
                     && !self.soundfonts.contains_key(&instrument.bank)
             })
         {
