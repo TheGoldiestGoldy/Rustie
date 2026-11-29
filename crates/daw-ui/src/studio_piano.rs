@@ -550,7 +550,7 @@ mod piano_view_tests {
     #[test]
     fn note_editor_background_drag_does_not_pan_viewport() {
         use egui::{Event, PointerButton, RawInput};
-        let ctx = egui::Context::default();
+        let ctx = eg_test_context();
         let frame = |events: Vec<Event>| {
             let mut offset = 0.0;
             let _ = ctx.run(RawInput {
@@ -640,7 +640,7 @@ mod piano_view_tests {
     #[test]
     fn resizable_bottom_panel_keeps_dragged_height_after_release() {
         use egui::{Event, PointerButton, RawInput};
-        let ctx = egui::Context::default();
+        let ctx = eg_test_context();
         let frame = |events: Vec<Event>| {
             let mut boundary = 0.0;
             let _ = ctx.run(RawInput {

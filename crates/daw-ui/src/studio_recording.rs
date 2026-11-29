@@ -1297,7 +1297,7 @@ mod recorder_tests {
         studio.backend = Backend::Alsa;
         studio.add_audio_track();
         let track_id = studio.selected_track.unwrap();
-        let ctx = egui::Context::default();
+        let ctx = eg_test_context();
         for index in 0..75 {
             let track = studio.project.track_mut(track_id).unwrap();
             track.record_input_id = Some(source_id(index).into());

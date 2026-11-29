@@ -682,12 +682,35 @@ fn eg_list_row(
     response
 }
 
+/// Track colour from the Ember/Grid palette: warm tones only, cycled by row.
+fn eg_track_color(kind: TrackKind, index: usize) -> Color32 {
+    const PALETTE: [Color32; 5] = [
+        EG_BONE,
+        EG_EMBER,
+        EG_AMBER,
+        Color32::from_rgb(201, 196, 186),
+        EG_EMBER_HI,
+    ];
+    match kind {
+        TrackKind::Group => EG_ASH,
+        _ => PALETTE[index % PALETTE.len()],
+    }
+}
+
 /// Panel surface: black with a hairline, no grey fill soup.
 fn eg_panel_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(EG_VOID)
         .stroke(Stroke::new(1.0_f32, EG_LINE))
         .inner_margin(egui::Margin::same(EG_GRID as i8))
+}
+
+/// A context with the Ember/Grid fonts installed, for UI tests.
+#[cfg(test)]
+fn eg_test_context() -> egui::Context {
+    let ctx = egui::Context::default();
+    install_ember_grid_fonts(&ctx);
+    ctx
 }
 
 #[cfg(test)]

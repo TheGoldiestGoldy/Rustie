@@ -324,7 +324,7 @@ mod browser_geometry_tests {
     /// panel width between frames when the user has not requested resizing.
     #[test]
     fn browser_does_not_grow_over_idle_frames() {
-        let ctx = egui::Context::default();
+        let ctx = eg_test_context();
         let creation = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut studio = Studio::new(&creation, None);
         studio.browser_ready = true;

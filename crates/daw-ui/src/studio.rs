@@ -2156,22 +2156,24 @@ impl eframe::App for Studio {
             ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new(if self.view == View::Arrangement {
-                        "TIMELINE  /  ARRANGEMENT"
+                        "ARRANGEMENT"
                     } else {
-                        "PERFORMANCE  /  SESSION"
+                        "SESSION"
                     })
-                    .size(11.0)
-                    .strong()
-                    .color(ACCENT),
+                    .font(eg_display(15.0))
+                    .color(EG_BONE),
                 );
-                ui.separator();
                 ui.label(
-                    egui::RichText::new("RUSTIE  /  SLATE STUDIO")
-                        .size(10.0)
-                        .weak(),
+                    egui::RichText::new(if self.view == View::Arrangement {
+                        "A · TIMELINE"
+                    } else {
+                        "S · PERFORMANCE"
+                    })
+                    .font(eg_mono(9.0))
+                    .color(EG_EMBER),
                 );
             });
-            ui.separator();
+            ui.add_space(2.0);
             match self.view {
                 View::Arrangement => self.studio_arrangement(ui),
                 View::Session => self.studio_session(ui),
