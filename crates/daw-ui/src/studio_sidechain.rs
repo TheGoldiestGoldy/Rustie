@@ -379,6 +379,7 @@ mod sidechain_tests {
                 fade_out_ms: 0,
             }),
             scale_override: None,
+            groove: None,
         });
         track
     }

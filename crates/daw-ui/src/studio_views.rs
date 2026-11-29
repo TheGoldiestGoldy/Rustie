@@ -556,6 +556,7 @@ impl Studio {
                     }
                     if (response.drag_stopped() || (response.changed() && !response.dragged()))
                         && let Some(target) = self.seek_preview_frame.take() { self.seek_to_frame(target); }
+                    self.groove_transport(ui);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("SAVE").help("SAVE", "Save the project. Key: Ctrl+S.").clicked() { action = Some("save"); }
                         ui.add(egui::TextEdit::singleline(&mut self.project.name)

@@ -89,6 +89,8 @@ impl Studio {
         let mut add_fx = None;
         let mut refresh = false;
         let mut select_plugin = None;
+        let mut add_native: Option<&'static str> = None;
+        let mut open_in_sampler: Option<PathBuf> = None;
         let query = self.search.trim().to_lowercase();
 
         egui::SidePanel::left("studio_browser")
@@ -199,6 +201,20 @@ impl Studio {
                         ui.set_max_width(ui.available_width());
                         if show_instruments {
                             eg_group_row(ui, "instruments", None);
+                            // Native devices first: they need no SoundFont.
+                            for device in daw_core::NATIVE_DEVICES {
+                                if !format!("{} {}", device.name, device.summary).to_lowercase().contains(&query) {
+                                    continue;
+                                }
+                                let idle = self.recorder.is_none() && self.midi_take.is_none();
+                                let row = eg_list_row(ui, EgGlyph::Square, device.name, "NATIVE", false, idle)
+                                    .on_hover_text(format!("{} Click to load it on the selected MIDI track, or drag it onto a MIDI track or empty space.", device.summary))
+                                    .on_disabled_hover_text("Finish the active take to change instruments.");
+                                row.dnd_set_drag_payload(LibraryItem::Native(device.bank));
+                                if row.clicked() {
+                                    add_native = Some(device.bank);
+                                }
+                            }
                             self.instrument_rack_browser(
                                 ui,
                                 &query,
@@ -263,9 +279,25 @@ impl Studio {
                                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                                 let tag = path.extension().map(|ext| ext.to_string_lossy().to_uppercase()).unwrap_or_default();
                                 let row = eg_list_row(ui, EgGlyph::Wave, &name, &tag, false, true)
-                                    .help("SAMPLE", format!("{}. Click to import it, or drag it onto an audio track.", path.display()));
+                                    .help("SAMPLE", format!("{}. Click to import it, or drag it onto an audio track or a drum pad. Right-click: Open in Sampler.", path.display()));
                                 row.dnd_set_drag_payload(LibraryItem::Sample(path.clone()));
                                 if row.clicked() { import = Some(path.clone()); }
+                                row.context_menu(|ui| {
+                                    if ui.button("Open in Sampler")
+                                        .on_hover_text("Make a new MIDI track with a SAMPLER playing this file.")
+                                        .clicked()
+                                    {
+                                        open_in_sampler = Some(path.clone());
+                                        ui.close();
+                                    }
+                                    if ui.button("Import to an audio track")
+                                        .on_hover_text("Place this file on an audio track.")
+                                        .clicked()
+                                    {
+                                        import = Some(path.clone());
+                                        ui.close();
+                                    }
+                                });
                             }
                             if self.sample_paths.is_empty() {
                                 ui.label(egui::RichText::new("Add a folder to discover audio")
@@ -313,6 +345,12 @@ impl Studio {
             self.assign_preset_to_selected_or_new(preset);
         }
         if let Some(kind) = add_fx { self.add_builtin_effect(kind); }
+        if let Some(bank) = add_native {
+            let target = self.selected_track.filter(|id| self.project.tracks.iter()
+                .any(|track| track.id == *id && track.kind == TrackKind::Midi));
+            self.load_native_device(target, bank);
+        }
+        if let Some(path) = open_in_sampler { self.open_in_sampler(path); }
         if let Some(path) = select_plugin {
             self.select_plugin_bundle(path);
             self.detail = Detail::Fx;

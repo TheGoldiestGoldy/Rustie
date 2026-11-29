@@ -860,6 +860,7 @@ mod clip_edit_tests {
                 warped: false,
             }),
             scale_override: None,
+            groove: None,
         });
         studio.project.tracks.push(audio);
         studio.next_id = studio.project.next_object_id().unwrap();
@@ -1016,6 +1017,7 @@ mod clip_edit_tests {
                     gain: 1.0, fade_in_ms: 0, fade_out_ms: 0,
                 }),
                 scale_override: None,
+                groove: None,
             });
             project.tracks.push(track);
             let before = project.clone();

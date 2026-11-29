@@ -75,6 +75,7 @@ impl Studio {
                 duration: MusicalTime::from_ticks(4 * self.bar_ticks()),
                 kind: ClipKind::Midi(MidiClip::default()),
                 scale_override: self.project.global_scale,
+                groove: None,
             },
         );
     }
@@ -122,6 +123,7 @@ impl Studio {
                 fade_out_ms: 0,
             }),
             scale_override: None,
+            groove: None,
         };
         if let Some(scene) = scene {
             self.insert_session_clip(track_id, scene, clip);

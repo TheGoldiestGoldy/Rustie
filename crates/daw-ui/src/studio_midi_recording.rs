@@ -123,6 +123,7 @@ impl Studio {
                 duration: MusicalTime::from_ticks(duration),
                 kind: ClipKind::Midi(MidiClip { notes }),
                 scale_override: None,
+                groove: None,
             });
             self.next_id = self.next_id.saturating_add(1);
             self.selected_clip = Some(new_id);

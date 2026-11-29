@@ -1,0 +1,1064 @@
+// DRUM RACK device panel, the shared native-sample cache, and the chassis
+// widgets the DRUM RACK and SAMPLER panels share.
+//
+// Samples are decoded (files) or synthesized (factory voices) on worker
+// threads and kept here as `Arc<[StereoFrame]>` at the project rate. A graph
+// build takes whatever is ready; a finished load asks for one rebuild. Pad
+// knob edits go straight to the running rack through `DrumRackHandle`
+// atomics, so they never rebuild the graph.
+
+// ------------------------------------------------------------ sample cache
+
+/// One decoded sample plus a coarse peak envelope for waveform drawing.
+#[derive(Clone)]
+struct NativeSample {
+    frames: Arc<[StereoFrame]>,
+    peaks: Arc<[f32]>,
+}
+
+enum NativeSampleSlot {
+    Loading(mpsc::Receiver<Result<NativeSample, String>>),
+    Ready(NativeSample),
+    Failed(String),
+}
+
+/// What the UI shows for one sample reference.
+#[derive(Clone, Debug, PartialEq)]
+enum NativeSampleStatus {
+    Loading,
+    Ready,
+    Failed(String),
+}
+
+#[derive(Default)]
+struct NativeSampleCache {
+    rate: u32,
+    slots: HashMap<SampleRef, NativeSampleSlot>,
+}
+
+const NATIVE_PEAK_BINS: usize = 384;
+
+fn native_sample_peaks(frames: &[StereoFrame]) -> Arc<[f32]> {
+    if frames.is_empty() {
+        return Arc::from(Vec::new());
+    }
+    let bins = NATIVE_PEAK_BINS.min(frames.len());
+    (0..bins)
+        .map(|bin| {
+            let from = bin * frames.len() / bins;
+            let to = ((bin + 1) * frames.len() / bins).max(from + 1);
+            frames[from..to]
+                .iter()
+                .fold(0.0_f32, |peak, f| peak.max(f.left.abs()).max(f.right.abs()))
+        })
+        .collect::<Vec<_>>()
+        .into()
+}
+
+/// Decode a file or render a factory voice. Runs on a worker thread.
+fn load_native_sample(sample: &SampleRef, rate: u32) -> Result<NativeSample, String> {
+    let frames: Arc<[StereoFrame]> = match sample {
+        SampleRef::File { path } => match decode_to_source(path, rate, 0) {
+            Ok(Source::Samples { frames, .. }) => frames,
+            Ok(_) => return Err("decoder returned no sample data".into()),
+            Err(daw_engine::AudioLoadError::Io(error))
+                if error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                return Err(format!("File missing: {}", path.display()));
+            }
+            Err(error) => return Err(format!("{}: {error}", path.display())),
+        },
+        SampleRef::Factory { kit, voice } => {
+            daw_engine::drum_synth::render_factory_voice(kit, voice, rate)
+                .ok_or_else(|| format!("Factory voice not found: {kit} / {voice}"))?
+                .into()
+        }
+    };
+    let peaks = native_sample_peaks(&frames);
+    Ok(NativeSample { frames, peaks })
+}
+
+impl NativeSampleCache {
+    /// Drop every buffer when the project sample rate changes.
+    fn set_rate(&mut self, rate: u32) {
+        if rate != self.rate {
+            self.slots.clear();
+            self.rate = rate;
+        }
+    }
+
+    /// Start loading `sample` in the background if it is not known yet.
+    fn request(&mut self, sample: &SampleRef) {
+        if self.slots.contains_key(sample) || self.rate == 0 {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        let job = sample.clone();
+        let rate = self.rate;
+        let spawned = std::thread::Builder::new()
+            .name("rusty-sample-load".into())
+            .spawn(move || {
+                let _ = sender.send(load_native_sample(&job, rate));
+            });
+        let slot = match spawned {
+            Ok(_) => NativeSampleSlot::Loading(receiver),
+            Err(error) => NativeSampleSlot::Failed(format!("sample loader: {error}")),
+        };
+        self.slots.insert(sample.clone(), slot);
+    }
+
+    /// The buffer for `sample`, starting a load if needed. With `wait`, a
+    /// pending load is finished first (offline export only).
+    fn frames(&mut self, sample: &SampleRef, wait: bool) -> Option<Arc<[StereoFrame]>> {
+        self.request(sample);
+        if wait
+            && let Some(NativeSampleSlot::Loading(receiver)) = self.slots.get(sample)
+        {
+            let result = receiver
+                .recv()
+                .unwrap_or_else(|_| Err("sample loader stopped".into()));
+            self.slots.insert(sample.clone(), match result {
+                Ok(ready) => NativeSampleSlot::Ready(ready),
+                Err(error) => NativeSampleSlot::Failed(error),
+            });
+        }
+        match self.slots.get(sample)? {
+            NativeSampleSlot::Ready(ready) => Some(Arc::clone(&ready.frames)),
+            _ => None,
+        }
+    }
+
+    fn ready(&self, sample: &SampleRef) -> Option<&NativeSample> {
+        match self.slots.get(sample)? {
+            NativeSampleSlot::Ready(ready) => Some(ready),
+            _ => None,
+        }
+    }
+
+    fn status(&self, sample: &SampleRef) -> NativeSampleStatus {
+        match self.slots.get(sample) {
+            Some(NativeSampleSlot::Ready(_)) => NativeSampleStatus::Ready,
+            Some(NativeSampleSlot::Failed(error)) => NativeSampleStatus::Failed(error.clone()),
+            Some(NativeSampleSlot::Loading(_)) | None => NativeSampleStatus::Loading,
+        }
+    }
+
+    fn is_loading(&self) -> bool {
+        self.slots
+            .values()
+            .any(|slot| matches!(slot, NativeSampleSlot::Loading(_)))
+    }
+
+    /// Collect finished loads. Returns true when a sample became ready, so
+    /// the caller can rebuild the graph once.
+    fn poll(&mut self) -> bool {
+        let mut loaded = false;
+        for slot in self.slots.values_mut() {
+            let NativeSampleSlot::Loading(receiver) = slot else { continue };
+            match receiver.try_recv() {
+                Ok(Ok(ready)) => {
+                    *slot = NativeSampleSlot::Ready(ready);
+                    loaded = true;
+                }
+                Ok(Err(error)) => *slot = NativeSampleSlot::Failed(error),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    *slot = NativeSampleSlot::Failed("sample loader stopped".into());
+                }
+            }
+        }
+        loaded
+    }
+
+    /// Forget a failed load so the next request retries (e.g. after the
+    /// user restores a missing file).
+    fn retry_failed(&mut self) {
+        self.slots
+            .retain(|_, slot| !matches!(slot, NativeSampleSlot::Failed(_)));
+    }
+}
+
+/// Every sample a project's native devices reference.
+fn project_native_samples(project: &Project) -> Vec<SampleRef> {
+    let mut samples = Vec::new();
+    for instrument in project.tracks.iter().filter_map(|track| track.instrument.as_ref()) {
+        if let Some(rack) = &instrument.drum_rack {
+            samples.extend(rack.pads.iter().filter_map(|pad| pad.sample.clone()));
+        }
+        if let Some(sample) = instrument.sampler.as_ref().and_then(|s| s.sample.clone()) {
+            samples.push(sample);
+        }
+    }
+    samples
+}
+
+// ---------------------------------------------------------------- kits
+
+/// A rack loaded with a factory kit. Each voice goes to the pad whose note
+/// matches its General MIDI note (so GM drum parts play the right sound);
+/// voices outside the 16 pads fill the first free pad. Hi-hats share choke
+/// group 1 so an open hat is cut by a closed one.
+fn drum_rack_from_kit(kit: &daw_engine::drum_synth::FactoryKit) -> DrumRackState {
+    let mut rack = DrumRackState {
+        kit: Some(kit.name.to_string()),
+        ..DrumRackState::default()
+    };
+    let mut pending = Vec::new();
+    for (voice, note) in kit.voices {
+        match rack.pad_for_note(*note) {
+            Some(pad) if rack.pads[pad].sample.is_none() => {
+                rack.pads[pad].sample = Some(SampleRef::Factory {
+                    kit: kit.name.to_string(),
+                    voice: (*voice).to_string(),
+                });
+            }
+            _ => pending.push(*voice),
+        }
+    }
+    for voice in pending {
+        if let Some(pad) = rack.pads.iter_mut().find(|pad| pad.sample.is_none()) {
+            pad.sample = Some(SampleRef::Factory {
+                kit: kit.name.to_string(),
+                voice: voice.to_string(),
+            });
+        }
+    }
+    for pad in &mut rack.pads {
+        if let Some(SampleRef::Factory { voice, .. }) = &pad.sample {
+            pad.choke = default_choke_for_factory_voice(voice);
+        }
+    }
+    rack
+}
+
+/// Default choke group for a factory voice: every hi-hat (closed, pedal,
+/// open) shares group 1. Swap the body for `drum_synth::factory_voice_is_hat`
+/// once that exists.
+fn default_choke_for_factory_voice(voice: &str) -> Option<u8> {
+    voice.to_lowercase().contains("hat").then_some(1)
+}
+
+/// The rack a new DRUM RACK starts with: the first factory kit, or empty.
+fn default_drum_rack() -> DrumRackState {
+    daw_engine::drum_synth::factory_kits()
+        .first()
+        .map(drum_rack_from_kit)
+        .unwrap_or_default()
+}
+
+fn drum_pad_name(rack: &DrumRackState, pad: usize) -> String {
+    rack.pads
+        .get(pad)
+        .and_then(|pad| pad.sample.as_ref())
+        .map(|sample| sample.label())
+        .unwrap_or_else(|| format!("Pad {:02}", pad + 1))
+}
+
+fn midi_note_name(note: u8) -> String {
+    format!("{}{}", PIANO_NAMES[usize::from(note % 12)], i32::from(note) / 12 - 1)
+}
+
+// ---------------------------------------------------------- chassis widgets
+
+const CHASSIS_KEY: Color32 = Color32::from_rgb(245, 244, 240);
+const CHASSIS_EDGE: Color32 = Color32::from_rgb(189, 186, 178);
+const CHASSIS_DIM: Color32 = Color32::from_rgb(111, 108, 102);
+
+/// Light-chassis frame shared by the native device panels.
+fn chassis_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(EG_CHASSIS)
+        .stroke(Stroke::new(1.0_f32, CHASSIS_EDGE))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::same(10))
+}
+
+/// Device title row: LED, display-face name, mono subtitle.
+fn chassis_title(ui: &mut egui::Ui, name: &str, subtitle: &str, lit: bool) {
+    let (led, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+    eg_led(ui.painter(), led.center(), lit, EG_EMBER);
+    ui.label(egui::RichText::new(name).font(eg_display(15.0)).color(EG_CHASSIS_INK));
+    ui.add_space(6.0);
+    ui.label(egui::RichText::new(subtitle).font(eg_mono(9.0)).color(CHASSIS_DIM));
+}
+
+/// Small flat key on the light chassis with an ember LED when `on`.
+fn chassis_key(ui: &mut egui::Ui, label: &str, on: bool, width: f32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let painter = ui.painter_at(rect.expand(6.0));
+    let pressed = response.is_pointer_button_down_on();
+    let body = rect.translate(Vec2::new(0.0, if pressed { 1.0 } else { 0.0 }));
+    if !pressed {
+        painter.rect_filled(body.translate(Vec2::new(0.0, 1.5)), 3.0, CHASSIS_EDGE);
+    }
+    let fill = if response.hovered() { Color32::WHITE } else { CHASSIS_KEY };
+    painter.rect_filled(body, 3.0, fill);
+    painter.rect_stroke(body, 3.0, Stroke::new(1.0_f32, CHASSIS_EDGE), egui::StrokeKind::Inside);
+    let led_room = if width >= 34.0 { 8.0 } else { 0.0 };
+    painter.text(
+        body.center() - Vec2::new(led_room * 0.5, 0.0),
+        egui::Align2::CENTER_CENTER,
+        label,
+        eg_mono(9.5),
+        if on { EG_EMBER } else { EG_CHASSIS_INK },
+    );
+    if led_room > 0.0 {
+        eg_led(&painter, Pos2::new(body.right() - 7.0, body.center().y), on, EG_EMBER);
+    }
+    response
+}
+
+/// Light knob with value readout and label. Drag to change, Shift for fine,
+/// double-click to reset. Returns true when the value changed.
+#[allow(clippy::too_many_arguments)]
+fn chassis_knob(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    default: f32,
+    format: impl Fn(f32) -> String,
+    hover: &str,
+) -> bool {
+    let (min, max) = (*range.start(), *range.end());
+    let span = (max - min).max(f32::EPSILON);
+    let mut changed = false;
+    ui.push_id(id_salt, |ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(54.0, 70.0),
+            egui::Layout::top_down(egui::Align::Center),
+            |ui| {
+                ui.set_width(54.0);
+                ui.spacing_mut().item_spacing.y = 1.0;
+                let mut normal = ((*value - min) / span).clamp(0.0, 1.0);
+                let before = normal;
+                let response = eg_knob(ui, &mut normal, 36.0, true).on_hover_text(hover);
+                if response.double_clicked() {
+                    *value = default.clamp(min, max);
+                    changed = true;
+                } else if response.changed() {
+                    let fine = ui.input(|input| input.modifiers.shift);
+                    let delta = (normal - before) * if fine { 0.1 } else { 1.0 };
+                    *value = (min + (before + delta) * span).clamp(min, max);
+                    changed = true;
+                }
+                ui.label(egui::RichText::new(format(*value)).font(eg_mono(9.5)).color(EG_CHASSIS_INK));
+                ui.label(egui::RichText::new(label).font(eg_mono(8.5)).color(CHASSIS_DIM));
+            },
+        );
+    });
+    changed
+}
+
+/// Drop zone for a Library sample: outlines `rect` in ember while a sample
+/// hovers it and returns the path on release.
+fn library_sample_drop_on(ui: &egui::Ui, rect: Rect) -> Option<PathBuf> {
+    let ctx = ui.ctx();
+    let item = egui::DragAndDrop::payload::<LibraryItem>(ctx)?;
+    let LibraryItem::Sample(path) = &*item else { return None };
+    let pointer = ctx.input(|input| input.pointer.latest_pos())?;
+    if !rect.contains(pointer) || !ui.clip_rect().contains(pointer) {
+        return None;
+    }
+    ui.painter().rect_stroke(
+        rect.expand(1.0),
+        4.0,
+        Stroke::new(2.0_f32, EG_EMBER),
+        egui::StrokeKind::Outside,
+    );
+    if ctx.input(|input| input.pointer.any_released()) {
+        let path = path.clone();
+        egui::DragAndDrop::take_payload::<LibraryItem>(ctx);
+        return Some(path);
+    }
+    None
+}
+
+/// Black LCD with an ember waveform drawn from peak bins.
+fn draw_peaks_lcd(painter: &egui::Painter, rect: Rect, peaks: Option<&[f32]>, dim_after: Option<f32>) {
+    eg_lcd_backdrop(painter, rect);
+    let inner = rect.shrink2(Vec2::new(8.0, 10.0));
+    painter.line_segment(
+        [Pos2::new(inner.left(), inner.center().y), Pos2::new(inner.right(), inner.center().y)],
+        Stroke::new(1.0_f32, EG_LINE),
+    );
+    let Some(peaks) = peaks.filter(|peaks| !peaks.is_empty()) else { return };
+    let loudest = peaks.iter().copied().fold(0.0_f32, f32::max).max(1.0e-3);
+    let scale = (0.95 / loudest).min(4.0);
+    let half = inner.height() * 0.5;
+    let width = inner.width().max(1.0);
+    let columns = width as usize;
+    for column in 0..columns {
+        let fraction = column as f32 / width;
+        let bin = ((fraction * peaks.len() as f32) as usize).min(peaks.len() - 1);
+        let height = (peaks[bin] * scale).min(1.0) * half;
+        let x = inner.left() + column as f32 + 0.5;
+        let color = if dim_after.is_some_and(|limit| fraction > limit) {
+            EG_EMBER.gamma_multiply(0.3)
+        } else {
+            EG_EMBER
+        };
+        painter.line_segment(
+            [Pos2::new(x, inner.center().y - height), Pos2::new(x, inner.center().y + height.max(0.5))],
+            Stroke::new(1.0_f32, color),
+        );
+    }
+}
+
+// -------------------------------------------------------------- UI state
+
+#[derive(Default)]
+struct DrumRackUi {
+    track: Option<u64>,
+    selected_pad: usize,
+    seen_hits: [u32; DRUM_PADS],
+    lit_until: [f64; DRUM_PADS],
+    /// Pad note held by a pointer press, as (graph node, note).
+    pressed: Option<(u32, u8)>,
+}
+
+/// Which native device the selected MIDI track carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativeKind {
+    DrumRack,
+    Sampler,
+    Lnf1,
+}
+
+impl Studio {
+    fn native_kind(&self, track_id: u64) -> Option<NativeKind> {
+        let track = self.project.tracks.iter().find(|track| track.id == track_id)?;
+        match track.instrument.as_ref()?.bank.as_str() {
+            DRUM_RACK_BANK => Some(NativeKind::DrumRack),
+            SAMPLER_BANK => Some(NativeKind::Sampler),
+            LNF1_INSTRUMENT_BANK => Some(NativeKind::Lnf1),
+            _ => None,
+        }
+    }
+
+    /// Pad names by MIDI note for a drum-rack track (piano-roll labels).
+    fn drum_pad_labels(&self, track_id: u64) -> Option<HashMap<u8, String>> {
+        let track = self.project.tracks.iter().find(|track| track.id == track_id)?;
+        let instrument = track.instrument.as_ref()?;
+        if instrument.bank != DRUM_RACK_BANK {
+            return None;
+        }
+        let fallback = DrumRackState::default();
+        let rack = instrument.drum_rack.as_ref().unwrap_or(&fallback);
+        Some(
+            rack.pads
+                .iter()
+                .enumerate()
+                .map(|(index, pad)| (pad.note, drum_pad_name(rack, index)))
+                .collect(),
+        )
+    }
+
+    /// Called once per frame: keep every referenced sample loading and
+    /// rebuild once when one finishes.
+    fn poll_native_samples(&mut self, ctx: &egui::Context) {
+        self.native_samples.set_rate(self.sample_rate);
+        for sample in project_native_samples(&self.project) {
+            self.native_samples.request(&sample);
+        }
+        if self.native_samples.poll() {
+            self.soundfont_rebuild_pending = true;
+        }
+        if self.native_samples.is_loading() {
+            ctx.request_repaint_after(Duration::from_millis(30));
+        }
+    }
+
+    /// Push saved DRUM RACK / SAMPLER settings into their live handles, e.g.
+    /// after Undo. A stopped monitor graph is rebuilt so sample swaps apply.
+    fn sync_native_handles(&mut self) {
+        for track in &self.project.tracks {
+            let Some(instrument) = track.instrument.as_ref() else { continue };
+            if let (Some(rack), Some(handle)) =
+                (instrument.drum_rack.as_ref(), self.drum_rack_handles.get(&track.id))
+            {
+                handle.set_params(daw_engine::DrumRackParams::from_state(rack));
+            }
+            if let (Some(state), Some(handle)) =
+                (instrument.sampler.as_ref(), self.sampler_handles.get(&track.id))
+            {
+                handle.set_params(daw_engine::SamplerParams::from_state(state));
+            }
+        }
+        if !self.playing && self.driver.is_some() {
+            self.soundfont_rebuild_pending = true;
+        }
+    }
+
+    /// Put a native device on `target` (a MIDI track), or on a new MIDI
+    /// track when `target` is `None`, then show it in the DEVICE tab.
+    fn load_native_device(&mut self, target: Option<u64>, bank: &str) {
+        if self.recorder.is_some() || self.midi_take.is_some() {
+            self.status = "Finish the take before changing devices".into();
+            return;
+        }
+        let Some(device) = daw_core::native_device(bank) else { return };
+        let track_id = match target.filter(|id| {
+            self.project
+                .tracks
+                .iter()
+                .any(|track| track.id == *id && track.kind == TrackKind::Midi)
+        }) {
+            Some(id) => id,
+            None => {
+                self.add_midi_track();
+                let Some(id) = self.selected_track else { return };
+                if let Some(track) = self.project.track_mut(id) {
+                    track.name = device.name.to_string();
+                }
+                id
+            }
+        };
+        let instrument = match bank {
+            DRUM_RACK_BANK => BuiltinInstrument::drum_rack(default_drum_rack()),
+            SAMPLER_BANK => BuiltinInstrument::sampler(SamplerState::default()),
+            _ => BuiltinInstrument::lnf1(*daw_engine::Lnf1Params::default().values()),
+        };
+        if let Some(track) = self.project.track_mut(track_id) {
+            track.instrument = Some(instrument);
+            // A live CLAP/VST3 instrument would silence the native device.
+            if let Some(insert) = track.live_clap.as_mut()
+                && insert.enabled
+            {
+                insert.enabled = false;
+            }
+        }
+        self.drum_rack_handles.remove(&track_id);
+        self.sampler_handles.remove(&track_id);
+        self.selected_track = Some(track_id);
+        self.drum_ui = DrumRackUi::default();
+        self.detail = Detail::Device;
+        self.dirty = true;
+        self.soundfont_rebuild_pending = true;
+        self.status = format!("{} loaded on the track", device.name);
+    }
+
+    /// Change the selected rack's pads. `rebuild` is needed when a sample
+    /// changed; knob edits go through the lock-free handle instead.
+    fn edit_drum_rack(&mut self, track_id: u64, rebuild: bool, edit: impl FnOnce(&mut DrumRackState)) {
+        let Some(instrument) = self
+            .project
+            .track_mut(track_id)
+            .and_then(|track| track.instrument.as_mut())
+            .filter(|instrument| instrument.bank == DRUM_RACK_BANK)
+        else {
+            return;
+        };
+        let rack = instrument.drum_rack.get_or_insert_with(DrumRackState::default);
+        edit(rack);
+        let params = daw_engine::DrumRackParams::from_state(rack);
+        if let Some(handle) = self.drum_rack_handles.get(&track_id) {
+            handle.set_params(params);
+        }
+        self.dirty = true;
+        if rebuild {
+            self.soundfont_rebuild_pending = true;
+        }
+    }
+
+    /// Bottom-editor DEVICE tab: the selected MIDI track's native device.
+    fn native_device_panel(&mut self, ui: &mut egui::Ui) {
+        let track = self.selected_track.and_then(|id| {
+            self.project
+                .tracks
+                .iter()
+                .find(|track| track.id == id)
+                .map(|track| (track.id, track.kind))
+        });
+        let Some((track_id, kind)) = track else {
+            ui.weak("Select a MIDI track to see its device.");
+            return;
+        };
+        if kind != TrackKind::Midi {
+            ui.weak("Native instruments live on MIDI tracks. Select or add a MIDI track.");
+            return;
+        }
+        egui::ScrollArea::both()
+            .id_salt(("native_device_scroll", track_id))
+            .auto_shrink([false, false])
+            .show(ui, |ui| match self.native_kind(track_id) {
+                Some(NativeKind::DrumRack) => self.draw_drum_rack_device(ui, track_id),
+                Some(NativeKind::Sampler) => self.draw_sampler_device(ui, track_id),
+                Some(NativeKind::Lnf1) => self.draw_lnf1_device(ui),
+                None => {
+                    ui.label(
+                        egui::RichText::new("NO NATIVE DEVICE ON THIS TRACK")
+                            .font(eg_mono(10.0))
+                            .color(EG_ASH),
+                    );
+                    ui.weak("Load one here, or drag DRUM RACK or SAMPLER from the Library onto the track.");
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        for device in daw_core::NATIVE_DEVICES {
+                            if eg_key(ui, ("load-native", device.bank), Vec2::new(96.0, 26.0),
+                                device.name, false, EgKeyStyle::Toggle)
+                                .on_hover_text(format!("Load {} on this track. {}", device.name, device.summary))
+                                .clicked()
+                            {
+                                self.load_native_device(Some(track_id), device.bank);
+                            }
+                        }
+                    });
+                }
+            });
+    }
+
+    fn draw_drum_rack_device(&mut self, ui: &mut egui::Ui, track_id: u64) {
+        let fallback = DrumRackState::default();
+        let rack = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .and_then(|track| track.instrument.as_ref())
+            .and_then(|instrument| instrument.drum_rack.clone())
+            .unwrap_or(fallback);
+        if self.drum_ui.track != Some(track_id) {
+            self.drum_ui = DrumRackUi {
+                track: Some(track_id),
+                ..DrumRackUi::default()
+            };
+            if let Some(handle) = self.drum_rack_handles.get(&track_id) {
+                self.drum_ui.seen_hits = core::array::from_fn(|pad| handle.hits(pad));
+            }
+        }
+        let now = ui.input(|input| input.time);
+        if let Some(handle) = self.drum_rack_handles.get(&track_id) {
+            for pad in 0..DRUM_PADS {
+                let hits = handle.hits(pad);
+                if hits != self.drum_ui.seen_hits[pad] {
+                    self.drum_ui.seen_hits[pad] = hits;
+                    self.drum_ui.lit_until[pad] = now + 0.12;
+                }
+            }
+        }
+        if self.driver.is_some() || self.drum_ui.lit_until.iter().any(|until| *until > now) {
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+        }
+        let selected = self.drum_ui.selected_pad.min(DRUM_PADS - 1);
+        let mut press: Option<usize> = None;
+        let mut pad_down = false;
+        let mut new_sample: Option<(usize, Option<SampleRef>)> = None;
+        let mut toggle_mute: Option<usize> = None;
+        let mut select: Option<usize> = None;
+        let mut kit_choice: Option<Option<&'static daw_engine::drum_synth::FactoryKit>> = None;
+        let mut edited = rack.pads[selected].clone();
+        let mut knob_changed = false;
+        let loaded = rack.pads.iter().filter(|pad| pad.sample.is_some()).count();
+
+        chassis_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                chassis_title(ui, "DRUM RACK", &format!("16 PADS · {loaded:02} LOADED · NATIVE"),
+                    self.drum_ui.lit_until.iter().any(|until| *until > now));
+                ui.add_space(14.0);
+                ui.label(egui::RichText::new("KIT").font(eg_mono(9.0)).color(CHASSIS_DIM));
+                egui::ComboBox::from_id_salt(("drum-kit", track_id))
+                    .width(150.0)
+                    .selected_text(rack.kit.clone().unwrap_or_else(|| "Custom".into()))
+                    .show_ui(ui, |ui| {
+                        for kit in daw_engine::drum_synth::factory_kits() {
+                            if ui.selectable_label(rack.kit.as_deref() == Some(kit.name), kit.name)
+                                .on_hover_text("Load this factory kit onto the pads. Synthesized in memory, no sample files.")
+                                .clicked()
+                            {
+                                kit_choice = Some(Some(kit));
+                            }
+                        }
+                        if ui.selectable_label(false, "Empty")
+                            .on_hover_text("Clear all 16 pads.")
+                            .clicked()
+                        {
+                            kit_choice = Some(None);
+                        }
+                    })
+                    .response
+                    .on_hover_text("Choose a factory kit for the pads, or Empty.");
+                if self.native_samples.is_loading() {
+                    ui.label(egui::RichText::new("LOADING…").font(eg_mono(9.0)).color(EG_EMBER));
+                }
+            });
+            ui.add_space(8.0);
+            ui.horizontal_top(|ui| {
+                // ---- 4 x 4 pads, pad 1 bottom-left like a hardware grid.
+                let pad_size = Vec2::new(78.0, 38.0);
+                let gap = 5.0;
+                let (grid, _) = ui.allocate_exact_size(
+                    Vec2::new(pad_size.x * 4.0 + gap * 3.0, pad_size.y * 4.0 + gap * 3.0),
+                    Sense::hover(),
+                );
+                for pad in 0..DRUM_PADS {
+                    let column = (pad % 4) as f32;
+                    let row = 3.0 - (pad / 4) as f32;
+                    let rect = Rect::from_min_size(
+                        grid.min + Vec2::new(column * (pad_size.x + gap), row * (pad_size.y + gap)),
+                        pad_size,
+                    );
+                    let response = ui.interact(rect, ui.id().with(("drum-pad", track_id, pad)),
+                        Sense::click_and_drag());
+                    let info = &rack.pads[pad];
+                    let status = info.sample.as_ref().map(|sample| self.native_samples.status(sample));
+                    let name = drum_pad_name(&rack, pad);
+                    let hover = match &status {
+                        Some(NativeSampleStatus::Failed(error)) => format!("Pad {} · {name}. {error}. Drag a Library sample here to replace it.", pad + 1),
+                        None => format!("Pad {} (note {}) is empty. Drag a sample from the Library onto it.", pad + 1, info.note),
+                        _ => format!("Pad {} · {name} · note {}. Click to play and edit it. Right-click to clear or mute.", pad + 1, info.note),
+                    };
+                    let response = response.on_hover_text(hover);
+                    if response.is_pointer_button_down_on() {
+                        pad_down = true;
+                        press = Some(pad);
+                    }
+                    if response.clicked() {
+                        select = Some(pad);
+                    }
+                    response.context_menu(|ui| {
+                        if ui.button("Clear pad").on_hover_text("Remove this pad's sample.").clicked() {
+                            new_sample = Some((pad, None));
+                            ui.close();
+                        }
+                        let mute = if info.muted { "Unmute pad" } else { "Mute pad" };
+                        if ui.button(mute).on_hover_text("Silence or restore this pad.").clicked() {
+                            toggle_mute = Some(pad);
+                            ui.close();
+                        }
+                    });
+                    if let Some(path) = library_sample_drop_on(ui, rect) {
+                        new_sample = Some((pad, Some(SampleRef::File { path })));
+                        select = Some(pad);
+                    }
+                    let painter = ui.painter_at(rect.expand(4.0));
+                    let is_selected = pad == selected;
+                    let pressed = response.is_pointer_button_down_on();
+                    let body = rect.translate(Vec2::new(0.0, if pressed { 1.0 } else { 0.0 }));
+                    if !pressed {
+                        painter.rect_filled(body.translate(Vec2::new(0.0, 2.0)), 4.0, CHASSIS_EDGE);
+                    }
+                    let (fill, ink, sub) = if is_selected {
+                        (EG_EMBER, EG_VOID, Color32::from_rgb(70, 24, 8))
+                    } else if info.sample.is_none() {
+                        (Color32::from_rgb(232, 230, 224), CHASSIS_DIM, CHASSIS_EDGE)
+                    } else if response.hovered() {
+                        (Color32::WHITE, EG_CHASSIS_INK, CHASSIS_DIM)
+                    } else {
+                        (CHASSIS_KEY, EG_CHASSIS_INK, CHASSIS_DIM)
+                    };
+                    painter.rect_filled(body, 4.0, fill);
+                    painter.rect_stroke(body, 4.0, Stroke::new(1.0_f32,
+                        if is_selected { EG_EMBER_HI } else { CHASSIS_EDGE }), egui::StrokeKind::Inside);
+                    let lit = self.drum_ui.lit_until[pad] > now;
+                    eg_led(&painter, Pos2::new(body.right() - 8.0, body.top() + 8.0), lit,
+                        if is_selected { Color32::WHITE } else { EG_EMBER });
+                    let label: String = name.to_uppercase().chars().take(10).collect();
+                    painter.text(body.left_top() + Vec2::new(6.0, 6.0), egui::Align2::LEFT_TOP,
+                        label, eg_mono(9.5), ink);
+                    painter.text(body.left_bottom() + Vec2::new(6.0, -5.0), egui::Align2::LEFT_BOTTOM,
+                        format!("{:02} {}", pad + 1, midi_note_name(info.note)), eg_mono(8.5), sub);
+                    let mut tags = String::new();
+                    if let Some(group) = info.choke {
+                        tags.push_str(&format!("C{group}"));
+                    }
+                    if info.muted {
+                        tags.push_str(" M");
+                    }
+                    match status {
+                        Some(NativeSampleStatus::Failed(_)) => {
+                            painter.text(body.right_bottom() + Vec2::new(-6.0, -5.0),
+                                egui::Align2::RIGHT_BOTTOM, "! MISSING", eg_mono(8.5), EG_REC);
+                        }
+                        Some(NativeSampleStatus::Loading) => {
+                            painter.text(body.right_bottom() + Vec2::new(-6.0, -5.0),
+                                egui::Align2::RIGHT_BOTTOM, "···", eg_mono(8.5), sub);
+                        }
+                        _ => {
+                            painter.text(body.right_bottom() + Vec2::new(-6.0, -5.0),
+                                egui::Align2::RIGHT_BOTTOM, tags.trim(), eg_mono(8.5),
+                                if is_selected { EG_VOID } else { EG_EMBER });
+                        }
+                    }
+                }
+                ui.add_space(14.0);
+
+                // ---- selected pad editor.
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                    let info = &rack.pads[selected];
+                    let title = format!("PAD {:02} · {} · NOTE {} {}", selected + 1,
+                        drum_pad_name(&rack, selected).to_uppercase(), info.note, midi_note_name(info.note));
+                    ui.label(egui::RichText::new(title).font(eg_mono(10.0)).color(EG_CHASSIS_INK));
+                    let (lcd, lcd_response) = ui.allocate_exact_size(Vec2::new(318.0, 62.0), Sense::hover());
+                    let peaks = info.sample.as_ref()
+                        .and_then(|sample| self.native_samples.ready(sample))
+                        .map(|ready| Arc::clone(&ready.peaks));
+                    // A decay shorter than the sample dims what it cuts off.
+                    let length_s = info.sample.as_ref()
+                        .and_then(|sample| self.native_samples.ready(sample))
+                        .map(|ready| ready.frames.len() as f32 / self.sample_rate.max(1) as f32
+                            / 2.0_f32.powf(info.tune_st / 12.0));
+                    let dim_after = length_s
+                        .filter(|_| info.decay_s > 0.0)
+                        .map(|length| (info.decay_s / length.max(1.0e-3)).min(1.0));
+                    let painter = ui.painter_at(lcd);
+                    draw_peaks_lcd(&painter, lcd, peaks.as_deref(), dim_after);
+                    let caption = match info.sample.as_ref().map(|s| (s, self.native_samples.status(s))) {
+                        None => "EMPTY · DRAG A SAMPLE ONTO A PAD".to_string(),
+                        Some((_, NativeSampleStatus::Failed(error))) => error.to_uppercase(),
+                        Some((_, NativeSampleStatus::Loading)) => "LOADING".to_string(),
+                        Some((sample, NativeSampleStatus::Ready)) => match sample {
+                            SampleRef::Factory { kit, .. } => format!("FACTORY · {}", kit.to_uppercase()),
+                            SampleRef::File { .. } => format!("{:.2} S", length_s.unwrap_or(0.0)),
+                        },
+                    };
+                    let caption: String = caption.chars().take(52).collect();
+                    painter.text(lcd.left_top() + Vec2::new(8.0, 5.0), egui::Align2::LEFT_TOP,
+                        caption, eg_mono(8.5), EG_BONE.gamma_multiply(0.8));
+                    lcd_response.on_hover_text("Waveform of the selected pad. A decay shorter than the sample dims what it cuts off.");
+                    ui.horizontal(|ui| {
+                        knob_changed |= chassis_knob(ui, ("pad-tune", selected), "TUNE", &mut edited.tune_st,
+                            -24.0..=24.0, 0.0, |v| format!("{v:+.1} st"),
+                            "Pitch of this pad in semitones. Shift-drag for fine steps, double-click resets.");
+                        knob_changed |= chassis_knob(ui, ("pad-decay", selected), "DECAY", &mut edited.decay_s,
+                            0.0..=2.0, 0.0, |v| if v <= 0.0 { "FULL".into() } else { format!("{:.0} ms", v * 1000.0) },
+                            "How long the pad rings. FULL plays the whole sample.");
+                        knob_changed |= chassis_knob(ui, ("pad-gain", selected), "GAIN", &mut edited.gain,
+                            0.0..=2.0, 1.0, |v| if v <= 0.0001 { "-INF".into() } else { format!("{:+.1} dB", 20.0 * v.log10()) },
+                            "Level of this pad. Velocity scales it further.");
+                        knob_changed |= chassis_knob(ui, ("pad-pan", selected), "PAN", &mut edited.pan,
+                            -1.0..=1.0, 0.0, |v| if v.abs() < 0.01 { "C".into() } else if v < 0.0 { format!("L{:.0}", -v * 100.0) } else { format!("R{:.0}", v * 100.0) },
+                            "Stereo position of this pad.");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("CHOKE").font(eg_mono(8.5)).color(CHASSIS_DIM));
+                        for group in 0..=4_u8 {
+                            let on = edited.choke.unwrap_or(0) == group;
+                            let label = if group == 0 { "OFF".to_string() } else { group.to_string() };
+                            let hover = if group == 0 {
+                                "This pad is not in a choke group.".to_string()
+                            } else {
+                                format!("Choke group {group}: pads in the same group cut each other off, like open and closed hats.")
+                            };
+                            if chassis_key(ui, &label, on, if group == 0 { 34.0 } else { 22.0 })
+                                .on_hover_text(hover)
+                                .clicked()
+                            {
+                                edited.choke = (group != 0).then_some(group);
+                                knob_changed = true;
+                            }
+                        }
+                        ui.add_space(8.0);
+                        if chassis_key(ui, "MUTE", edited.muted, 50.0)
+                            .on_hover_text("Silence this pad.")
+                            .clicked()
+                        {
+                            edited.muted = !edited.muted;
+                            knob_changed = true;
+                        }
+                        if chassis_key(ui, "CLEAR", false, 52.0)
+                            .on_hover_text("Remove this pad's sample.")
+                            .clicked()
+                        {
+                            new_sample = Some((selected, None));
+                        }
+                    });
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("CLICK A PAD TO PLAY · DRAG LIBRARY SAMPLES ONTO PADS · RIGHT-CLICK TO CLEAR · PADS PLAY NOTES 36-51 (C2-D#3)")
+                .font(eg_mono(8.5)).color(CHASSIS_DIM));
+        });
+
+        // ---- apply edits.
+        if let Some(pad) = select {
+            self.drum_ui.selected_pad = pad;
+        }
+        if let Some(pad) = press {
+            self.drum_ui.selected_pad = pad;
+            if self.drum_ui.pressed.is_none() {
+                let note = rack.pads[pad].note;
+                self.drum_ui.pressed = self.start_audition_note_velocity(note, 110);
+            }
+        }
+        if !pad_down
+            && let Some(held) = self.drum_ui.pressed.take()
+        {
+            self.stop_audition_note(held);
+        }
+        if knob_changed {
+            let pad = selected;
+            self.edit_drum_rack(track_id, false, |rack| {
+                if let Some(slot) = rack.pads.get_mut(pad) {
+                    *slot = DrumPad { note: slot.note, sample: slot.sample.clone(), ..edited };
+                }
+            });
+        }
+        if let Some(pad) = toggle_mute {
+            self.edit_drum_rack(track_id, false, |rack| {
+                if let Some(slot) = rack.pads.get_mut(pad) {
+                    slot.muted = !slot.muted;
+                }
+            });
+        }
+        if let Some((pad, sample)) = new_sample {
+            if let Some(sample) = &sample {
+                self.native_samples.retry_failed();
+                self.native_samples.request(sample);
+            }
+            self.edit_drum_rack(track_id, true, |rack| {
+                if let Some(slot) = rack.pads.get_mut(pad) {
+                    slot.sample = sample;
+                }
+                rack.kit = None;
+            });
+        }
+        if let Some(choice) = kit_choice {
+            let state = choice.map(drum_rack_from_kit).unwrap_or_default();
+            self.edit_drum_rack(track_id, true, |rack| *rack = state);
+            self.status = match choice {
+                Some(kit) => format!("Drum kit loaded: {}", kit.name),
+                None => "Drum rack cleared".into(),
+            };
+        }
+    }
+}
+
+#[cfg(test)]
+mod drum_rack_ui_tests {
+    use super::*;
+
+    fn wait_for_samples(studio: &mut Studio) {
+        for _ in 0..500 {
+            studio.native_samples.poll();
+            if !studio.native_samples.is_loading() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("samples did not load");
+    }
+
+    #[test]
+    fn every_hat_shares_one_choke_group() {
+        for hat in ["Closed Hat", "Pedal Hat", "Open Hat"] {
+            assert_eq!(default_choke_for_factory_voice(hat), Some(1));
+        }
+        assert_eq!(default_choke_for_factory_voice("Kick"), None);
+    }
+
+    #[test]
+    fn a_factory_kit_lands_on_its_general_midi_pads_with_choked_hats() {
+        for kit in daw_engine::drum_synth::factory_kits() {
+            let rack = drum_rack_from_kit(kit);
+            assert_eq!(rack.pads.len(), DRUM_PADS);
+            for (voice, note) in kit.voices {
+                let pad = rack.pads.iter().position(|pad| matches!(&pad.sample,
+                    Some(SampleRef::Factory { voice: v, .. }) if v == voice)).unwrap();
+                if (36..52).contains(note) {
+                    assert_eq!(rack.pads[pad].note, *note, "{voice}");
+                }
+                assert_eq!(rack.pads[pad].choke, default_choke_for_factory_voice(voice));
+            }
+        }
+    }
+
+    #[test]
+    fn loading_a_drum_rack_builds_a_playable_graph_and_survives_a_missing_file() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.load_native_device(None, DRUM_RACK_BANK);
+        let track_id = studio.selected_track.unwrap();
+        assert_eq!(studio.detail, Detail::Device);
+        assert_eq!(studio.native_kind(track_id), Some(NativeKind::DrumRack));
+        // A missing file on pad 16 must not fail the graph.
+        studio.edit_drum_rack(track_id, true, |rack| {
+            rack.pads[15].sample = Some(SampleRef::File { path: "/nope/missing.wav".into() });
+        });
+        let ctx = egui::Context::default();
+        studio.poll_native_samples(&ctx);
+        wait_for_samples(&mut studio);
+        let missing = SampleRef::File { path: "/nope/missing.wav".into() };
+        assert!(matches!(studio.native_samples.status(&missing), NativeSampleStatus::Failed(_)));
+        let graph = studio.compiled_graph_with_live(false);
+        assert!(graph.is_ok(), "{:?}", graph.err());
+        assert!(studio.drum_rack_handles.contains_key(&track_id));
+        let labels = studio.drum_pad_labels(track_id).unwrap();
+        assert_eq!(labels.len(), DRUM_PADS);
+        assert!(labels.contains_key(&36) && labels.contains_key(&51));
+    }
+
+    #[test]
+    fn export_renders_drum_pads_from_the_factory_kit() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.load_native_device(None, DRUM_RACK_BANK);
+        let track_id = studio.selected_track.unwrap();
+        let track = studio.project.track_mut(track_id).unwrap();
+        track.solo = true;
+        let ClipKind::Midi(midi) = &mut track.clips[0].kind else { panic!("midi clip") };
+        midi.notes.push(MidiNote {
+            pitch: 36,
+            velocity: 120,
+            muted: false,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(PPQ / 4),
+        });
+        let graph = studio.compiled_graph_with_live(false).unwrap();
+        let events = studio.compiled_midi_events();
+        let file = std::env::temp_dir().join(format!("rusty-drum-export-{}.wav", std::process::id()));
+        let peak = render_mix_to_wav(graph, &events, 24_000, &file, 48_000).unwrap();
+        let _ = fs::remove_file(file);
+        assert!(peak > 0.1, "kick should be audible, peak {peak}");
+    }
+
+    #[test]
+    fn undo_restores_a_pad_edit_in_the_live_handle() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.load_native_device(None, DRUM_RACK_BANK);
+        let track_id = studio.selected_track.unwrap();
+        let _ = studio.compiled_graph_with_live(false);
+        let selection = studio.editor_selection();
+        studio.history.observe(&studio.project, selection.clone(), false);
+        studio.edit_drum_rack(track_id, false, |rack| rack.pads[0].gain = 0.25);
+        studio.history.observe(&studio.project, selection, false);
+        assert_eq!(studio.drum_rack_handles[&track_id].params().pads[0].gain, 0.25);
+        studio.history_step(false);
+        assert_eq!(studio.drum_rack_handles[&track_id].params().pads[0].gain, 1.0);
+    }
+
+    #[test]
+    fn knob_edits_reach_the_handle_without_a_rebuild() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.load_native_device(None, DRUM_RACK_BANK);
+        let track_id = studio.selected_track.unwrap();
+        let _ = studio.compiled_graph_with_live(false);
+        studio.soundfont_rebuild_pending = false;
+        studio.edit_drum_rack(track_id, false, |rack| rack.pads[2].tune_st = 5.0);
+        assert!(!studio.soundfont_rebuild_pending);
+        let handle = &studio.drum_rack_handles[&track_id];
+        assert_eq!(handle.params().pads[2].tune_st, 5.0);
+    }
+
+    #[test]
+    fn drum_rack_project_round_trips_through_save_and_old_projects_still_load() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.load_native_device(None, DRUM_RACK_BANK);
+        let track_id = studio.selected_track.unwrap();
+        studio.edit_drum_rack(track_id, false, |rack| {
+            rack.pads[0].gain = 0.5;
+            rack.pads[1].sample = Some(SampleRef::File { path: "kick.wav".into() });
+        });
+        let text = serde_json::to_string(&studio.project).unwrap();
+        let reopened: Project = serde_json::from_str(&text).unwrap();
+        assert_eq!(reopened, studio.project);
+        // An old project without the new fields still parses.
+        let old = r#"{"bank":"GeneralUser.sf2","preset":"Rhodes"}"#;
+        let instrument: BuiltinInstrument = serde_json::from_str(old).unwrap();
+        assert!(instrument.drum_rack.is_none() && instrument.sampler.is_none());
+    }
+}

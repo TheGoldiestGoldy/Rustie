@@ -287,6 +287,9 @@ pub struct BuiltinInstrument {
     /// DRUM RACK pads. Only set when `bank` is `DRUM_RACK_BANK`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drum_rack: Option<crate::drum_rack::DrumRackState>,
+    /// SAMPLER settings. Only set when `bank` is `SAMPLER_BANK`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampler: Option<crate::sampler::SamplerState>,
 }
 
 impl BuiltinInstrument {
@@ -296,25 +299,36 @@ impl BuiltinInstrument {
             preset: preset.into(),
             lnf1_params: None,
             drum_rack: None,
+            sampler: None,
         }
     }
 
     pub fn lnf1(params: [f32; 20]) -> Self {
         Self {
-            bank: LNF1_BANK.into(),
-            preset: LNF1_BANK.into(),
             lnf1_params: Some(params),
-            drum_rack: None,
+            ..Self::new(LNF1_BANK, LNF1_BANK)
         }
     }
 
     /// A native DRUM RACK assignment with the given pads.
     pub fn drum_rack(state: crate::drum_rack::DrumRackState) -> Self {
         Self {
-            bank: crate::drum_rack::DRUM_RACK_BANK.into(),
-            preset: crate::drum_rack::DRUM_RACK_BANK.into(),
-            lnf1_params: None,
             drum_rack: Some(state),
+            ..Self::new(
+                crate::drum_rack::DRUM_RACK_BANK,
+                crate::drum_rack::DRUM_RACK_BANK,
+            )
+        }
+    }
+
+    /// A native SAMPLER assignment.
+    pub fn sampler(state: crate::sampler::SamplerState) -> Self {
+        Self {
+            sampler: Some(state),
+            ..Self::new(
+                crate::drum_rack::SAMPLER_BANK,
+                crate::drum_rack::SAMPLER_BANK,
+            )
         }
     }
 

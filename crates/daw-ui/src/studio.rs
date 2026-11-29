@@ -9,13 +9,15 @@ use std::{
 
 use daw_core::{
     AudioClip, BuiltinEffect, BuiltinEffectKind, BuiltinInstrument, Clip, ClipKind, DEFAULT_PRESET,
-    InstrumentCategory, InstrumentPreset, MidiClip, MidiNote, MusicalTime, PPQ, PRESETS,
-    PitchClass, Project, ScaleDefinition, ScaleMode, Tempo, TimeSignature, Track, TrackKind,
+    DRUM_PADS, DRUM_RACK_BANK, DrumPad, DrumRackState, InstrumentCategory, InstrumentPreset,
+    MidiClip, MidiNote, MusicalTime, PPQ, PRESETS, PitchClass, Project, SAMPLER_BANK, SampleRef,
+    SamplerState, ScaleDefinition, ScaleMode, Tempo, TimeSignature, Track, TrackKind,
     resolve_preset,
 };
 use daw_engine::{
-    ArrangementSchedule, AudioDriver, DriverConfig, EngineCommand, GraphBuilder,
-    LNF1_INSTRUMENT_BANK, Lnf1Instrument, Lnf1Page, Lnf1ParamHandle, Lnf1ParamStore, NodeSpec,
+    ArrangementSchedule, AudioDriver, DriverConfig, DrumRackHandle, DrumRackInstrument,
+    DrumRackShared, EngineCommand, GraphBuilder, LNF1_INSTRUMENT_BANK, Lnf1Instrument, Lnf1Page,
+    Lnf1ParamHandle, Lnf1ParamStore, NodeSpec, SamplerHandle, SamplerInstrument, SamplerShared,
     ScheduleCursor, SoundFontBank, SoundFontHandle, SoundFontInstrument, SoundFontTone, Source,
     StereoFrame, build_synth_with_tone, decode_to_source, driver::Backend, effects::EffectRack,
     live_plugin::LivePluginControl, load_sound_font, monitor::RecordingMonitor,
@@ -47,6 +49,8 @@ enum View {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Detail {
     Clip,
+    /// The selected MIDI track's native instrument (DRUM RACK, SAMPLER, LNF-1).
+    Device,
     Fx,
     Mixer,
 }
@@ -176,6 +180,12 @@ pub struct Studio {
     /// Lock-free UI-to-audio parameter bridges keyed by track ID.
     lnf1_handles: HashMap<u64, Lnf1ParamHandle>,
     lnf1_page: Lnf1Page,
+    /// DRUM RACK / SAMPLER sample buffers and their lock-free handles.
+    native_samples: NativeSampleCache,
+    drum_rack_handles: HashMap<u64, DrumRackHandle>,
+    sampler_handles: HashMap<u64, SamplerHandle>,
+    drum_ui: DrumRackUi,
+    sampler_ui: SamplerUi,
     keyboard_mouse_note: Option<(u32, u8)>,
     keyboard_held: HashMap<egui::Key, (u32, u8)>,
     sample_rate: u32,
@@ -442,6 +452,7 @@ impl Studio {
             duration: MusicalTime::from_ticks(8 * PPQ),
             kind: ClipKind::Midi(MidiClip { notes }),
             scale_override: None,
+            groove: None,
         });
         project.tracks.push(track);
 
@@ -466,6 +477,7 @@ impl Studio {
             duration: MusicalTime::from_ticks(8 * PPQ),
             kind: ClipKind::Midi(MidiClip { notes: bass_notes }),
             scale_override: None,
+            groove: None,
         });
         project.tracks.push(bass);
 
@@ -494,6 +506,7 @@ impl Studio {
             duration: MusicalTime::from_ticks(8 * PPQ),
             kind: ClipKind::Midi(MidiClip { notes: chord_notes }),
             scale_override: None,
+            groove: None,
         });
         project.tracks.push(chords);
 
@@ -554,6 +567,11 @@ impl Studio {
             instrument_tones: HashMap::new(),
             lnf1_handles: HashMap::new(),
             lnf1_page: Lnf1Page::Tune,
+            native_samples: NativeSampleCache::default(),
+            drum_rack_handles: HashMap::new(),
+            sampler_handles: HashMap::new(),
+            drum_ui: DrumRackUi::default(),
+            sampler_ui: SamplerUi::default(),
             keyboard_mouse_note: None,
             keyboard_held: HashMap::new(),
             sample_rate,
@@ -793,6 +811,7 @@ impl Studio {
                 fade_out_ms: 0,
             }),
             scale_override: None,
+            groove: None,
         };
         if self.view == View::Session {
             track
@@ -862,6 +881,7 @@ impl Studio {
             duration: MusicalTime::from_ticks(16 * PPQ),
             kind: ClipKind::Midi(MidiClip::default()),
             scale_override: None,
+            groove: None,
         };
         if self.view == View::Session {
             track
@@ -1039,11 +1059,14 @@ impl Studio {
                         {
                             let origin = (self.session_active.get(&track.id) == Some(&clip.id))
                                 .then_some(self.playhead_frame);
-                            let voice = daw_engine::session::SessionVoice::new(
+                            let groove = self.clip_groove_plan(clip);
+                            let voice = daw_engine::session::SessionVoice::new_grooved(
                                 clock.clone(),
                                 lane,
                                 clip,
                                 origin,
+                                groove.as_ref(),
+                                &self.project.tempo_map,
                             );
                             self.session_meters.insert(clip.id, voice.meter());
                             spec.session = Some(voice);
@@ -1092,6 +1115,9 @@ impl Studio {
                                 lnf1_handles: &mut self.lnf1_handles,
                                 soundfont_handles: &mut self.soundfont_handles,
                                 soundfont_error: &mut self.soundfont_error,
+                                native_samples: &mut self.native_samples,
+                                drum_rack_handles: &mut self.drum_rack_handles,
+                                sampler_handles: &mut self.sampler_handles,
                             })
                             .build(
                                 track.id,
@@ -1269,28 +1295,26 @@ impl Studio {
                 let ClipKind::Midi(midi) = &clip.kind else {
                     continue;
                 };
-                for note in &midi.notes {
-                    if note.muted
-                        || note.pitch > 127
-                        || note.duration.ticks() <= 0
-                        || note.start.ticks() >= clip.duration.ticks()
-                    {
-                        continue;
-                    }
-                    let start = clip.start.ticks().saturating_add(note.start.ticks());
-                    let end = clip.start.ticks().saturating_add(
-                        note.start
-                            .ticks()
-                            .saturating_add(note.duration.ticks())
-                            .min(clip.duration.ticks()),
-                    );
-                    let frame = |ticks| {
+                // Groove is applied here, non-destructively, on the song grid.
+                let groove = self.clip_groove_plan(clip);
+                let notes = daw_core::groove_clip_notes(
+                    &midi.notes,
+                    clip.duration.ticks(),
+                    clip.start.ticks(),
+                    groove.as_ref(),
+                    &self.project.tempo_map,
+                );
+                for note in notes {
+                    let frame = |ticks: i64| {
                         self.project
                             .tempo_map
-                            .sample_frame_at(MusicalTime::from_ticks(ticks), self.sample_rate)
+                            .sample_frame_at(
+                                MusicalTime::from_ticks(clip.start.ticks().saturating_add(ticks)),
+                                self.sample_rate,
+                            )
                             .ok()
                     };
-                    if let (Some(on), Some(off)) = (frame(start), frame(end)) {
+                    if let (Some(on), Some(off)) = (frame(note.start), frame(note.end)) {
                         events.push((
                             on,
                             EngineCommand::NoteOn {
@@ -1878,7 +1902,7 @@ impl Studio {
                 self.detail_rect = ui.max_rect();
                 help_region(ui, ui.max_rect(), match self.detail {
                     Detail::Clip => "EDITOR",
-                    Detail::Fx => "DEVICE",
+                    Detail::Fx | Detail::Device => "DEVICE",
                     Detail::Mixer => "MIXER",
                 });
                 let (grip, grip_response) = ui.allocate_exact_size(
@@ -1902,6 +1926,8 @@ impl Studio {
                     ui.label(egui::RichText::new("EDITOR").strong().size(11.0).color(ACCENT));
                     ui.selectable_value(&mut self.detail, Detail::Clip, "PIANO ROLL / CLIP")
                         .help("CLIP EDITOR", "Edit the selected clip's notes or audio.");
+                    ui.selectable_value(&mut self.detail, Detail::Device, "DEVICE")
+                        .help("DEVICE", "The selected MIDI track's native instrument: DRUM RACK, SAMPLER or LNF-1.");
                     ui.selectable_value(&mut self.detail, Detail::Fx, "FX CHAIN")
                         .help("FX CHAIN", "Effects and plug-in inserts on the selected track.");
                     ui.selectable_value(&mut self.detail, Detail::Mixer, "MIXER")
@@ -1922,6 +1948,10 @@ impl Studio {
                 ui.separator();
                 if self.detail == Detail::Mixer {
                     self.mixer_editor(ui);
+                    return;
+                }
+                if self.detail == Detail::Device {
+                    self.native_device_panel(ui);
                     return;
                 }
                 if self.detail == Detail::Fx {
@@ -2203,7 +2233,8 @@ impl eframe::App for Studio {
         if shortcuts.1 && !ctx.wants_keyboard_input() {
             if shortcuts.2 {
                 self.detail = match self.detail {
-                    Detail::Clip => Detail::Fx,
+                    Detail::Clip => Detail::Device,
+                    Detail::Device => Detail::Fx,
                     Detail::Fx => Detail::Mixer,
                     Detail::Mixer => Detail::Clip,
                 };
@@ -2234,8 +2265,12 @@ impl eframe::App for Studio {
                 .collect::<Vec<_>>()
         });
         for path in dropped {
-            self.import_audio(path);
+            if !self.take_sampler_file_drop(ctx, &path) {
+                self.import_audio(path);
+            }
         }
+        self.sampler_ui.drop_rect = None;
+        self.poll_native_samples(ctx);
         self.poll_plugin_job();
         self.poll_plugin_scan();
         self.poll_mix_export();
@@ -2530,6 +2565,8 @@ include!("studio_export.rs");
 include!("studio_instruments.rs");
 include!("studio_lnf1.rs");
 include!("studio_instrument_sources.rs");
+include!("studio_drum_rack.rs");
+include!("studio_sampler.rs");
 include!("studio_output.rs");
 include!("studio_meters.rs");
 include!("studio_automation.rs");
@@ -2537,6 +2574,7 @@ include!("studio_editing.rs");
 include!("studio_library_dnd.rs");
 include!("studio_sidechain.rs");
 include!("studio_boot.rs");
+include!("studio_groove.rs");
 
 #[cfg(test)]
 mod sample_rate_selection_tests {

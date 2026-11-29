@@ -17,6 +17,10 @@ struct InstrumentSources<'a> {
     lnf1_handles: &'a mut HashMap<u64, Lnf1ParamHandle>,
     soundfont_handles: &'a mut HashMap<u32, SoundFontHandle>,
     soundfont_error: &'a mut Option<String>,
+    /// Decoded or synthesized DRUM RACK / SAMPLER audio, loaded off-thread.
+    native_samples: &'a mut NativeSampleCache,
+    drum_rack_handles: &'a mut HashMap<u64, DrumRackHandle>,
+    sampler_handles: &'a mut HashMap<u64, SamplerHandle>,
 }
 
 impl InstrumentSources<'_> {
@@ -47,6 +51,55 @@ impl InstrumentSources<'_> {
                     Some(Source::SoundFont {
                         instrument: Box::new(Lnf1Instrument::with_param_store(
                             self.sample_rate,
+                            handle,
+                        )),
+                    })
+                }
+                daw_core::DRUM_RACK_BANK => {
+                    let fallback = daw_core::DrumRackState::default();
+                    let state = instrument.drum_rack.as_ref().unwrap_or(&fallback);
+                    let params = daw_engine::DrumRackParams::from_state(state);
+                    let handle = self
+                        .drum_rack_handles
+                        .entry(track_id)
+                        .or_insert_with(|| DrumRackShared::new(params))
+                        .clone();
+                    handle.set_params(params);
+                    // Live graphs never wait for a decode: a pad whose sample
+                    // is still loading stays silent until the load finishes and
+                    // triggers a rebuild. Offline renders wait for every pad.
+                    self.native_samples.set_rate(self.sample_rate);
+                    let samples = core::array::from_fn(|index| {
+                        let sample = state.pads.get(index)?.sample.as_ref()?;
+                        self.native_samples.frames(sample, !enable_live)
+                    });
+                    Some(Source::SoundFont {
+                        instrument: Box::new(DrumRackInstrument::new(
+                            self.sample_rate,
+                            samples,
+                            handle,
+                        )),
+                    })
+                }
+                daw_core::SAMPLER_BANK => {
+                    let fallback = daw_core::SamplerState::default();
+                    let state = instrument.sampler.as_ref().unwrap_or(&fallback);
+                    let params = daw_engine::SamplerParams::from_state(state);
+                    let handle = self
+                        .sampler_handles
+                        .entry(track_id)
+                        .or_insert_with(|| SamplerShared::new(params))
+                        .clone();
+                    handle.set_params(params);
+                    self.native_samples.set_rate(self.sample_rate);
+                    let sample = state
+                        .sample
+                        .as_ref()
+                        .and_then(|sample| self.native_samples.frames(sample, !enable_live));
+                    Some(Source::SoundFont {
+                        instrument: Box::new(SamplerInstrument::new(
+                            self.sample_rate,
+                            sample,
                             handle,
                         )),
                     })

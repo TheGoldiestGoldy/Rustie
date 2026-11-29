@@ -276,9 +276,13 @@ impl Studio {
     }
 
     fn start_audition_note(&mut self, note: u8) -> Option<(u32, u8)> {
+        self.start_audition_note_velocity(note, 100)
+    }
+
+    fn start_audition_note_velocity(&mut self, note: u8, velocity: u8) -> Option<(u32, u8)> {
         let node = self.midi_selected_node()?;
         self.start_monitor_driver();
-        self.midi_send(node, 0, LiveMidiMessage::NoteOn(note, 100))
+        self.midi_send(node, 0, LiveMidiMessage::NoteOn(note, velocity))
             .then_some((node, note))
     }
 

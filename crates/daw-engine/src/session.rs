@@ -1,7 +1,7 @@
 //! Session intentions cross the control boundary as one fixed-size ring item.
 //! The render thread chooses the grid line when it observes that item.
 use crate::graph::{NodeSpec, Source};
-use daw_core::{Clip, ClipKind, PPQ, TempoMap};
+use daw_core::{Clip, ClipKind, GroovePlan, PPQ, TempoMap, groove_clip_notes};
 use std::sync::{
     Arc,
     atomic::{AtomicU8, AtomicU64, Ordering},
@@ -141,26 +141,33 @@ pub struct SessionVoice {
 
 impl SessionVoice {
     pub fn new(clock: Arc<SessionClock>, track: usize, clip: &Clip, origin: Option<u64>) -> Self {
+        Self::new_grooved(clock, track, clip, origin, None, &TempoMap::default())
+    }
+
+    /// Like [`SessionVoice::new`], with the clip's groove applied. The swung
+    /// note times are computed here, on the control thread, so the render
+    /// thread only walks a sorted list. Session clips swing on their own
+    /// grid (clip start = bar line of the launch quantum).
+    pub fn new_grooved(
+        clock: Arc<SessionClock>,
+        track: usize,
+        clip: &Clip,
+        origin: Option<u64>,
+        groove: Option<&GroovePlan>,
+        tempo: &TempoMap,
+    ) -> Self {
         let duration = clip.duration.ticks().max(1);
         let mut events = Vec::new();
         if let ClipKind::Midi(midi) = &clip.kind {
-            for note in &midi.notes {
-                let tick = note.start.ticks();
-                if note.muted
-                    || note.pitch > 127
-                    || !(0..duration).contains(&tick)
-                    || note.duration.ticks() <= 0
-                {
-                    continue;
-                }
+            for note in groove_clip_notes(&midi.notes, duration, 0, groove, tempo) {
                 events.push(NoteEvent {
-                    tick,
+                    tick: note.start,
                     pitch: note.pitch,
                     velocity: note.velocity,
                     on: true,
                 });
                 events.push(NoteEvent {
-                    tick: duration.min(tick.saturating_add(note.duration.ticks())),
+                    tick: note.end,
                     pitch: note.pitch,
                     velocity: 0,
                     on: false,
@@ -347,5 +354,54 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn grooved_session_voice_swings_off_beats_and_keeps_every_note() {
+        use daw_core::{GrooveGrid, MidiClip, MidiNote};
+        let map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
+        let clock = Arc::new(SessionClock::new(&map, 48_000).unwrap());
+        let notes = (0..16)
+            .map(|i| MidiNote {
+                pitch: 42,
+                start: MusicalTime::from_ticks(i * PPQ / 4),
+                duration: MusicalTime::from_ticks(PPQ / 4),
+                velocity: 100,
+                muted: false,
+            })
+            .collect();
+        let clip = Clip {
+            id: 1,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(4 * PPQ),
+            kind: ClipKind::Midi(MidiClip { notes }),
+            scale_override: None,
+            groove: None,
+        };
+        let plan = GroovePlan::swing(60.0, GrooveGrid::Sixteenth).unwrap();
+        let voice = SessionVoice::new_grooved(clock, 0, &clip, Some(0), Some(&plan), &map);
+        let ons: Vec<i64> = voice
+            .events
+            .iter()
+            .filter(|e| e.on)
+            .map(|e| e.tick)
+            .collect();
+        assert_eq!(ons.len(), 16);
+        for (i, tick) in ons.iter().enumerate() {
+            let straight = i as i64 * PPQ / 4;
+            let expected = if i % 2 == 1 {
+                straight + PPQ / 4 / 5
+            } else {
+                straight
+            };
+            assert_eq!(*tick, expected);
+        }
+        // Legato hats shortened so each NoteOff precedes the next NoteOn.
+        let mut held = false;
+        for e in &voice.events {
+            assert_ne!(e.on, held, "no double trigger, no orphan off");
+            held = e.on;
+        }
+        assert!(voice.events.iter().all(|e| (0..=4 * PPQ).contains(&e.tick)));
     }
 }

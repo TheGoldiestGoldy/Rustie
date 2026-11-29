@@ -25,6 +25,12 @@ pub struct Project {
     /// Arrangement loop bracket. Older projects have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arrangement_loop: Option<ArrangementLoop>,
+    /// Project swing. Older projects load straight (50%).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::groove::GrooveSettings::is_default"
+    )]
+    pub groove: crate::groove::GrooveSettings,
     pub tracks: Vec<Track>,
 }
 
@@ -64,6 +70,7 @@ impl Project {
             metronome_volume: default_metronome_volume(),
             session: Some(crate::session::Session::default()),
             arrangement_loop: None,
+            groove: crate::groove::GrooveSettings::default(),
             tracks: Vec::new(),
         }
     }
@@ -537,6 +544,9 @@ pub struct Clip {
     pub duration: MusicalTime,
     pub kind: ClipKind,
     pub scale_override: Option<ScaleDefinition>,
+    /// Per-clip groove; when present it wins over the project swing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groove: Option<crate::groove::ClipGroove>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
