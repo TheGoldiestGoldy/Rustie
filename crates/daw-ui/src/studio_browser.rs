@@ -23,6 +23,7 @@ fn discover_plugin_bundles(root: &Path, extension: &str, found: &mut Vec<PathBuf
 impl Studio {
     fn refresh_library(&mut self) {
         self.sample_paths.clear();
+        self.midi_paths.clear();
         self.plugin_paths.clear();
 
         // Bounded discovery: a giant Downloads folder must not freeze the GUI.
@@ -49,11 +50,15 @@ impl Studio {
                 {
                     self.sample_paths.push(path);
                     if self.sample_paths.len() >= 2400 { break; }
+                } else if kind.is_file() && is_midi_path(&path) && self.midi_paths.len() < 600 {
+                    self.midi_paths.push(path);
                 }
             }
         }
         self.sample_paths.sort();
         self.sample_paths.dedup();
+        self.midi_paths.sort();
+        self.midi_paths.dedup();
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
         for (format_dir, extension) in [("clap", "clap"), ("vst3", "vst3"), ("lv2", "lv2"), ("vst", "so")] {
             let roots = [home.join(format!(".{format_dir}")), Path::new("/usr/lib").join(format_dir),
@@ -81,6 +86,7 @@ impl Studio {
         let mut select_plugin = None;
         let mut add_native: Option<&'static str> = None;
         let mut open_in_sampler: Option<PathBuf> = None;
+        let mut import_midi: Option<PathBuf> = None;
         let query = self.search.trim().to_lowercase();
 
         egui::SidePanel::left("studio_browser")
@@ -293,6 +299,18 @@ impl Studio {
                                     .size(11.0).color(STUDIO_DIM));
                             }
                             ui.add_space(10.0);
+                            if !self.midi_paths.is_empty() {
+                                eg_group_row(ui, "midi files", Some(self.midi_paths.len()));
+                                for path in self.midi_paths.iter().filter(|p| p.display()
+                                    .to_string().to_lowercase().contains(&query)).take(300) {
+                                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                                    let row = eg_list_row(ui, EgGlyph::Square, &name, "MIDI", false, true)
+                                        .on_hover_text(format!("Click to import {} as new MIDI tracks, or drag it onto a MIDI track.", path.display()));
+                                    row.dnd_set_drag_payload(LibraryItem::Midi(path.clone()));
+                                    if row.clicked() { import_midi = Some(path.clone()); }
+                                }
+                                ui.add_space(10.0);
+                            }
                         }
                         if show_places {
                             eg_group_row(ui, "places", None);
@@ -340,6 +358,7 @@ impl Studio {
             self.load_native_device(target, bank);
         }
         if let Some(path) = open_in_sampler { self.open_in_sampler(path); }
+        if let Some(path) = import_midi { self.import_midi_file(&path, None); }
         if let Some(path) = select_plugin {
             self.select_plugin_bundle(path);
             self.detail = Detail::Fx;

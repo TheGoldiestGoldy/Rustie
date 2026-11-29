@@ -1,0 +1,272 @@
+// Standard MIDI File import (File menu, Library drag, drop on a track or the
+// window) and export (selected clip or every MIDI track) through
+// `daw_core::midi_file`. Parsing and encoding are pure and fast; file IO is a
+// single read or write on the UI thread, never on the audio path.
+
+fn is_midi_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "mid" | "midi"))
+}
+
+/// GM program -> the curated preset that plays it (same program, else the
+/// first preset of the same GM family of eight).
+fn preset_for_program(program: u8, drums: bool) -> Option<InstrumentPreset> {
+    if drums {
+        return PRESETS.iter().copied().find(|p| p.is_drum());
+    }
+    PRESETS.iter().copied().find(|p| !p.is_drum() && p.program == program)
+        .or_else(|| PRESETS.iter().copied().find(|p| !p.is_drum() && p.program / 8 == program / 8))
+}
+
+impl Studio {
+    fn pick_midi_path(save: bool, default_name: &str) -> Option<PathBuf> {
+        let filename = format!("--filename={default_name}");
+        let mut args = vec!["--file-selection", "--title",
+            if save { "Export MIDI file" } else { "Import a MIDI file" }];
+        if save {
+            args.extend(["--save", "--confirm-overwrite", filename.as_str()]);
+        }
+        args.push("--file-filter=MIDI files | *.mid *.midi *.MID");
+        let output = Command::new("zenity").args(&args).output().ok()?;
+        let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        (output.status.success() && !name.is_empty()).then(|| PathBuf::from(name))
+    }
+
+    /// Import a .mid file. Each MIDI track (and channel) becomes a Rusty MIDI
+    /// track with one clip. Dropped on an existing MIDI track, the first file
+    /// track lands on it at the playhead's bar and the project tempo stays;
+    /// otherwise new tracks start at bar 1 and the file's tempo and time
+    /// signature are adopted.
+    fn import_midi_file(&mut self, path: &Path, target: Option<u64>) {
+        if self.recorder.is_some() || self.midi_take.is_some() {
+            self.status = "Finish the take before importing MIDI".into();
+            return;
+        }
+        let imported = match fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
+            .and_then(|bytes| daw_core::import_midi(&bytes)) {
+            Ok(imported) => imported,
+            Err(err) => {
+                self.error = Some(format!("MIDI import failed: {err}"));
+                return;
+            }
+        };
+        let target = target.filter(|id| self.project.tracks.iter()
+            .any(|t| t.id == *id && t.kind == TrackKind::Midi));
+        let room = MAX_CLIPS.saturating_sub(self.visible_clip_count())
+            .min(48_usize.saturating_sub(self.project.tracks.len()) + usize::from(target.is_some()));
+        if room == 0 {
+            self.error = Some(format!("Prototype limit: at most {MAX_CLIPS} clips"));
+            return;
+        }
+        let bar = self.bar_ticks().max(1);
+        let start = if target.is_some() {
+            (self.tick_at_frame(self.playhead_frame).max(0) / bar) * bar
+        } else {
+            if let Ok(tempo) = Tempo::from_bpm(imported.bpm.clamp(20.0, 999.0)) {
+                self.project.tempo_map = daw_core::TempoMap::new(tempo);
+            }
+            if let Some((numerator, denominator)) = imported.time_signature
+                && let Ok(signature) = TimeSignature::new(numerator, denominator) {
+                self.project.time_signature = signature;
+            }
+            0
+        };
+        let bar = self.bar_ticks().max(1);
+        let skipped = imported.tracks.len().saturating_sub(room);
+        let mut first_clip = None;
+        for (n, file_track) in imported.tracks.into_iter().take(room).enumerate() {
+            let length = ((file_track.length_ticks.max(1) + bar - 1) / bar * bar).max(bar);
+            let clip_id = self.next_id;
+            self.next_id += 1;
+            let clip = Clip {
+                id: clip_id,
+                start: MusicalTime::from_ticks(start),
+                duration: MusicalTime::from_ticks(length),
+                kind: ClipKind::Midi(file_track.clip.clone()),
+                scale_override: None,
+                groove: None,
+            };
+            first_clip.get_or_insert(clip_id);
+            let track_id = match target.filter(|_| n == 0) {
+                Some(id) => id,
+                None => {
+                    let id = self.next_id;
+                    self.next_id += 1;
+                    let mut track = Track::new(id, file_track.name.clone(), TrackKind::Midi);
+                    track.instrument = self.instrument_for_file_track(&file_track);
+                    self.project.tracks.push(track);
+                    id
+                }
+            };
+            let scene = (self.view == View::Session).then(|| self.project.session.as_ref()
+                .and_then(|s| s.scenes.first().copied())).flatten();
+            if let Some(track) = self.project.track_mut(track_id) {
+                if let Some(range) = file_track.pitch_bend_range {
+                    track.pitch_bend_range = range;
+                }
+                if let Some(scene) = scene {
+                    track.session_slots.insert(scene, clip);
+                } else {
+                    track.clips.push(clip);
+                }
+            }
+            self.selected_track = Some(track_id);
+        }
+        if let Some(bank) = self.default_bank_name() {
+            self.ensure_soundfont_loaded(&bank);
+        }
+        self.selected_clip = first_clip;
+        self.detail = Detail::Clip;
+        self.dirty = true;
+        self.soundfont_rebuild_pending = true;
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        self.status = if skipped > 0 {
+            format!("Imported {name}; {skipped} tracks skipped (clip limit)")
+        } else if target.is_some() {
+            format!("Imported {name} onto the track")
+        } else {
+            format!("Imported {name} at {:.1} BPM", imported.bpm)
+        };
+        self.restart_for_edit();
+    }
+
+    /// A fitting instrument for an imported track: GM drums or the GM
+    /// program's preset when a SoundFont is installed, the DRUM RACK for drums
+    /// without one, otherwise the track's default voice.
+    fn instrument_for_file_track(&self, track: &daw_core::ImportedMidiTrack) -> Option<BuiltinInstrument> {
+        if let Some(bank) = self.default_bank_name()
+            && let Some(preset) = preset_for_program(track.program.unwrap_or(0), track.is_drums()) {
+            return Some(BuiltinInstrument::new(&bank, preset.name));
+        }
+        track.is_drums().then(|| BuiltinInstrument::drum_rack(default_drum_rack()))
+    }
+
+    /// The MIDI channel each exported track plays on: drum racks and GM
+    /// drum presets on channel 10, the rest on 1..16 in order, skipping 10.
+    fn export_channels(&self, tracks: &[&Track]) -> Vec<u8> {
+        let mut next = 0_u8;
+        tracks.iter().map(|track| {
+            let drums = track.instrument.as_ref().is_some_and(|i| i.bank == DRUM_RACK_BANK
+                || (i.native_device().is_none() && i.resolve().is_drum()));
+            if drums {
+                return daw_core::midi_file::GM_DRUM_CHANNEL;
+            }
+            let channel = next;
+            next = (next + 1) % 16;
+            if next == daw_core::midi_file::GM_DRUM_CHANNEL { next += 1; }
+            channel
+        }).collect()
+    }
+
+    /// Bytes of a Type 1 file with the selected MIDI clip (at bar 1) or every
+    /// MIDI track's Arrangement clips (at their song positions).
+    fn midi_export_bytes(&self, all: bool) -> Result<(Vec<u8>, String), String> {
+        let bpm = self.project.tempo_map.tempo_at(MusicalTime::ZERO).map_or(120.0, |t| t.bpm());
+        let signature = (self.project.time_signature.numerator, self.project.time_signature.denominator);
+        if all {
+            let tracks: Vec<&Track> = self.project.tracks.iter()
+                .filter(|t| t.kind == TrackKind::Midi).collect();
+            let channels = self.export_channels(&tracks);
+            let export: Vec<daw_core::ExportMidiTrack> = tracks.iter().zip(channels).map(|(track, channel)| {
+                daw_core::ExportMidiTrack {
+                    name: &track.name, channel, pitch_bend_range: track.pitch_bend_range,
+                    clips: track.clips.iter().filter_map(|clip| match &clip.kind {
+                        ClipKind::Midi(midi) => Some((clip.start.ticks(), clip.duration.ticks(), midi)),
+                        ClipKind::Audio(_) => None,
+                    }).collect(),
+                }
+            }).filter(|t| !t.clips.is_empty()).collect();
+            if export.is_empty() {
+                return Err("There are no MIDI clips in the Arrangement to export".into());
+            }
+            let name = format!("{}.mid", self.project.name);
+            Ok((daw_core::export_midi(bpm, signature, &export)?, name))
+        } else {
+            let Some((track, clip)) = self.selected_clip_pair() else {
+                return Err("Select a MIDI clip to export".into());
+            };
+            let ClipKind::Midi(midi) = &clip.kind else {
+                return Err("Select a MIDI clip to export".into());
+            };
+            let channel = self.export_channels(&[track])[0];
+            let export = [daw_core::ExportMidiTrack {
+                name: &track.name, channel, pitch_bend_range: track.pitch_bend_range,
+                clips: vec![(0, clip.duration.ticks(), midi)],
+            }];
+            Ok((daw_core::export_midi(bpm, signature, &export)?, format!("{}.mid", track.name)))
+        }
+    }
+
+    fn export_midi_file(&mut self, all: bool) {
+        let (bytes, name) = match self.midi_export_bytes(all) {
+            Ok(result) => result,
+            Err(err) => { self.error = Some(err); return; }
+        };
+        let safe: String = name.chars().map(|c| if c == '/' { '-' } else { c }).collect();
+        let Some(mut path) = Self::pick_midi_path(true, &safe) else { return };
+        if !is_midi_path(&path) { path.set_extension("mid"); }
+        match fs::write(&path, bytes) {
+            Ok(()) => self.status = format!("MIDI exported: {}", path.display()),
+            Err(err) => self.error = Some(format!("MIDI export failed: {err}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod midi_file_ui_tests {
+    use super::*;
+
+    #[test]
+    fn exported_project_imports_back_as_tracks_with_notes_and_lanes() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        // Give the first MIDI clip a bend lane so the file carries it.
+        let (track_id, clip_id) = studio.project.tracks.iter()
+            .find_map(|t| t.clips.iter().find(|c| matches!(c.kind, ClipKind::Midi(_)))
+                .map(|c| (t.id, c.id))).unwrap();
+        for clip in studio.project.track_mut(track_id).unwrap().clips.iter_mut() {
+            if clip.id == clip_id && let ClipKind::Midi(midi) = &mut clip.kind {
+                let lane = midi.controller_mut(ControllerTarget::PitchBend);
+                lane.set_point(0, 0.5, false);
+                lane.set_point(PPQ, 1.0, false);
+            }
+        }
+        let midi_tracks = studio.project.tracks.iter().filter(|t| t.kind == TrackKind::Midi
+            && t.clips.iter().any(|c| matches!(c.kind, ClipKind::Midi(_)))).count();
+        let note_total: usize = studio.project.tracks.iter().flat_map(|t| &t.clips)
+            .map(|c| match &c.kind { ClipKind::Midi(m) => m.notes.iter().filter(|n| !n.muted).count(), _ => 0 })
+            .sum();
+        let (bytes, _) = studio.midi_export_bytes(true).unwrap();
+        let dir = std::env::temp_dir().join(format!("rusty-midi-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("song.mid");
+        fs::write(&path, bytes).unwrap();
+        let before = studio.project.tracks.len();
+        studio.import_midi_file(&path, None);
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        let added = &studio.project.tracks[before..];
+        assert_eq!(added.len(), midi_tracks);
+        let imported_notes: usize = added.iter().flat_map(|t| &t.clips)
+            .map(|c| match &c.kind { ClipKind::Midi(m) => m.notes.len(), _ => 0 }).sum();
+        assert_eq!(imported_notes, note_total);
+        assert!(added.iter().flat_map(|t| &t.clips).any(|c| matches!(&c.kind,
+            ClipKind::Midi(m) if m.controller(ControllerTarget::PitchBend).is_some())));
+        // The selected clip alone exports too.
+        studio.selected_track = Some(track_id);
+        studio.selected_clip = Some(clip_id);
+        assert!(studio.midi_export_bytes(false).is_ok());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn midi_paths_and_gm_programs_map_sensibly() {
+        assert!(is_midi_path(Path::new("a/Beat.MID")));
+        assert!(is_midi_path(Path::new("song.midi")));
+        assert!(!is_midi_path(Path::new("kick.wav")));
+        assert!(preset_for_program(0, true).is_none_or(|p| p.is_drum()));
+        if let Some(piano) = preset_for_program(0, false) {
+            assert!(!piano.is_drum());
+        }
+    }
+}

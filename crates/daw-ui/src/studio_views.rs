@@ -382,6 +382,15 @@ impl Studio {
                         if ui.button("Import audio…").clicked() {
                             action = Some("audio"); ui.close();
                         }
+                        if ui.button("Import MIDI file…")
+                            .on_hover_text("Open a .mid file: each MIDI track becomes a Rusty track with notes, CC and pitch bend")
+                            .clicked() { action = Some("import_midi"); ui.close(); }
+                        if ui.button("Export selected MIDI clip…")
+                            .on_hover_text("Save the selected MIDI clip as a Type 1 .mid file at 960 PPQ")
+                            .clicked() { action = Some("export_midi_clip"); ui.close(); }
+                        if ui.button("Export all MIDI tracks…")
+                            .on_hover_text("Save every MIDI track of the Arrangement as one Type 1 .mid file with tempo")
+                            .clicked() { action = Some("export_midi_all"); ui.close(); }
                         if ui.button("New MIDI track").clicked() {
                             action = Some("midi"); ui.close();
                         }
@@ -513,6 +522,11 @@ impl Studio {
                 if let Some(path) = Self::pick_path(false, true) { self.import_audio(path); }
             }
             Some("midi") => self.add_midi_track(),
+            Some("import_midi") => {
+                if let Some(path) = Self::pick_midi_path(false, "") { self.import_midi_file(&path, None); }
+            }
+            Some("export_midi_clip") => self.export_midi_file(false),
+            Some("export_midi_all") => self.export_midi_file(true),
             Some("record") => self.toggle_recording(),
             Some("undo") => self.history_step(false),
             Some("redo") => self.history_step(true),
