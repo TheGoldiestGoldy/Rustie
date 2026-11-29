@@ -540,7 +540,8 @@ impl Studio {
     }
 
     fn computer_keyboard(&mut self, ctx: &egui::Context) {
-        let rack_visible = self.show_devices && self.device_tab == DeviceTab::Instrument;
+        let rack_visible = self.show_devices
+            && matches!(self.device_tab, DeviceTab::Instrument | DeviceTab::Native);
         let active = rack_visible && !ctx.wants_keyboard_input() && ctx.input(|input| {
             input.focused && !input.modifiers.any()
         });

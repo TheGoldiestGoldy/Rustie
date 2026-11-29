@@ -28,6 +28,34 @@ python3 scripts/generate-third-party-notices.py
 
 The fonts are unmodified, and none is sold on its own. See `assets/fonts/README.md`.
 
+## Built-in instruments: mda plug-ins (MIT)
+
+Four built-in instruments are Rust ports of the mda plug-ins by **Paul Kellett**, from the JUCE edition maintained by **Matthijs Hollemans** (https://github.com/hollance/mda-plugins-juce, commit `5527024`, February 2026). Many thanks to both for releasing them under the MIT licence.
+
+| Rusty device | Upstream plug-in | What was taken |
+|---|---|---|
+| PNO-1 piano | mda Piano | DSP code (ported to Rust), the 15-keygroup sample table `mdaPianoData.h`, 8 factory presets |
+| EPN-1 electric piano | mda ePiano | DSP code, the 33-slot sample table `mdaEPianoData.h`, 5 factory presets |
+| SYN-1 poly synth | mda JX10 | DSP code, 52 factory presets (names keep their `[SA]` and `[ZF]` contributor credits) |
+| FM-1 FM synth | mda DX10 | DSP code, 32 factory presets |
+
+Changes: the C++ was rewritten in Rust against Rusty's `Instrument` trait, made allocation-free on the audio thread, and given lock-free parameters, an output trim and a new Ember/Grid panel drawn in code. The sample tables were converted losslessly from the C arrays in the upstream headers to little-endian 16-bit files (`crates/daw-engine/assets/mda/*.i16`); the ePiano loop crossfade that upstream applies at start-up is applied once when the table is decoded. No sample values were otherwise changed. The licence travels with the code in `crates/daw-engine/src/native/LICENSE-mda.txt` and `crates/daw-engine/assets/mda/LICENSE.txt`:
+
+```text
+mda VST plug-ins
+
+Copyright (c) 2008 Paul Kellett
+Copyright (c) 2021-2025 M.I. Hollemans (JUCE version)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```
+
+The five drum kits (Boom, Punch, Tight, Dust, Steel) are synthesised in code by Rusty itself (`crates/daw-engine/src/native/drums.rs`). They use no third-party samples.
+
 ## MPL-2.0 components
 
 Rusty uses the Symphonia audio decoders (`symphonia` and `symphonia-*` 0.5.5), which are licensed under MPL-2.0. They are used unmodified from crates.io. Their source is available at https://github.com/pdeljanov/Symphonia and on crates.io at the exact versions pinned in `Cargo.lock`. The MPL-2.0 text is included in `THIRD_PARTY_LICENSES.txt`.
@@ -44,7 +72,7 @@ Rusty uses the Symphonia audio decoders (`symphonia` and `symphonia-*` 0.5.5), w
 
 ## Not distributed
 
-- No third-party plug-in (CLAP, VST3 or VST2), SoundFont bank or sample library is distributed. Plug-ins and SoundFonts are found on the user's own system at run time.
+- No third-party plug-in binary (CLAP, VST3 or VST2), SoundFont bank or sample library is distributed. The only third-party sample data are the two small mda tables credited above. Plug-ins and SoundFonts are found on the user's own system at run time.
 - The QA SoundFont in `crates/daw-engine/tests/fixtures/` is used only by tests and is not compiled into the shipped binaries.
 - No copied Ableton or Teenage Engineering assets are in the codebase. The Ember/Grid interface is original work, drawn in code.
 

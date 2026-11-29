@@ -36,6 +36,6 @@ Don't place a document listing the exact private details you removed into the re
 
 | Component | Origin URL | License and version | Files/changes | Attribution | Verified by |
 | --- | --- | --- | --- | --- | --- |
-| *None recorded yet* | | | | | |
+| mda Piano, ePiano, JX10, DX10 (code, presets, Piano and ePiano sample tables) | https://github.com/hollance/mda-plugins-juce (commit 5527024) | MIT; Paul Kellett 2008, M.I. Hollemans 2021-2025 | Ported to Rust in `crates/daw-engine/src/native/`; tables converted to `crates/daw-engine/assets/mda/*.i16` | `THIRD_PARTY_NOTICES.md`, `LICENSE-mda.txt`, in-app credit line on each device | Licence file read from upstream; tables live in the same MIT repo |
 
 Add an entry whenever new third-party source, art or sample material is introduced.

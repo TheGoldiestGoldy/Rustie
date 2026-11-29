@@ -1,0 +1,848 @@
+//! SYN-1: Rust port of mda JX10, a two-oscillator analog-style poly synth.
+//!
+//! Original C++ (c) 2008 Paul Kellett, JUCE edition (c) 2021-2025 Matthijs
+//! Hollemans, both MIT licensed; see THIRD_PARTY_NOTICES.md. Factory patches
+//! are upstream's, including those credited [SA] and [ZF] in their names.
+//!
+//! The oscillators integrate band-limited sinc pulses into saw and pulse
+//! waves; a resonant Chamberlin-style state-variable filter, two exponential
+//! ADSR envelopes and an LFO (updated every 32 samples) complete the voice.
+
+// Upstream's rounded constants (6.283, 0.7071, ...) are kept on purpose so
+// the port sounds the same as the original.
+#![allow(clippy::approx_constant)]
+
+use core::f32::consts::{PI, TAU};
+
+use super::{
+    NativePage, NativeParamHandle, NativeParamSpec, ParamFeed, fmt_bipolar, fmt_percent,
+    presets::JX10_PRESETS,
+};
+use crate::instruments::Instrument;
+
+const NVOICES: usize = 8;
+const SILENCE: f32 = 0.0001;
+const ANALOG: f32 = 0.002;
+const LFO_MAX: i32 = 32;
+const SUSTAIN: i32 = -1;
+
+const MODES: [&str; 8] = [
+    "POLY", "POLY", "P-LEGATO", "P-GLIDE", "MONO", "MONO", "M-LEGATO", "M-GLIDE",
+];
+
+pub(super) const SPECS: &[NativeParamSpec] = &[
+    NativeParamSpec {
+        name: "Oscillator mix",
+        short: "OSC MIX",
+        help: "Level of oscillator 2 against oscillator 1",
+        format: fmt_percent,
+    },
+    NativeParamSpec {
+        name: "Oscillator 2 tune",
+        short: "OSC TUNE",
+        help: "Oscillator 2 pitch in semitones",
+        format: |value| format!("{:+}st", (48.0 * value).floor() as i32 - 24),
+    },
+    NativeParamSpec {
+        name: "Oscillator 2 fine",
+        short: "OSC FINE",
+        help: "Oscillator 2 fine detune in cents",
+        format: |value| {
+            let cent = 15.876 * value - 7.938;
+            format!("{:+.1}c", 0.1 * (cent * cent * cent).floor())
+        },
+    },
+    NativeParamSpec {
+        name: "Mode",
+        short: "MODE",
+        help: "Poly or mono, with legato or glide",
+        format: |value| MODES[((7.9 * value) as usize).min(7)].to_string(),
+    },
+    NativeParamSpec {
+        name: "Glide rate",
+        short: "GLIDE",
+        help: "Portamento time. Zero turns glide off",
+        format: fmt_percent,
+    },
+    NativeParamSpec {
+        name: "Glide bend",
+        short: "BEND",
+        help: "Every note scoops in from this many semitones",
+        format: |value| {
+            let bend = 6.604 * value - 3.302;
+            format!("{:+.1}st", bend * bend * bend)
+        },
+    },
+    NativeParamSpec {
+        name: "Filter frequency",
+        short: "VCF FREQ",
+        help: "Filter cutoff, which also tracks the keyboard",
+        format: fmt_percent,
+    },
+    NativeParamSpec {
+        name: "Filter resonance",
+        short: "VCF RESO",
+        help: "Filter resonance",
+        format: fmt_percent,
+    },
+    NativeParamSpec {
+        name: "Filter envelope amount",
+        short: "VCF ENV",
+        help: "How far the filter envelope moves the cutoff, up or down",
+        format: fmt_bipolar,
+    },
+    NativeParamSpec {
+        name: "Filter LFO amount",
+        short: "VCF LFO",
+        help: "LFO wobble on the cutoff",
+        format: fmt_percent,
+    },
+    NativeParamSpec {
+        name: "Filter velocity",
+        short: "VCF VEL",
+        help: "Velocity to cutoff. Fully left turns velocity off",
+        format: |value| {
+            if value < 0.05 {
+                "OFF".into()
+            } else {
+                format!("{:+.0}", (value - 0.5) * 200.0)
+            }
+        },
+    },
+    NativeParamSpec {
+        name: "Filter attack",
+        short: "F ATT",
+        help: "Filter envelope attack",
+        format: fmt_percent,
+    },
+    NativeParamSpec {
+        name: "Filter decay",
+        short: "F DEC",
+        help: "Filter envelope decay",
+        format: fmt_percent,
+    },
+    NativeParamSpec {
+        name: "Filter sustain",
+        short: "F SUS",
+        help: "Filter envelope sustain level",
+        format: fmt_percent,
+    },
+    NativeParamSpec {
+        name: "Filter release",
+        short: "F REL",
+        help: "Filter envelope release",
+        format: fmt_percent,
+    },
+    NativeParamSpec {
+        name: "Amp attack",
+        short: "A ATT",
+        help: "Volume envelope attack",
+        format: fmt_percent,
+    },
+    NativeParamSpec {
+        name: "Amp decay",
+        short: "A DEC",
+        help: "Volume envelope decay",
+        format: fmt_percent,
+    },
+    NativeParamSpec {
+        name: "Amp sustain",
+        short: "A SUS",
+        help: "Volume envelope sustain level",
+        format: fmt_percent,
+    },
+    NativeParamSpec {
+        name: "Amp release",
+        short: "A REL",
+        help: "Volume envelope release",
+        format: fmt_percent,
+    },
+    NativeParamSpec {
+        name: "LFO rate",
+        short: "LFO RATE",
+        help: "LFO speed",
+        format: |value| format!("{:.2}Hz", (7.0 * value - 4.0).exp()),
+    },
+    NativeParamSpec {
+        name: "Vibrato / PWM",
+        short: "VIB/PWM",
+        help: "Right of centre is vibrato; left of centre is pulse-width modulation",
+        format: |value| {
+            if value < 0.5 {
+                format!("PWM {:.0}", (0.5 - value) * 200.0)
+            } else {
+                format!("VIB {:.0}", (value - 0.5) * 200.0)
+            }
+        },
+    },
+    NativeParamSpec {
+        name: "Noise",
+        short: "NOISE",
+        help: "White noise mixed into the filter",
+        format: fmt_percent,
+    },
+    NativeParamSpec {
+        name: "Octave",
+        short: "OCTAVE",
+        help: "Transpose by octaves",
+        format: |value| format!("{:+}", (value * 4.9).floor() as i32 - 2),
+    },
+    NativeParamSpec {
+        name: "Tuning",
+        short: "TUNE",
+        help: "Master tuning in cents",
+        format: |value| format!("{:+.0}c", (value - 0.5) * 200.0),
+    },
+];
+
+pub(super) const PAGES: &[NativePage] = &[
+    NativePage {
+        label: "osc",
+        params: &[0, 1, 2, 21, 3, 4, 5, 22],
+    },
+    NativePage {
+        label: "filter",
+        params: &[6, 7, 8, 9, 10, 11, 12, 13],
+    },
+    NativePage {
+        label: "amp",
+        params: &[14, 15, 16, 17, 18, 19, 20, 23],
+    },
+];
+
+#[derive(Clone, Copy, Default)]
+struct Voice {
+    note: i32,
+    period: f32,
+    target: f32,
+    detune: f32,
+    p1: f32,
+    pmax1: f32,
+    dp1: f32,
+    sin01: f32,
+    sin11: f32,
+    sinx1: f32,
+    dc1: f32,
+    lev1: f32,
+    p2: f32,
+    pmax2: f32,
+    dp2: f32,
+    sin02: f32,
+    sin12: f32,
+    sinx2: f32,
+    dc2: f32,
+    lev2: f32,
+    saw: f32,
+    fc: f32,
+    ff: f32,
+    f0: f32,
+    f1: f32,
+    f2: f32,
+    env: f32,
+    envd: f32,
+    envl: f32,
+    fenv: f32,
+    fenvd: f32,
+    fenvl: f32,
+}
+
+pub(super) struct MdaJx10 {
+    feed: ParamFeed,
+    sample_rate: f32,
+    inverse_sample_rate: f32,
+    voices: [Voice; NVOICES],
+    filter_zip: f32,
+    lfo_step: i32,
+    last_note: i32,
+    noise_seed: u32,
+    lfo: f32,
+    fmod: f32,
+    pwm: f32,
+    vib: f32,
+    cull_countdown: u32,
+    // MIDI state.
+    sustain: bool,
+    volume: f32,
+    mod_wheel: f32,
+    filter_ctl: f32,
+    resonance_ctl: f32,
+    pressure: f32,
+    pitch_bend: f32,
+    inverse_pitch_bend: f32,
+    // Derived parameters.
+    mode: i32,
+    osc_mix: f32,
+    detune: f32,
+    tune: f32,
+    glide_rate: f32,
+    glide_bend: f32,
+    filter_q: f32,
+    filter_multiplier: f32,
+    filter_lfo_depth: f32,
+    filter_env_depth: f32,
+    velocity_sensitivity: f32,
+    ignore_velocity: bool,
+    filter_attack: f32,
+    filter_decay: f32,
+    filter_sustain: f32,
+    filter_release: f32,
+    env_attack: f32,
+    env_decay: f32,
+    env_sustain: f32,
+    env_release: f32,
+    lfo_inc: f32,
+    noise_mix: f32,
+    volume_trim: f32,
+    vibrato: f32,
+    pwm_depth: f32,
+}
+
+impl std::fmt::Debug for MdaJx10 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MdaJx10").finish_non_exhaustive()
+    }
+}
+
+impl MdaJx10 {
+    pub(super) fn new(sample_rate: f32, store: NativeParamHandle) -> Self {
+        let voice = Voice {
+            dp1: 1.0,
+            dp2: 1.0,
+            ..Voice::default()
+        };
+        let mut synth = Self {
+            feed: ParamFeed::new(store),
+            sample_rate,
+            inverse_sample_rate: 1.0 / sample_rate,
+            voices: [voice; NVOICES],
+            filter_zip: 0.0,
+            lfo_step: 0,
+            last_note: 0,
+            noise_seed: 22222,
+            lfo: 0.0,
+            fmod: 0.0,
+            pwm: 1.0,
+            vib: 1.0,
+            cull_countdown: 64,
+            sustain: false,
+            volume: 0.0005,
+            mod_wheel: 0.0,
+            filter_ctl: 0.0,
+            resonance_ctl: 1.0,
+            pressure: 0.0,
+            pitch_bend: 1.0,
+            inverse_pitch_bend: 1.0,
+            mode: 0,
+            osc_mix: 0.0,
+            detune: 1.0,
+            tune: 1.0,
+            glide_rate: 1.0,
+            glide_bend: 0.0,
+            filter_q: 0.0,
+            filter_multiplier: 0.0,
+            filter_lfo_depth: 0.0,
+            filter_env_depth: 0.0,
+            velocity_sensitivity: 0.0,
+            ignore_velocity: false,
+            filter_attack: 0.0,
+            filter_decay: 0.0,
+            filter_sustain: 0.0,
+            filter_release: 0.0,
+            env_attack: 0.0,
+            env_decay: 0.0,
+            env_sustain: 0.0,
+            env_release: 0.0,
+            lfo_inc: 0.0,
+            noise_mix: 0.0,
+            volume_trim: 1.0,
+            vibrato: 0.0,
+            pwm_depth: 0.0,
+        };
+        synth.update();
+        synth.update_lfo_targets();
+        synth
+    }
+
+    fn update(&mut self) {
+        let p = self.feed.values;
+        self.osc_mix = p[0];
+        let semi = (48.0 * p[1]).floor() - 24.0;
+        let cent = 15.876 * p[2] - 7.938;
+        let cent = 0.1 * (cent * cent * cent).floor();
+        self.detune = 1.059_463_1_f32.powf(-semi - 0.01 * cent);
+        self.mode = (7.9 * p[3]) as i32;
+        let inverse_update_rate = self.inverse_sample_rate * LFO_MAX as f32;
+        self.glide_rate = if p[4] < 0.02 {
+            1.0
+        } else {
+            1.0 - (-inverse_update_rate * (6.0 - 7.0 * p[4]).exp()).exp()
+        };
+        let bend = 6.604 * p[5] - 3.302;
+        self.glide_bend = bend * bend * bend;
+        self.filter_multiplier = 8.0 * p[6] - 1.5;
+        self.filter_q = (1.0 - p[7]) * (1.0 - p[7]);
+        self.filter_env_depth = 12.0 * p[8] - 6.0;
+        self.filter_lfo_depth = 2.5 * p[9] * p[9];
+        if p[10] < 0.05 {
+            self.velocity_sensitivity = 0.0;
+            self.ignore_velocity = true;
+        } else {
+            self.velocity_sensitivity = 0.1 * p[10] - 0.05;
+            self.ignore_velocity = false;
+        }
+        let coefficient = |rate: f32, value: f32| 1.0 - (-rate * (5.5 - 7.5 * value).exp()).exp();
+        self.filter_attack = coefficient(inverse_update_rate, p[11]);
+        self.filter_decay = coefficient(inverse_update_rate, p[12]);
+        self.filter_sustain = p[13] * p[13];
+        self.filter_release = coefficient(inverse_update_rate, p[14]);
+        self.env_attack = coefficient(self.inverse_sample_rate, p[15]);
+        self.env_decay = coefficient(self.inverse_sample_rate, p[16]);
+        self.env_sustain = p[17];
+        self.env_release = coefficient(self.inverse_sample_rate, p[18]);
+        if p[18] < 0.01 {
+            self.env_release = 0.1;
+        }
+        let lfo_rate = (7.0 * p[19] - 4.0).exp();
+        self.lfo_inc = lfo_rate * inverse_update_rate * TAU;
+        self.vibrato = 0.2 * (p[20] - 0.5) * (p[20] - 0.5);
+        self.pwm_depth = self.vibrato;
+        if p[20] < 0.5 {
+            self.vibrato = 0.0;
+        }
+        self.noise_mix = p[21] * p[21];
+        self.volume_trim = (3.2 - self.osc_mix - 1.5 * self.noise_mix) * (1.5 - 0.5 * p[7]);
+        self.noise_mix *= 0.06;
+        let tune = -23.376 - 2.0 * p[23] - 12.0 * (p[22] * 4.9).floor();
+        self.tune = self.sample_rate * 1.059_463_1_f32.powf(tune);
+    }
+
+    fn update_lfo_targets(&mut self) {
+        let sine = self.lfo.sin();
+        self.fmod = self.filter_multiplier
+            + self.filter_ctl
+            + (self.filter_lfo_depth + self.pressure) * sine;
+        self.pwm = 1.0 + sine * (self.mod_wheel + self.pwm_depth);
+        self.vib = 1.0 + sine * (self.mod_wheel + self.vibrato);
+    }
+
+    fn half_period(&self, note: i32, voice: usize) -> f32 {
+        let mut p = self.tune * (-0.057_762_265 * (note as f32 + ANALOG * voice as f32)).exp();
+        while p < 3.0 || p * self.detune < 3.0 {
+            p += p;
+        }
+        p
+    }
+
+    fn start_note(&mut self, note: i32, velocity: i32) {
+        let velocity = if self.ignore_velocity { 80 } else { velocity };
+        let mut held = 0;
+        let mut v = 0;
+        if self.mode & 4 != 0 {
+            if self.voices[0].note > 0 {
+                for index in (1..NVOICES).rev() {
+                    self.voices[index].note = self.voices[index - 1].note;
+                }
+                let p = self.half_period(note, 0);
+                let voice = &mut self.voices[0];
+                voice.target = p;
+                if self.mode & 2 == 0 {
+                    voice.period = p;
+                }
+                voice.fc = (self.velocity_sensitivity * (velocity - 64) as f32).exp() / p;
+                voice.env += SILENCE + SILENCE;
+                voice.note = note;
+                return;
+            }
+        } else {
+            let mut quietest = 100.0;
+            for (index, voice) in self.voices.iter().enumerate() {
+                if voice.note > 0 {
+                    held += 1;
+                }
+                if voice.env < quietest && voice.envl < 2.0 {
+                    quietest = voice.env;
+                    v = index;
+                }
+            }
+        }
+        let p = self.half_period(note, v);
+        let mut note_distance = 0;
+        if self.mode & 2 != 0 && (self.mode & 1 != 0 || held > 0) {
+            note_distance = note - self.last_note;
+        }
+        let pwm_mode = self.feed.values[20] < 0.5;
+        let level = self.volume_trim
+            * self.volume
+            * (0.004 * ((velocity + 64) * (velocity + 64)) as f32 - 8.0);
+        let velocity_fc = (self.velocity_sensitivity * (velocity - 64) as f32).exp();
+        let glide_period = p * 1.059_463_1_f32.powf(note_distance as f32 - self.glide_bend);
+        let (detune, osc_mix, env_attack, filter_attack) = (
+            self.detune,
+            self.osc_mix,
+            self.env_attack,
+            self.filter_attack,
+        );
+        self.last_note = note;
+        let voice = &mut self.voices[v];
+        voice.target = p;
+        voice.detune = detune;
+        voice.period = glide_period.max(3.0);
+        voice.note = note;
+        voice.fc = velocity_fc / p;
+        voice.lev1 = level;
+        voice.lev2 = level * osc_mix;
+        if pwm_mode {
+            // Phase-lock oscillator 2 to oscillator 1, inverted, for PWM.
+            let start = if voice.dp1 > 0.0 {
+                voice.dp2 = -voice.dp1;
+                voice.pmax1 + voice.pmax1 - voice.p1
+            } else {
+                voice.dp2 = voice.dp1;
+                voice.p1
+            };
+            voice.p2 = start + PI * voice.period;
+            voice.pmax2 = voice.p2;
+            voice.dc2 = 0.0;
+            voice.sin02 = 0.0;
+            voice.sin12 = 0.0;
+            voice.sinx2 = 0.0;
+        }
+        voice.env += SILENCE + SILENCE;
+        voice.envl = 2.0;
+        voice.envd = env_attack;
+        voice.fenvl = 2.0;
+        voice.fenvd = filter_attack;
+    }
+
+    fn release_voice(voice: &mut Voice, env_release: f32, filter_release: f32) {
+        voice.envl = 0.0;
+        voice.envd = env_release;
+        voice.fenvl = 0.0;
+        voice.fenvd = filter_release;
+        voice.note = 0;
+    }
+
+    fn release_note(&mut self, note: i32) {
+        if self.mode & 4 != 0 && self.voices[0].note == note {
+            let mut held = 0;
+            for index in (1..NVOICES).rev() {
+                if self.voices[index].note > 0 {
+                    held = index;
+                }
+            }
+            if held > 0 {
+                let next = self.voices[held].note;
+                self.voices[held].note = 0;
+                let p = self.half_period(next, 0);
+                let glide = self.mode & 2 != 0;
+                let voice = &mut self.voices[0];
+                voice.note = next;
+                voice.target = p;
+                if !glide {
+                    voice.period = p;
+                }
+                voice.fc = 1.0 / p;
+            } else {
+                Self::release_voice(&mut self.voices[0], self.env_release, self.filter_release);
+            }
+            return;
+        }
+        for index in 0..NVOICES {
+            if self.voices[index].note == note {
+                if self.sustain {
+                    self.voices[index].note = SUSTAIN;
+                } else {
+                    Self::release_voice(
+                        &mut self.voices[index],
+                        self.env_release,
+                        self.filter_release,
+                    );
+                }
+            }
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn oscillator(
+        p: &mut f32,
+        dp: &mut f32,
+        pmax: &mut f32,
+        sin0: &mut f32,
+        sin1: &mut f32,
+        sinx: &mut f32,
+        dc: &mut f32,
+        lev: f32,
+        new_period: f32,
+    ) -> f32 {
+        let mut x = *p + *dp;
+        if x > 1.0 {
+            if x > *pmax {
+                x = *pmax + *pmax - x;
+                *dp = -*dp;
+            }
+            *p = x;
+            x = *sin0 * *sinx - *sin1;
+            *sin1 = *sin0;
+            *sin0 = x;
+            x / *p
+        } else {
+            *dp = new_period;
+            x = -x;
+            *p = x;
+            *pmax = (0.5 + *dp).floor() - 0.5;
+            *dc = -0.5 * lev / *pmax;
+            *pmax *= PI;
+            *dp = *pmax / *dp;
+            *sin0 = lev * x.sin();
+            *sin1 = lev * (x - *dp).sin();
+            *sinx = 2.0 * dp.cos();
+            if x * x > 0.1 { *sin0 / x } else { lev }
+        }
+    }
+
+    fn cull(&mut self) {
+        for voice in &mut self.voices {
+            if voice.env < SILENCE {
+                voice.env = 0.0;
+                voice.envl = 0.0;
+                voice.f0 = 0.0;
+                voice.f1 = 0.0;
+                voice.f2 = 0.0;
+                voice.ff = 0.0;
+            }
+        }
+    }
+}
+
+impl Instrument for MdaJx10 {
+    fn render(&mut self, left: &mut [f32], right: &mut [f32]) {
+        if self.feed.tick(left.len()) {
+            self.update();
+        }
+        let fq = self.filter_q * self.resonance_ctl;
+        let fx = 1.97 - 0.85 * fq;
+        for (out_l, out_r) in left.iter_mut().zip(right.iter_mut()) {
+            self.noise_seed = self
+                .noise_seed
+                .wrapping_mul(196_314_165)
+                .wrapping_add(907_633_515);
+            let noise = f32::from_bits((self.noise_seed & 0x7F_FFFF) + 0x4000_0000);
+            let noise = self.noise_mix * (noise - 3.0);
+            self.lfo_step -= 1;
+            if self.lfo_step < 0 {
+                self.lfo += self.lfo_inc;
+                if self.lfo > PI {
+                    self.lfo -= TAU;
+                }
+                self.update_lfo_targets();
+                self.lfo_step = LFO_MAX;
+            }
+            let slow_tick = self.lfo_step == LFO_MAX;
+            let (vib, pwm, pitch_bend, inverse_bend) =
+                (self.vib, self.pwm, self.pitch_bend, self.inverse_pitch_bend);
+            let mut o = 0.0_f32;
+            for voice in &mut self.voices {
+                if voice.env <= SILENCE {
+                    continue;
+                }
+                let period1 = voice.period * vib * pitch_bend;
+                let x1 = Self::oscillator(
+                    &mut voice.p1,
+                    &mut voice.dp1,
+                    &mut voice.pmax1,
+                    &mut voice.sin01,
+                    &mut voice.sin11,
+                    &mut voice.sinx1,
+                    &mut voice.dc1,
+                    voice.lev1,
+                    period1,
+                );
+                let period2 = voice.period * voice.detune * pwm * pitch_bend;
+                let x2 = Self::oscillator(
+                    &mut voice.p2,
+                    &mut voice.dp2,
+                    &mut voice.pmax2,
+                    &mut voice.sin02,
+                    &mut voice.sin12,
+                    &mut voice.sinx2,
+                    &mut voice.dc2,
+                    voice.lev2,
+                    period2,
+                );
+                voice.saw = voice.saw * 0.997 + voice.dc1 + x1 - voice.dc2 - x2;
+                let x = voice.saw + noise;
+                voice.env += voice.envd * (voice.envl - voice.env);
+                if slow_tick {
+                    if voice.env + voice.envl > 3.0 {
+                        voice.envd = self.env_decay;
+                        voice.envl = self.env_sustain;
+                    }
+                    voice.fenv += voice.fenvd * (voice.fenvl - voice.fenv);
+                    if voice.fenv + voice.fenvl > 3.0 {
+                        voice.fenvd = self.filter_decay;
+                        voice.fenvl = self.filter_sustain;
+                    }
+                    self.filter_zip += 0.005 * (self.fmod - self.filter_zip);
+                    let y = voice.fc
+                        * (self.filter_zip + self.filter_env_depth * voice.fenv).exp()
+                        * inverse_bend;
+                    voice.ff = y.max(0.005);
+                    voice.period += self.glide_rate * (voice.target - voice.period);
+                }
+                if voice.ff > fx {
+                    voice.ff = fx;
+                }
+                voice.f0 += voice.ff * voice.f1;
+                voice.f1 -= voice.ff * (voice.f0 + fq * voice.f1 - x - voice.f2);
+                voice.f1 -= 0.2 * voice.f1 * voice.f1 * voice.f1;
+                voice.f2 = x;
+                o += voice.env * voice.f0;
+            }
+            if !o.is_finite() {
+                o = 0.0;
+            }
+            *out_l = o;
+            *out_r = o;
+        }
+        let frames = u32::try_from(left.len()).unwrap_or(u32::MAX);
+        if self.cull_countdown <= frames {
+            self.cull_countdown = 64;
+            self.cull();
+        } else {
+            self.cull_countdown -= frames;
+        }
+    }
+
+    fn note_on(&mut self, note: u8, velocity: u8) {
+        if velocity == 0 {
+            self.release_note(i32::from(note & 0x7F));
+        } else {
+            self.start_note(i32::from(note & 0x7F), i32::from(velocity & 0x7F));
+        }
+    }
+
+    fn note_off(&mut self, note: u8) {
+        self.release_note(i32::from(note & 0x7F));
+    }
+
+    fn pitch_bend(&mut self, value: u16) {
+        self.inverse_pitch_bend = (0.000_014_102_f64 * (f64::from(value) - 8192.0)).exp() as f32;
+        self.pitch_bend = 1.0 / self.inverse_pitch_bend;
+    }
+
+    fn control_change(&mut self, controller: u8, value: u8) {
+        let value = i32::from(value & 0x7F);
+        match controller {
+            0x01 => self.mod_wheel = 0.000_005 * (value * value) as f32,
+            0x02 | 0x4A => self.filter_ctl = 0.02 * value as f32,
+            0x03 => self.filter_ctl = -0.03 * value as f32,
+            0x07 => self.volume = 0.000_000_05 * (value * value) as f32,
+            0x10 | 0x47 => self.resonance_ctl = 0.0065 * (154 - value) as f32,
+            0x40 => {
+                self.sustain = value & 0x40 != 0;
+                if !self.sustain {
+                    self.release_note(SUSTAIN);
+                }
+            }
+            c if c > 0x7A => self.all_notes_off(),
+            _ => {}
+        }
+    }
+
+    fn program_change(&mut self, program: u8) {
+        if let Some(preset) = JX10_PRESETS.get(usize::from(program)) {
+            self.feed.load_preset(preset);
+            self.update();
+        }
+    }
+
+    fn midi_message(&mut self, _channel: u8, command: u8, data1: u8, data2: u8) {
+        match command & 0xF0 {
+            0x80 => self.note_off(data1),
+            0x90 => self.note_on(data1, data2),
+            0xB0 => self.control_change(data1, data2),
+            0xC0 => self.program_change(data1),
+            0xD0 => self.pressure = 0.000_01 * f32::from(data1 & 0x7F).powi(2),
+            0xE0 => self.pitch_bend(u16::from(data1 & 0x7F) | (u16::from(data2 & 0x7F) << 7)),
+            _ => {}
+        }
+    }
+
+    fn all_notes_off(&mut self) {
+        for voice in &mut self.voices {
+            voice.env = 0.0;
+            voice.envd = 0.0;
+            voice.envl = 0.0;
+            voice.note = 0;
+        }
+        self.sustain = false;
+    }
+
+    fn reset(&mut self) {
+        for voice in &mut self.voices {
+            *voice = Voice {
+                dp1: 1.0,
+                dp2: 1.0,
+                ..Voice::default()
+            };
+        }
+        self.volume = 0.0005;
+        self.sustain = false;
+        self.mod_wheel = 0.0;
+        self.filter_ctl = 0.0;
+        self.resonance_ctl = 1.0;
+        self.pressure = 0.0;
+        self.pitch_bend = 1.0;
+        self.inverse_pitch_bend = 1.0;
+        self.lfo = 0.0;
+        self.lfo_step = 0;
+        self.filter_zip = 0.0;
+        self.last_note = 0;
+        self.noise_seed = 22222;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{NativeKind, NativeParamStore, build_native_instrument};
+    use crate::instruments::Instrument;
+
+    #[test]
+    fn every_factory_patch_renders_finite_audio() {
+        for (index, preset) in NativeKind::Poly.presets().iter().enumerate() {
+            let store = NativeParamStore::new(preset.values);
+            let mut synth = build_native_instrument(NativeKind::Poly, 44_100, store);
+            synth.note_on(48, 100);
+            synth.note_on(55, 90);
+            let mut left = [0.0_f32; 128];
+            let mut right = [0.0_f32; 128];
+            let mut peak = 0.0_f32;
+            for block in 0..200 {
+                if block == 150 {
+                    synth.note_off(48);
+                    synth.note_off(55);
+                }
+                synth.render(&mut left, &mut right);
+                for sample in left {
+                    assert!(sample.is_finite(), "patch {index} {}", preset.name);
+                    peak = peak.max(sample.abs());
+                }
+            }
+            assert!(peak < 8.0, "patch {} peak {peak}", preset.name);
+        }
+    }
+
+    #[test]
+    fn mono_mode_retriggers_the_held_note_on_release() {
+        let mut values = NativeKind::Poly.presets()[0].values.to_vec();
+        values[3] = 0.6; // MONO
+        let store = NativeParamStore::new(&values);
+        let mut synth = super::MdaJx10::new(44_100.0, store);
+        synth.note_on(60, 100);
+        synth.note_on(64, 100);
+        assert_eq!(synth.voices[0].note, 64);
+        synth.note_off(64);
+        assert_eq!(synth.voices[0].note, 60);
+    }
+}

@@ -186,6 +186,9 @@ pub struct Studio {
     sampler_handles: HashMap<u64, SamplerHandle>,
     drum_ui: DrumRackUi,
     sampler_ui: SamplerUi,
+    /// Parameter stores and panel state of PNO-1 / EPN-1 / SYN-1 / FM-1, by track.
+    native_handles: HashMap<u64, daw_engine::NativeParamHandle>,
+    native_panels: HashMap<u64, NativePanelState>,
     keyboard_mouse_note: Option<(u32, u8)>,
     keyboard_held: HashMap<egui::Key, (u32, u8)>,
     sample_rate: u32,
@@ -572,6 +575,8 @@ impl Studio {
             sampler_handles: HashMap::new(),
             drum_ui: DrumRackUi::default(),
             sampler_ui: SamplerUi::default(),
+            native_handles: HashMap::new(),
+            native_panels: HashMap::new(),
             keyboard_mouse_note: None,
             keyboard_held: HashMap::new(),
             sample_rate,
@@ -1113,6 +1118,7 @@ impl Studio {
                                 soundfonts: &self.soundfonts,
                                 instrument_tones: &self.instrument_tones,
                                 lnf1_handles: &mut self.lnf1_handles,
+                                native_handles: &mut self.native_handles,
                                 soundfont_handles: &mut self.soundfont_handles,
                                 soundfont_error: &mut self.soundfont_error,
                                 native_samples: &mut self.native_samples,
@@ -2191,7 +2197,8 @@ impl eframe::App for Studio {
                     self.snap = !self.snap;
                 }
                 // L is a note while the instrument rack's typing keyboard is live.
-                let typing_keyboard = self.show_devices && self.device_tab == DeviceTab::Instrument;
+                let typing_keyboard = self.show_devices
+                    && matches!(self.device_tab, DeviceTab::Instrument | DeviceTab::Native);
                 if key_l && self.view == View::Arrangement && !typing_keyboard {
                     self.toggle_arrangement_loop();
                 }
@@ -2567,6 +2574,7 @@ include!("studio_lnf1.rs");
 include!("studio_instrument_sources.rs");
 include!("studio_drum_rack.rs");
 include!("studio_sampler.rs");
+include!("studio_native_devices.rs");
 include!("studio_output.rs");
 include!("studio_meters.rs");
 include!("studio_automation.rs");

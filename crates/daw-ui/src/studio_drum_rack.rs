@@ -235,7 +235,7 @@ fn drum_rack_from_kit(kit: &daw_engine::drum_synth::FactoryKit) -> DrumRackState
 /// open) shares group 1. Swap the body for `drum_synth::factory_voice_is_hat`
 /// once that exists.
 fn default_choke_for_factory_voice(voice: &str) -> Option<u8> {
-    voice.to_lowercase().contains("hat").then_some(1)
+    daw_engine::drum_synth::factory_voice_is_hat(voice).then_some(1)
 }
 
 /// The rack a new DRUM RACK starts with: the first factory kit, or empty.
@@ -424,19 +424,19 @@ struct DrumRackUi {
 
 /// Which native device the selected MIDI track carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NativeKind {
+enum DeviceKind {
     DrumRack,
     Sampler,
     Lnf1,
 }
 
 impl Studio {
-    fn native_kind(&self, track_id: u64) -> Option<NativeKind> {
+    fn device_kind(&self, track_id: u64) -> Option<DeviceKind> {
         let track = self.project.tracks.iter().find(|track| track.id == track_id)?;
         match track.instrument.as_ref()?.bank.as_str() {
-            DRUM_RACK_BANK => Some(NativeKind::DrumRack),
-            SAMPLER_BANK => Some(NativeKind::Sampler),
-            LNF1_INSTRUMENT_BANK => Some(NativeKind::Lnf1),
+            DRUM_RACK_BANK => Some(DeviceKind::DrumRack),
+            SAMPLER_BANK => Some(DeviceKind::Sampler),
+            LNF1_INSTRUMENT_BANK => Some(DeviceKind::Lnf1),
             _ => None,
         }
     }
@@ -586,10 +586,10 @@ impl Studio {
         egui::ScrollArea::both()
             .id_salt(("native_device_scroll", track_id))
             .auto_shrink([false, false])
-            .show(ui, |ui| match self.native_kind(track_id) {
-                Some(NativeKind::DrumRack) => self.draw_drum_rack_device(ui, track_id),
-                Some(NativeKind::Sampler) => self.draw_sampler_device(ui, track_id),
-                Some(NativeKind::Lnf1) => self.draw_lnf1_device(ui),
+            .show(ui, |ui| match self.device_kind(track_id) {
+                Some(DeviceKind::DrumRack) => self.draw_drum_rack_device(ui, track_id),
+                Some(DeviceKind::Sampler) => self.draw_sampler_device(ui, track_id),
+                Some(DeviceKind::Lnf1) => self.draw_lnf1_device(ui),
                 None => {
                     ui.label(
                         egui::RichText::new("NO NATIVE DEVICE ON THIS TRACK")
@@ -975,7 +975,7 @@ mod drum_rack_ui_tests {
         studio.load_native_device(None, DRUM_RACK_BANK);
         let track_id = studio.selected_track.unwrap();
         assert_eq!(studio.detail, Detail::Device);
-        assert_eq!(studio.native_kind(track_id), Some(NativeKind::DrumRack));
+        assert_eq!(studio.device_kind(track_id), Some(DeviceKind::DrumRack));
         // A missing file on pad 16 must not fail the graph.
         studio.edit_drum_rack(track_id, true, |rack| {
             rack.pads[15].sample = Some(SampleRef::File { path: "/nope/missing.wav".into() });

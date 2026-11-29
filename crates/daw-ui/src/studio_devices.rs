@@ -2,6 +2,8 @@
 enum DeviceTab {
     Instrument,
     Lnf1,
+    /// Rusty built-in instruments (studio_native_devices.rs).
+    Native,
     Hardware,
 }
 
@@ -61,6 +63,8 @@ impl Studio {
                 );
             ui.selectable_value(&mut self.device_tab, DeviceTab::Lnf1, "LNF-1")
                 .help("LNF-1", "Native two-mode piano. Original engine, no bundled samples.");
+            ui.selectable_value(&mut self.device_tab, DeviceTab::Native, "Built-in")
+                .help("BUILT-IN", "Rusty's built-in instruments: PNO-1 piano, EPN-1 electric piano, SYN-1 poly synth, FM-1.");
             ui.selectable_value(&mut self.device_tab, DeviceTab::Hardware, "Audio / MIDI")
                 .help("AUDIO / MIDI", "Choose the microphone and the MIDI interface.");
         });
@@ -74,6 +78,7 @@ impl Studio {
             .show(ui, |ui| match self.device_tab {
                 DeviceTab::Instrument => self.instrument_device_editor(ui),
                 DeviceTab::Lnf1 => self.draw_lnf1_device(ui),
+                DeviceTab::Native => self.draw_native_device(ui),
                 DeviceTab::Hardware => self.draw_hardware_controls(ui),
             });
     }

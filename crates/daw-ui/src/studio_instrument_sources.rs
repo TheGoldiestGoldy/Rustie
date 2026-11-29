@@ -15,6 +15,7 @@ struct InstrumentSources<'a> {
     soundfonts: &'a HashMap<String, SoundFontBank>,
     instrument_tones: &'a HashMap<u64, SoundFontTone>,
     lnf1_handles: &'a mut HashMap<u64, Lnf1ParamHandle>,
+    native_handles: &'a mut HashMap<u64, daw_engine::NativeParamHandle>,
     soundfont_handles: &'a mut HashMap<u32, SoundFontHandle>,
     soundfont_error: &'a mut Option<String>,
     /// Decoded or synthesized DRUM RACK / SAMPLER audio, loaded off-thread.
@@ -102,6 +103,24 @@ impl InstrumentSources<'_> {
                             sample,
                             handle,
                         )),
+                    })
+                }
+                // PNO-1, EPN-1, SYN-1 and FM-1 (studio_native_devices.rs).
+                bank if daw_engine::NativeKind::from_bank(bank).is_some() => {
+                    let kind = daw_engine::NativeKind::from_bank(bank)?;
+                    let values = native_values_for(instrument, kind);
+                    let handle = self
+                        .native_handles
+                        .entry(track_id)
+                        .or_insert_with(|| NativeParamStore::new(&values))
+                        .clone();
+                    handle.set_values(&values);
+                    Some(Source::SoundFont {
+                        instrument: daw_engine::build_native_instrument(
+                            kind,
+                            self.sample_rate,
+                            handle,
+                        ),
                     })
                 }
                 // A device registered in daw-core without a source yet keeps

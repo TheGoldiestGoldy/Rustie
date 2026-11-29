@@ -1,0 +1,32 @@
+# Built-in instruments
+
+Rusty ships four playable instruments and five drum kits that need no SoundFont, plug-in or sample download. They appear at the top of the Library's **Instr** category under **BUILT-IN INSTRUMENTS**, and on the **Devices → Built-in** tab.
+
+![SYN-1 panel](screenshots/builtin-syn1-panel.png)
+
+| Device | What it is | Presets | Voices | Origin |
+|---|---|---|---|---|
+| **PNO-1** acoustic piano | Sampled piano, 15 keygroups, velocity-sensitive, stereo spread | 8 | 32 | mda Piano (MIT) |
+| **EPN-1** electric piano | Tine electric piano with tremolo/auto-pan and overdrive | 5 | 32 | mda ePiano (MIT) |
+| **SYN-1** analog poly synth | Two-oscillator poly synth with resonant filter, glide and mono modes | 52 | 8 | mda JX10 (MIT) |
+| **FM-1** FM synth | Two-operator FM with modulator envelope and vibrato | 32 | 8 | mda DX10 (MIT) |
+| **Drum kits** Boom, Punch, Tight, Dust, Steel | 16 synthesised pads in GM order (notes 36 to 51) for the Drum Rack | 5 kits | 16 pads | Original Rusty code |
+
+## Using them
+
+- Click **ADD** on a row to put the device on the selected MIDI track, or drag a row or one of its presets onto a track.
+- The panel has an OLED preset display (‹ › steps through presets, an amber **EDITED** tag shows unsaved tweaks), page buttons, eight knobs per page and a keyboard strip. Shift-drag for fine control, double-click a knob to reset it.
+- Knob values are saved with the project (`native_params` on the track's instrument) and reach the audio thread through lock-free atomics, so turning a knob never rebuilds the graph or allocates in the audio callback.
+- Drum kits load through the Drum Rack. Hats share a choke group by default.
+
+## Credits
+
+The four melodic devices are Rust ports of the mda plug-ins by **Paul Kellett**, from the JUCE edition by **Matthijs Hollemans** (https://github.com/hollance/mda-plugins-juce). Both are credited on each device panel and in [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md), which also reproduces the MIT licence. The piano and electric-piano sample tables come from the same MIT repository and were converted to 16-bit files without changing any values.
+
+## For developers
+
+- Engine: `crates/daw-engine/src/native/` (one file per device, `presets.rs`, `drums.rs`, and `mod.rs` with the parameter store and registry).
+- Core registry: `daw_core::NATIVE_DEVICES` and the `*_BANK` markers in `crates/daw-core/src/instruments.rs`.
+- UI: `crates/daw-ui/src/studio_native_devices.rs`.
+- Listen to every device and kit: `cargo run -p daw-engine --release --example native_demo -- /tmp/rusty-demo`.
+- Tests check that every device sounds, stays finite, plays A4 at 440 Hz (within 2 Hz), shares parameter updates across instances, and renders without allocating.

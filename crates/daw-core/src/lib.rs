@@ -22,8 +22,9 @@ pub use groove::{
     groove_clip_notes,
 };
 pub use instruments::{
-    BuiltinInstrument, DEFAULT_PRESET, InstrumentCategory, InstrumentPreset, LNF1_BANK,
-    NATIVE_DEVICES, NativeDeviceInfo, PRESETS, native_device, resolve_preset,
+    BuiltinInstrument, DEFAULT_PRESET, EPN1_BANK, FM1_BANK, InstrumentCategory, InstrumentPreset,
+    LNF1_BANK, NATIVE_DEVICES, NativeDeviceInfo, PNO1_BANK, PRESETS, SYN1_BANK, native_device,
+    resolve_preset,
 };
 pub use model::{
     ArrangementLoop, AudioClip, AutomationLane, AutomationPoint, AutomationTarget, BuiltinEffect,

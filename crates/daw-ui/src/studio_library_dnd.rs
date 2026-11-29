@@ -6,8 +6,10 @@
 #[derive(Clone, Debug, PartialEq)]
 enum LibraryItem {
     Instrument(InstrumentPreset),
-    /// A native device by its `NATIVE_DEVICES` sentinel bank.
-    Native(&'static str),
+    /// A native device (DRUM RACK, SAMPLER, LNF-1) by its `NATIVE_DEVICES` sentinel bank.
+    Device(&'static str),
+    /// A Rusty built-in instrument and the factory preset to start from.
+    Native(daw_engine::NativeKind, usize),
     Effect(BuiltinEffectKind),
     Plugin(PathBuf),
     Sample(PathBuf),
@@ -18,8 +20,11 @@ impl LibraryItem {
         let file = |path: &PathBuf| path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         match self {
             Self::Instrument(preset) => preset.name.to_string(),
-            Self::Native(bank) => daw_core::native_device(bank)
+            Self::Device(bank) => daw_core::native_device(bank)
                 .map_or_else(|| (*bank).to_string(), |device| device.name.to_string()),
+            Self::Native(kind, preset) => {
+                format!("{} {}", kind.code(), kind.presets().get(*preset).map_or("", |p| p.name))
+            }
             Self::Effect(kind) => kind.label().to_string(),
             Self::Plugin(path) | Self::Sample(path) => file(path),
         }
@@ -30,10 +35,8 @@ impl LibraryItem {
 /// creates a fitting new track.
 fn library_item_accepts(item: &LibraryItem, kind: Option<TrackKind>) -> bool {
     match (item, kind) {
-        (LibraryItem::Instrument(_), Some(TrackKind::Midi) | None) => true,
-        (LibraryItem::Instrument(_), _) => false,
-        (LibraryItem::Native(_), Some(TrackKind::Midi) | None) => true,
-        (LibraryItem::Native(_), _) => false,
+        (LibraryItem::Instrument(_) | LibraryItem::Native(..) | LibraryItem::Device(_), Some(TrackKind::Midi) | None) => true,
+        (LibraryItem::Instrument(_) | LibraryItem::Native(..) | LibraryItem::Device(_), _) => false,
         (LibraryItem::Effect(_) | LibraryItem::Plugin(_), Some(_)) => true,
         (LibraryItem::Effect(_) | LibraryItem::Plugin(_), None) => false,
         (LibraryItem::Sample(_), Some(TrackKind::Audio) | None) => true,
@@ -89,7 +92,7 @@ impl Studio {
         }
         if !library_item_accepts(&item, kind) {
             self.status = match item {
-                LibraryItem::Instrument(_) | LibraryItem::Native(_) => {
+                LibraryItem::Instrument(_) | LibraryItem::Native(..) | LibraryItem::Device(_) => {
                     "Instruments go on MIDI tracks".into()
                 }
                 LibraryItem::Sample(_) => "Audio files go on Audio tracks".into(),
@@ -109,8 +112,14 @@ impl Studio {
                 }
                 self.assign_preset_to_selected_or_new(preset);
             }
-            LibraryItem::Native(bank) => {
+            LibraryItem::Device(bank) => {
                 self.load_native_device(target, bank);
+            }
+            LibraryItem::Native(kind, preset) => {
+                if target.is_none() {
+                    self.selected_track = None;
+                }
+                self.assign_native_device(kind, preset);
             }
             LibraryItem::Effect(kind) => {
                 self.add_builtin_effect(kind);
@@ -144,7 +153,7 @@ mod library_dnd_tests {
             assert!(library_item_accepts(&fx, Some(kind)));
         }
         assert!(!library_item_accepts(&fx, None));
-        let rack = LibraryItem::Native(DRUM_RACK_BANK);
+        let rack = LibraryItem::Device(DRUM_RACK_BANK);
         assert!(library_item_accepts(&rack, Some(TrackKind::Midi)));
         assert!(library_item_accepts(&rack, None), "new MIDI track");
         assert!(!library_item_accepts(&rack, Some(TrackKind::Audio)));
