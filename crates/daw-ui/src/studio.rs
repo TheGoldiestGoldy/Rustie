@@ -2270,6 +2270,7 @@ pub fn smoke_audio() {
     );
 }
 
+include!("ember_grid.rs");
 include!("theme.rs");
 include!("studio_track_management.rs");
 include!("studio_clip_management.rs");

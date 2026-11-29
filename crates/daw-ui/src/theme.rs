@@ -1,21 +1,23 @@
-// Rusty / Slate Studio: original Midnight Ember theme.
-// A shared, legible palette for the real native egui UI.
-// Uses fills/strokes instead of pretending that egui has background blur.
-const INK_0: Color32 = Color32::from_rgb(7, 8, 10);
-const INK_1: Color32 = Color32::from_rgb(13, 15, 19);
-const INK_2: Color32 = Color32::from_rgb(20, 22, 27);
-const INK_3: Color32 = Color32::from_rgb(29, 31, 37);
-const STUDIO_BORDER: Color32 = Color32::from_rgb(45, 47, 53);
-const STUDIO_TEXT: Color32 = Color32::from_rgb(234, 235, 237);
-const STUDIO_DIM: Color32 = Color32::from_rgb(152, 155, 162);
-const ACCENT: Color32 = Color32::from_rgb(255, 132, 37);
-const ACCENT_BRIGHT: Color32 = Color32::from_rgb(255, 165, 75);
-const ACCENT_DARK: Color32 = Color32::from_rgb(109, 51, 26);
-const ACCENT_TINT: Color32 = Color32::from_rgb(51, 30, 22);
-const CLIP_PURPLE: Color32 = Color32::from_rgb(87, 59, 119);
-const CLIP_PINK: Color32 = Color32::from_rgb(138, 66, 87);
+// Rusty: Ember/Grid theme (2026-11-29). Legacy names map onto the Ember/Grid
+// tokens in ember_grid.rs so every existing view picks up the new palette.
+// Pure OLED black panels, one orange that means "alive", square keys.
+const INK_0: Color32 = EG_VOID;
+const INK_1: Color32 = EG_CARBON;
+const INK_2: Color32 = EG_GRAPHITE;
+const INK_3: Color32 = EG_STEEL;
+const STUDIO_BORDER: Color32 = EG_LINE2;
+const STUDIO_TEXT: Color32 = EG_BONE;
+const STUDIO_DIM: Color32 = EG_ASH;
+const ACCENT: Color32 = EG_EMBER;
+const ACCENT_BRIGHT: Color32 = EG_EMBER_HI;
+const ACCENT_DARK: Color32 = Color32::from_rgb(90, 34, 14);
+const ACCENT_TINT: Color32 = EG_EMBER_LO;
+/// Former purple/pink clip contrast colours, now warm amber and bone tints.
+const CLIP_PURPLE: Color32 = Color32::from_rgb(66, 46, 8);
+const CLIP_PINK: Color32 = Color32::from_rgb(48, 46, 42);
 
 fn install_midnight_ember_theme(ctx: &egui::Context) {
+    install_ember_grid_fonts(ctx);
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = INK_1;
     visuals.window_fill = INK_2;
@@ -40,12 +42,36 @@ fn install_midnight_ember_theme(ctx: &egui::Context) {
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
     ctx.set_visuals(visuals);
     ctx.style_mut(|style| {
-        style.spacing.item_spacing = Vec2::new(7.0, 7.0);
-        style.spacing.button_padding = Vec2::new(12.0, 7.0);
-        style.visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(9);
-        style.visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(9);
-        style.visuals.widgets.active.corner_radius = egui::CornerRadius::same(9);
-        style.visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(9);
-        style.visuals.window_corner_radius = egui::CornerRadius::same(12);
+        // 8 px grid; keys, not pills.
+        style.spacing.item_spacing = Vec2::new(EG_GRID * 0.75, EG_GRID * 0.75);
+        style.spacing.button_padding = Vec2::new(10.0, 6.0);
+        style.spacing.interact_size.y = 24.0;
+        for widgets in [
+            &mut style.visuals.widgets.inactive,
+            &mut style.visuals.widgets.hovered,
+            &mut style.visuals.widgets.active,
+            &mut style.visuals.widgets.noninteractive,
+            &mut style.visuals.widgets.open,
+        ] {
+            widgets.corner_radius = egui::CornerRadius::same(3);
+        }
+        style.visuals.window_corner_radius = egui::CornerRadius::same(6);
+        style.visuals.menu_corner_radius = egui::CornerRadius::same(4);
+        style.visuals.window_stroke = Stroke::new(1.0_f32, EG_LINE2);
+        style.visuals.window_shadow = egui::Shadow::NONE;
+        style.visuals.popup_shadow = egui::Shadow::NONE;
+        style.visuals.selection.bg_fill = EG_EMBER_LO;
+        style.visuals.selection.stroke = Stroke::new(1.0_f32, EG_EMBER);
+        style.visuals.slider_trailing_fill = true;
+        style.visuals.handle_shape = egui::style::HandleShape::Rect { aspect_ratio: 0.6 };
+        use egui::{FontFamily, TextStyle};
+        style.text_styles = [
+            (TextStyle::Heading, FontId::new(17.0, FontFamily::Name(EG_FONT_DISPLAY.into()))),
+            (TextStyle::Body, FontId::new(13.0, FontFamily::Proportional)),
+            (TextStyle::Button, FontId::new(12.5, FontFamily::Proportional)),
+            (TextStyle::Small, FontId::new(10.0, FontFamily::Monospace)),
+            (TextStyle::Monospace, FontId::new(12.0, FontFamily::Monospace)),
+        ]
+        .into();
     });
 }

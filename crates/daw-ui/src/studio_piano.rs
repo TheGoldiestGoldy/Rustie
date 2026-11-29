@@ -1,6 +1,6 @@
 // Native, scale-aware MIDI note editor. Original drawing/editing implementation.
 const PIANO_NAMES: [&str; 12] = [
-    "C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B",
+    "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
 ];
 const PIANO_ROW_H: f32 = 18.0;
 const PIANO_RULER_H: f32 = 22.0;
