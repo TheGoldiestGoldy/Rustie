@@ -154,7 +154,7 @@
     <article>
       <span class="code">SAFE AUDIO</span>
       <h3>A realtime thread that never waits</h3>
-      <p>The audio callback does no allocation, locking or file access. Tests guard that. Plug-ins run in a separate worker process, so a crashing plug-in can't take your song with it.</p>
+      <p>The audio callback talks to the app only through bounded lock-free queues, and thirteen tests wrap it in an allocation guard. Each plug-in runs in its own process: if one crashes, its insert goes dry and the song keeps playing.</p>
     </article>
     <article>
       <span class="code">BATTERIES IN</span>
@@ -188,9 +188,9 @@
   <h2><span class="idx">06</span> WHERE IT STANDS</h2>
   <p class="section-lede">Rusty is a development preview. Here is what it can't do yet, so nobody is surprised.</p>
   <ul class="limits" id="limits">
-    <li>A project holds up to 48 tracks and 48 arrangement clips, and the audio graph up to 128 nodes. Big sessions come later.</li>
-    <li>Plug-ins run and save their state, but their own editor windows don't open yet.</li>
-    <li>Exporting to WAV doesn't include automation yet.</li>
+    <li>Small sessions only: playback handles up to 48 clips and 48 tracks, and the audio graph up to 128 nodes. Engine 2.0 is planned to lift that.</li>
+    <li>Plug-ins process audio and save their state, but editor windows, parameter control and plug-in automation aren't there yet.</li>
+    <li>WAV export ignores automation, and projects with live plug-ins need their tracks printed first.</li>
     <li>Linux only for now. Beta 1 is still waiting on hardware listening tests.</li>
   </ul>
 </section>

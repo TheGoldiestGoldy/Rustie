@@ -1,87 +1,205 @@
-# Rusty — a native Linux DAW, built in the open
+<div align="center">
 
-**Make music on Linux. Keep the performance yours.**
+<img src="assets/icons/rusty-256.png" width="96" alt="Rusty app icon">
 
-Rusty is a native Rust/egui digital audio workstation exploring a direct path from recording and clip-based ideas to a saved song. This repository is named **Rustie**; the desktop application is **Rusty**. Earlier documents and project files may say **Slate Studio**. Existing `.slate.json` projects remain part of the compatibility story.
+# Rusty
 
-**Development preview · 22 November 2026 · Beta 1 is still NO-GO.** There is functioning native audio, MIDI editing, Session launching, recording, effects and tested CLAP/VST3 hosting. There are also unresolved startup, hardware acceptance, export and distribution gates. This is source and evidence for a developing instrument, not a production release. [Current status](docs/PROJECT_STATUS.md) · [Release decision](docs/BETA1_RELEASE_DECISION.md)
+**A free, native music workstation for Linux, written in Rust.**<br>
+OLED black, one ember accent, and every control within reach.
 
-![Rusty recording a real AIR 192|6 input, with track-level REC time and waveform](docs/screenshots/2026-11-22/mic-recording.png)
+[![Licence: GPL-3.0-or-later](https://img.shields.io/badge/licence-GPL--3.0--or--later-ff5a1f?style=flat-square&labelColor=000)](LICENSE)
+[![Platform: Linux](https://img.shields.io/badge/platform-Linux-eeebe4?style=flat-square&labelColor=000)](docs/RUSTY_DESKTOP_INSTALL.md)
+[![Rust 1.97](https://img.shields.io/badge/rust-1.97-ffb01f?style=flat-square&labelColor=000)](rust-toolchain.toml)
+[![CI](https://img.shields.io/github/actions/workflow/status/TheGoldiestGoldy/Rustie/ci.yml?style=flat-square&labelColor=000&label=CI)](https://github.com/TheGoldiestGoldy/Rustie/actions)
+[![Status: development preview](https://img.shields.io/badge/status-development%20preview-8b8780?style=flat-square&labelColor=000)](docs/PROJECT_STATUS.md)
 
-*Actual compiled native application, 22 November mic-workflow candidate. The visible base revision includes uncommitted changes at capture time; see [screenshot provenance](docs/SCREENSHOTS.md). A screenshot demonstrates the UI, not audible quality.*
+[**Take the interactive tour**](https://thegoldiestgoldy.github.io/Rustie/) · [Build it](#build-and-run) · [Where it's going](#where-its-going) · [Support Rusty](#free-for-life)
 
-[Pitch and motivation](docs/PITCH.md) · [How Rusty differs](docs/DIFFERENTIATION.md) · [Screenshot gallery](docs/SCREENSHOTS.md) · [Development story](docs/DEVELOPMENT_STORY.md) · [Roadmap](docs/ROADMAP.md) · [Documentation index](docs/README.md)
+<br>
 
-## Why this exists
+<img src="site/media/rusty-playing.gif" width="100%" alt="Rusty playing a six-track song: the playhead moves across the arrangement while meters and the output scope react">
 
-We want a music-making environment that belongs naturally on Linux, makes capture and playback understandable, and can evolve from a musician's actual feedback. The experiment has two parts: build the working DAW foundation, and test whether a performance-preserving vocal workflow can make the whole experience meaningfully better.
+<sub>The real app playing <i>Ember Night</i>, a song made only from Rusty's built-in instruments. Captured from the running program by <a href="scripts/showcase">a script in this repo</a>, not mocked up.</sub>
 
-That second idea lives in **Autonatural**, a separate experimental offline Lab. It aims to correct the center of a sung note while retaining the movement around it. The render/import pipeline has synthetic evidence; naturalness on real singers remains unproven. It is **not included as a finished feature of the main DAW**. [Autonatural research](docs/AUTONATURAL.md)
+</div>
 
-## What is working, and where the limits are
+<br>
 
-| Area | Implemented development capability | Limit / evidence boundary |
-|---|---|---|
-| Arrangement | Audio/MIDI clips, waveforms, zoom/snap, clip editing, multi-selection and undo/redo | Seek follow-up and current acceptance are tracked in [status](docs/PROJECT_STATUS.md) |
-| Session | Independent saved clip slots/scenes, quantized clip and scene launches, stop/cancel, engine-owned loops | Long performances and physical transition quality need broader testing |
-| Recording | Physical source selection, WAV capture, track-owned mono/stereo choice, input meter, growing take preview | Latest mic acceptance is tracked separately from owner headphone listening |
-| Instruments | Built-in diagnostic sine, local SoundFont presets, hardware MIDI audition and note capture | No third-party SoundFont bank distributed; device coverage is limited |
-| Mixing | Track/group routing, gain/pan/mute/solo, metronome, EQ3/EQ8 and two reverbs | Full production mixer, automation and measured PDC remain roadmap work |
-| Plug-ins | Isolated live CLAP/VST3 effects/instruments for tested classes; native-state save/reopen; offline rendering | Named compatibility results only; LSP VST3 metadata failure remains open |
-| Projects/export | Native JSON save/open, legacy migration, WAV Arrangement export | Enabled live inserts block export; use printed audio and bypass inserts |
-| Autonatural | Separate offline Lab: render a new vocal take, align it and compare original/tuned | Research alpha, outside main DAW release gates |
+## Why Rusty exists
 
-[Detailed feature matrix](docs/FEATURE_MATRIX.md) · [Verification ledger](docs/VERIFICATION.md) · [Known limitations](docs/KNOWN_LIMITATIONS.md)
+Making music on Linux shouldn't mean choosing between a tool that feels like a spreadsheet and one that only runs under Wine. Rusty is our answer: a DAW built for Linux from the first line, designed like a piece of hardware, and free for everyone, for good.
 
-## See the application
+Its first code was written on 16 November 2026. Two weeks later it records audio, plays MIDI through its own instruments, launches clips, automates the mix, hosts CLAP and VST3 plug-ins in a separate process, and saves everything to a readable project file. It's not finished, and we say exactly where it falls short [further down](#where-it-stands-today). But it already feels like an instrument, and that's the part we care about most.
 
-![Rusty Session grid and mixer](docs/screenshots/beta1-session-playing-1540.png)
+> **Try it in your browser.** The [interactive tour](https://thegoldiestgoldy.github.io/Rustie/) has a playable drum rack built from Rusty's own factory voices, sound previews of every built-in instrument, and a clickable walk through the interface.
 
-*21 November integrated Session build. The gallery distinguishes this baseline from the 22 November follow-up captures.*
+<br>
 
-The **Midnight Ember** interface uses graphite surfaces, restrained orange transport/selection accents and contrasting clips. It is implemented in native egui. The repository contains real app captures, not rendered product concepts.
+## A closer look
+
+<table>
+<tr>
+<td width="50%"><img src="site/media/closeup-dashboard.png" alt="The top dashboard: transport keys, segmented LCD readouts and a live output scope"></td>
+<td width="50%"><img src="site/media/closeup-syn1.png" alt="The SYN-1 analog poly synth panel with its OLED preset display and orange knobs"></td>
+</tr>
+<tr>
+<td><b>The dashboard.</b> Transport keys, segmented LCD readouts for position, time, tempo and meter, and a live output scope. Hover anything and a small readout explains it.</td>
+<td><b>Built-in instruments.</b> SYN-1, FM-1, EPN-1 and PNO-1 ship inside the app, each with presets, an OLED display and a playable keyboard strip.</td>
+</tr>
+<tr>
+<td><img src="site/media/closeup-drumrack.png" alt="The drum rack: sixteen pads with LEDs"></td>
+<td><img src="site/media/closeup-effects.png" alt="The effects chain with the COMP device and its gain-reduction needle"></td>
+</tr>
+<tr>
+<td><b>Drum rack.</b> Sixteen pads with LEDs that light on every hit. Your own samples or five factory kits, with tune, decay, pan and choke per pad.</td>
+<td><b>Effects that show their work.</b> EQ3, EQ8, two reverbs and a compressor whose needle reads real gain reduction from the engine.</td>
+</tr>
+<tr>
+<td><img src="site/media/closeup-automation.png" alt="Loop bracket and automation lanes in the arrangement"></td>
+<td><img src="site/media/closeup-pianoroll.png" alt="The piano roll with a light keyboard, bone notes and velocity stems"></td>
+</tr>
+<tr>
+<td><b>Loop and automation.</b> Drag the top of the ruler for a loop. Volume and pan lanes open under each track, and the engine follows every ramp.</td>
+<td><b>Piano roll.</b> A light-chassis keyboard, scale highlighting, fold-to-key and velocity stems you can draw in one sweep.</td>
+</tr>
+<tr>
+<td><img src="site/media/mixer.png" alt="The mixer with live segmented meters"></td>
+<td><img src="site/media/session.png" alt="The Session grid with clip slots and scenes"></td>
+</tr>
+<tr>
+<td><b>Mixer.</b> Segmented meters that follow the faders, with groups, mute and solo. Every meter reads real peaks.</td>
+<td><b>Session grid.</b> Clip slots and scenes for jamming, quantized to the bar, alongside the arrangement.</td>
+</tr>
+</table>
+
+<br>
+
+## The thinking behind it
+
+**One colour means "this matters".** The screen is true OLED black. Ember orange appears only where something is live: the playhead, the selected clip, a lit key, a moving meter. Your eye goes straight to the music. We call the design language *Ember/Grid*. It takes cues from hardware instruments, and every part of it is our own.
+
+**Read it like hardware.** Numbers that matter live in segmented LCD readouts. Keys light when they're on. Devices draw their own response curves and needles. The goal is an interface you can read across the room.
+
+**Nothing on screen is decoration.** Meters, the output scope and the compressor needle are driven by the audio engine. If something moves, sound is moving.
+
+**The audio thread never waits.** The realtime callback owns its graph outright and talks to the rest of the app only through bounded lock-free queues and atomics. Old graphs are handed back to the UI to free, never freed mid-callback. Thirteen tests wrap the render path in an allocation guard, and events land on the exact sample.
+
+**Plug-ins can't take your song down.** Each CLAP or VST3 plug-in runs in its own worker process. If one crashes, that insert falls back to the dry signal and Rusty keeps playing.
+
+**Sound on first launch.** Pianos, synths and five drum kits are built in. No sample packs to hunt for, no licence keys, no account.
+
+**Evidence over adjectives.** Every feature lands with tests and a dated report. Our release gates are public, including the ones still failing. You can check every claim in this README against the code.
+
+<br>
+
+## Two weeks of progress
+
+| Date | Milestone |
+|---|---|
+| 16 Nov | Musical time model and a native audio engine, with realtime allocation guards from day one |
+| 17 Nov | Arrangement, piano roll, Library, Session grid, group routing and a mixer |
+| 19 Nov | MIDI keyboard audition, native EQ and reverbs, metronome, audio recording |
+| 20 Nov | CLAP and VST3 effects and instruments in an isolated worker process |
+| 21 Nov | First integrated build: saved Session scenes, batch editing, SoundFonts. 154 tests passed, and a ten-minute recording ran with zero dropped input |
+| 22 Nov | A real mic session found quiet takes and weak feedback. Input meters, channel choice and click-to-seek followed |
+| **29 Nov** | **Ember/Grid redesign**, loop bracket, automation lanes, compressor, drag-and-drop editing, built-in PNO-1, EPN-1, SYN-1, FM-1, the drum rack and a GPL-3.0 licence |
+
+The full record, with every report and screenshot, is in the [development story](docs/DEVELOPMENT_STORY.md) and [agent reports](docs/agent-reports/README.md).
+
+<br>
+
+## Where it's going
+
+We want Rusty to become the DAW people reach for first, on Linux and then everywhere. Not by copying the big names feature for feature, but by being the one that feels best to play, never gets in the way, and never asks for money to unlock your own music.
+
+1. **Beta 1: make and save a song.** Record, edit, mix, save, reopen and export on real hardware. Most of the work is done; what's left is hardware listening and packaging. ([release decision](docs/BETA1_RELEASE_DECISION.md))
+2. **Beta 2: make it dependable.** Device recovery, measured latency, long sessions, clean installs on more than one distribution.
+3. **Engine 2.0: scale to real sessions.** Tracks instead of clips as graph nodes, block processing across several cores, sequencing on the audio side so exports match playback exactly, and edits that don't restart the transport. This is the big one, and it's what turns 48 clips into hundreds of tracks.
+4. **v1: a production tool.** Plug-in editor windows and parameter automation, sends and returns, time-stretching, MIDI and stem interchange, automation in exports.
+5. **Beyond.** More instruments, macOS and Windows builds, and [Autonatural](docs/AUTONATURAL.md), our research into pitch correction that keeps a singer's expression.
+
+[Full roadmap](docs/ROADMAP.md)
+
+<br>
+
+## Free for life
+
+Rusty has no price, no tiers and no subscription, and it never will. The licence, **GPL-3.0-or-later**, guarantees that the code stays open: anyone can read it, change it and share it, and nobody can lock it away.
+
+Development is funded by people who choose to support it. Donations pay for development time, test hardware and, one day, a small team. Contributions of code, sounds, testing and honest feedback matter just as much.
+
+<!-- TODO(Johnny): replace these placeholders with real links, then mirror them in .github/FUNDING.yml -->
+- **Sponsor:** _GitHub Sponsors link coming soon_
+- **One-off tip:** _Ko-fi link coming soon_
+- **Contribute:** read the [contributing guide](CONTRIBUTING.md), then pick an issue or open one
+- **Spread the word:** a star helps more people find Rusty
+
+<br>
+
+## Where it stands today
+
+Rusty is a **development preview**. Here is what it can't do yet, so nobody is surprised:
+
+- **Small sessions only.** Playback handles up to 48 clips and 48 tracks, and the audio graph up to 128 nodes. The engine renders one sample at a time on one core, and structural edits restart playback.
+- **Plug-ins process audio only.** They run and save their state, but editor windows, parameter control and plug-in automation aren't there yet.
+- **Export is behind playback.** WAV export ignores automation, and projects with live plug-ins need their tracks printed first.
+- Linux only for now. Beta 1 is waiting on hardware listening tests. ([status](docs/PROJECT_STATUS.md) · [known limitations](docs/KNOWN_LIMITATIONS.md))
+
+<br>
 
 ## Build and run
 
-Linux development setup: Rust **1.89 or newer**, a C/C++ toolchain, `pkg-config`, and the ALSA, JACK, PulseAudio, X11/Wayland and OpenGL development libraries required by the selected backends. See [development setup](docs/DEVELOPMENT.md) and the checked-in CI workflow for the Ubuntu package list.
+On a recent Ubuntu, Debian, Fedora or Arch system, one script installs the build packages and Rust, builds Rusty and adds it to your app menu:
 
 ```bash
 git clone https://github.com/TheGoldiestGoldy/Rustie.git
 cd Rustie
-cargo build --locked --release -p daw-ui -p daw-plugin-host
-./target/release/daw-ui
-# Optional: open directly in Session view
-./target/release/daw-ui --session
+./scripts/bootstrap-rusty.sh
 ```
 
-Build the UI and worker together. For a versioned local app-menu installation from a clean committed checkout, run `./scripts/install-rusty-local.sh`, or `./scripts/bootstrap-rusty.sh` to also install the build packages and Rust first. [Installation](docs/RUSTY_DESKTOP_INSTALL.md) · [First session](docs/GETTING_STARTED.md)
+Or build it yourself. You need Rust 1.89 or newer, a C toolchain, `pkg-config`, and the ALSA, JACK, PulseAudio, X11/Wayland and OpenGL development packages ([full list](docs/DEVELOPMENT.md)).
+
+```bash
+cargo build --locked --release -p daw-ui -p daw-plugin-host
+./target/release/daw-ui
+```
+
+Then press <kbd>Space</kbd>. The starter song plays through the built-in synth. [First session guide](docs/GETTING_STARTED.md) · [Desktop install](docs/RUSTY_DESKTOP_INSTALL.md)
+
+<details>
+<summary><b>Run the checks</b></summary>
 
 ```bash
 cargo fmt --all -- --check
-cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 ```
 
-## How we develop it
+</details>
 
-AI coding agents help implement scoped changes. Musical decisions, feedback and acceptance still require a person. We keep source, regression tests, dated reports, build identity and failures visible. A green build is different evidence from a GUI interaction, nonzero PCM, headphone listening or measured analogue latency.
+<br>
 
-The 21 November integration baseline passed **154 tests**, including **eight realtime allocation guards**, and a **615.816-second virtual recording with zero reported input drops**. Later follow-up results are revision-specific in the [verification ledger](docs/VERIFICATION.md). None of those numbers proves universal plug-in compatibility or production reliability.
+## Under the hood
 
-## Source map
-
-| Path | Role |
+| Crate | What it does |
 |---|---|
-| `crates/daw-core` | Musical time, project models, scales, commands and state |
-| `crates/daw-engine` | Render graph, native drivers, audio/MIDI scheduling, capture-adjacent monitoring and DSP |
-| `crates/daw-ui` | Native application, recording workflow, editors, browser and project I/O |
-| `crates/daw-plugin-host` | Isolated scanning, offline rendering and realtime plug-in worker |
-| `crates/daw-parser`, `crates/daw-host-client` | Reserved scaffolding; not proof of completed interchange/IPC APIs |
-| `docs/agent-reports` | Dated implementation and verification history |
-| `docs/beta-plan` | Release criteria and scoped engineering briefs |
+| [`daw-core`](crates/daw-core) | Musical time, the project model, scales, commands and undo |
+| [`daw-engine`](crates/daw-engine) | Render graph, audio and MIDI scheduling, native devices and DSP |
+| [`daw-ui`](crates/daw-ui) | The egui application: editors, mixer, Library, recording and project files |
+| [`daw-plugin-host`](crates/daw-plugin-host) | Isolated CLAP and VST3 scanning, offline rendering and the realtime plug-in worker |
 
-[Architecture](docs/ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+[Architecture](docs/ARCHITECTURE.md) · [Audio engine](docs/AUDIO_ENGINE.md) · [Project format](docs/PROJECT_FORMAT.md) · [Documentation index](docs/README.md)
 
-## License and distribution
+**How we build it.** Rusty is developed with AI coding agents working in small, reviewed steps, with a person making every musical decision and doing the listening. Every change keeps its tests, its report and its evidence in this repository, so you can see exactly how each part came to be.
 
-Rusty is free software under the **GNU General Public License v3.0 or later** ([`LICENSE`](LICENSE)). You may share and change it, and anyone who distributes a changed version must share its source under the same licence. The owner confirmed contributor rights on 29 November 2026 ([record](docs/CONTRIBUTOR_RIGHTS.md)), and complete dependency notices ship with every install. Installed plug-ins, commercial banks, personal songs and microphone recordings are not included. [License/asset notes](docs/LEGAL_AND_ASSETS.md) · [Dependency register](THIRD_PARTY_NOTICES.md)
+<br>
+
+## Credits and licence
+
+Rusty is free software under the [GNU General Public License v3.0 or later](LICENSE).
+
+PNO-1, EPN-1, SYN-1 and FM-1 are Rust ports of the MIT-licensed mda Piano, ePiano, JX10 and DX10 by **Paul Kellett**, via **Matthijs Hollemans**' JUCE edition. The factory drum kits are original synthesis. Interface fonts are Archivo and IBM Plex Mono under the SIL Open Font License. Every dependency is listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
+
+<div align="center"><br><sub>Made on Linux, in Rust, in the open.</sub></div>
