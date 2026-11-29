@@ -206,6 +206,17 @@ pub struct Studio {
     /// Tracks selected by modifier clicks or a rubber band, besides
     /// `selected_track` (the focused one).
     selected_tracks: Vec<u64>,
+    /// Piano roll pixels per beat and audio editor magnification.
+    piano_zoom: f32,
+    audio_zoom: f32,
+    /// Zoom waiting for its editor to apply it, plus scroll offsets that
+    /// keep the zoom anchored on the next frame.
+    zoom_request: Option<ZoomRequest>,
+    pending_arrange_scroll: Option<f32>,
+    pending_piano_scroll: Option<f32>,
+    pending_audio_scroll: Option<f32>,
+    /// Bottom editor area, so keyboard zoom can tell which editor is meant.
+    detail_rect: Rect,
     /// Track move or rubber band in progress on the Arrangement.
     arrange_gesture: Option<ArrangeGesture>,
     clip_drag_preview: Option<(u64, f32)>,
@@ -354,6 +365,9 @@ impl Studio {
 
     pub fn new(cc: &eframe::CreationContext<'_>, initial_project_path: Option<PathBuf>) -> Self {
         install_midnight_ember_theme(&cc.egui_ctx);
+        // Ctrl+= / Ctrl+- zoom the timeline and editors, not the whole UI.
+        cc.egui_ctx
+            .options_mut(|options| options.zoom_with_keyboard = false);
         let mut studio = Self::with_sample_rate(Self::negotiate_sample_rate());
         studio.discover_soundfonts();
         if let Some(path) = initial_project_path {
@@ -560,6 +574,13 @@ impl Studio {
             snap: true,
             grid: ArrangeGrid::Sixteenth,
             selected_tracks: Vec::new(),
+            piano_zoom: PIANO_ZOOM_DEFAULT,
+            audio_zoom: 1.0,
+            zoom_request: None,
+            pending_arrange_scroll: None,
+            pending_piano_scroll: None,
+            pending_audio_scroll: None,
+            detail_rect: Rect::NOTHING,
             arrange_gesture: None,
             clip_drag_preview: None,
             clip_drag_origin_x: None,
@@ -1797,6 +1818,7 @@ impl Studio {
             .resizable(false)
             .exact_height(self.detail_height)
             .show(ctx, |ui| {
+                self.detail_rect = ui.max_rect();
                 let (grip, grip_response) = ui.allocate_exact_size(
                     Vec2::new(ui.available_width(), 7.0), Sense::click_and_drag());
                 let grip_response = grip_response
@@ -2004,6 +2026,7 @@ impl eframe::App for Studio {
                 input.key_pressed(egui::Key::Plus)
                     || (command && input.key_pressed(egui::Key::Equals)),
                 input.key_pressed(egui::Key::Minus),
+                input.key_pressed(egui::Key::Num0),
                 input.key_pressed(egui::Key::Home),
                 input.key_pressed(egui::Key::ArrowLeft),
                 input.key_pressed(egui::Key::ArrowRight),
@@ -2025,6 +2048,7 @@ impl eframe::App for Studio {
                 key_delete,
                 key_zoom_in,
                 key_zoom_out,
+                key_zoom_reset,
                 key_home,
                 key_left,
                 key_right,
@@ -2045,11 +2069,14 @@ impl eframe::App for Studio {
                 if key_d {
                     self.duplicate_selected_clip();
                 }
-                if key_zoom_in {
-                    self.zoom = (self.zoom + 4.0).clamp(28.0, 140.0);
+                if key_zoom_in || key_zoom_out {
+                    let pointer = ctx.input(|input| input.pointer.latest_pos());
+                    self.request_keyboard_zoom(pointer, key_zoom_in);
+                    ctx.request_repaint();
                 }
-                if key_zoom_out {
-                    self.zoom = (self.zoom - 4.0).clamp(28.0, 140.0);
+                if key_zoom_reset {
+                    let pointer = ctx.input(|input| input.pointer.latest_pos());
+                    self.reset_zoom(self.zoom_target_at(pointer));
                 }
             } else {
                 // The piano roll handles Delete for a selected MIDI note.

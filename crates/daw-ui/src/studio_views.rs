@@ -560,8 +560,9 @@ impl Studio {
             }
             ui.add_space(8.0);
             ui.label(egui::RichText::new("ZOOM").font(eg_mono(9.0)).color(EG_ASH));
-            ui.add(egui::Slider::new(&mut self.zoom, 28.0..=140.0)
-                .show_value(false).trailing_fill(true)).on_hover_text("Change horizontal timeline scale");
+            ui.add(egui::Slider::new(&mut self.zoom, ARRANGE_ZOOM.0..=ARRANGE_ZOOM.1)
+                .logarithmic(true).show_value(false).trailing_fill(true))
+                .on_hover_text("Timeline zoom. Ctrl+= / Ctrl+- or Ctrl+scroll zooms around the pointer; Ctrl+0 resets.");
             ui.add_space(8.0);
             if ui.available_width() > 360.0 { ui.label(egui::RichText::new(
                 "CLICK RULER OR LANE TO SEEK · DRAG TOP OF RULER FOR LOOP · SHIFT-CLICK SELECTS"
@@ -619,6 +620,7 @@ impl Studio {
         let gesture = self.arrange_gesture.clone();
         let (grid_now, snap_now) = (self.grid, self.snap);
         let grid_now_ticks = self.arrange_grid_ticks();
+        let key_zoom = self.take_key_zoom(ZoomTarget::Arrangement);
         let primary = self.selected_clip;
         let selected_ids = &self.arrangement_selection;
         let is_clip_selected = |id| {
@@ -646,8 +648,15 @@ impl Studio {
         });
         let plain_click = self.arrangement_plain_press;
         let meters = self.track_meters.clone();
+        let mut zoom_result: Option<(f32, f32)> = None;
+        let pending_scroll = self.pending_arrange_scroll.take();
 
-        egui::ScrollArea::both()
+        let surface = egui::ScrollArea::both();
+        let surface = match pending_scroll {
+            Some(x) => surface.horizontal_scroll_offset(x),
+            None => surface,
+        };
+        surface
             .id_salt("slate_arrangement_surface")
             // Dragging clips must not also drag the entire viewport sideways.
             .scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR |
@@ -659,6 +668,17 @@ impl Studio {
                 );
                 if canvas_response.drag_started_by(egui::PointerButton::Primary) {
                     band_start = ui.input(|input| input.pointer.press_origin());
+                }
+                // Whole-project zoom: Ctrl+scroll here, or Ctrl+= / Ctrl+-.
+                if let Some(request) = wheel_zoom_request(ui, ZoomTarget::Arrangement,
+                    ui.clip_rect()).or(key_zoom) {
+                    let new_zoom = zoom_by(self.zoom, request.factor, ARRANGE_ZOOM);
+                    let view_left = canvas.left() + viewport.min.x;
+                    let anchor_view_x = request.anchor_x
+                        .filter(|x| *x >= view_left + TRACK_HEADER_W)
+                        .map_or(TRACK_HEADER_W, |x| x - view_left);
+                    zoom_result = Some((new_zoom, zoom_anchor_offset(self.zoom, new_zoom,
+                        TRACK_HEADER_W, viewport.min.x, anchor_view_x)));
                 }
                 let viewport_clip = ui.clip_rect();
                 let ruler_y = canvas.top() + viewport.min.y;
@@ -1330,6 +1350,12 @@ impl Studio {
         }
         if let Some(choice) = grid_choice {
             self.apply_grid_choice(choice);
+        }
+        if let Some((zoom, scroll_x)) = zoom_result
+            && (zoom - self.zoom).abs() > f32::EPSILON {
+            self.zoom = zoom;
+            self.pending_arrange_scroll = Some(scroll_x);
+            ui.ctx().request_repaint();
         }
         if let Some((target, item)) = library_drop {
             self.apply_library_drop(target, item);

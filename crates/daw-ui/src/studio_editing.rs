@@ -366,6 +366,104 @@ impl Studio {
     }
 }
 
+/// Arrangement pixels per beat.
+const ARRANGE_ZOOM: (f32, f32) = (8.0, 320.0);
+const ARRANGE_ZOOM_DEFAULT: f32 = 56.0;
+/// Piano roll pixels per beat.
+const PIANO_ZOOM: (f32, f32) = (20.0, 480.0);
+const PIANO_ZOOM_DEFAULT: f32 = 92.0;
+/// Audio clip editor magnification; 1 fits the clip to the panel.
+const AUDIO_ZOOM: (f32, f32) = (1.0, 64.0);
+/// One Ctrl+= / Ctrl+- step.
+const ZOOM_STEP: f32 = 1.25;
+
+fn zoom_by(zoom: f32, factor: f32, (min, max): (f32, f32)) -> f32 {
+    if !factor.is_finite() || factor <= 0.0 {
+        return zoom.clamp(min, max);
+    }
+    (zoom * factor).clamp(min, max)
+}
+
+/// Horizontal scroll offset that keeps the content under `anchor_view_x`
+/// (pointer position measured from the viewport's left edge) in place when
+/// the scale changes from `old` to `new`. `origin` is the unscaled lead-in
+/// (track headers, piano keys) before the scaled timeline starts.
+fn zoom_anchor_offset(old: f32, new: f32, origin: f32, scroll_x: f32, anchor_view_x: f32) -> f32 {
+    let content_x = scroll_x + anchor_view_x;
+    let units = ((content_x - origin) / old.max(f32::EPSILON)).max(0.0);
+    (origin + units * new - anchor_view_x).max(0.0)
+}
+
+/// Which editor a zoom gesture applies to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ZoomTarget {
+    /// The whole project timeline.
+    Arrangement,
+    /// The single-clip editor in the bottom panel (piano roll or audio).
+    Detail,
+}
+
+/// A pending zoom: from Ctrl+= / Ctrl+-, or Ctrl+scroll (anchored at the
+/// pointer). Applied by the editor that owns the target, which knows its
+/// scroll geometry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ZoomRequest {
+    target: ZoomTarget,
+    factor: f32,
+    /// Screen x to keep fixed; `None` keeps the left edge of the view.
+    anchor_x: Option<f32>,
+}
+
+impl Studio {
+    /// Keyboard zoom goes to the editor under the pointer; the Arrangement
+    /// is the default.
+    fn zoom_target_at(&self, pointer: Option<Pos2>) -> ZoomTarget {
+        if self.detail == Detail::Clip && pointer.is_some_and(|pos| self.detail_rect.contains(pos)) {
+            ZoomTarget::Detail
+        } else {
+            ZoomTarget::Arrangement
+        }
+    }
+
+    fn request_keyboard_zoom(&mut self, pointer: Option<Pos2>, zoom_in: bool) {
+        let target = self.zoom_target_at(pointer);
+        self.zoom_request = Some(ZoomRequest {
+            target,
+            factor: if zoom_in { ZOOM_STEP } else { 1.0 / ZOOM_STEP },
+            anchor_x: pointer.map(|pos| pos.x),
+        });
+    }
+
+    fn reset_zoom(&mut self, target: ZoomTarget) {
+        match target {
+            ZoomTarget::Arrangement => self.zoom = ARRANGE_ZOOM_DEFAULT,
+            ZoomTarget::Detail => {
+                self.piano_zoom = PIANO_ZOOM_DEFAULT;
+                self.audio_zoom = 1.0;
+            }
+        }
+    }
+
+    /// Take a pending keyboard zoom meant for `target`.
+    fn take_key_zoom(&mut self, target: ZoomTarget) -> Option<ZoomRequest> {
+        let request = self.zoom_request.filter(|request| request.target == target);
+        if request.is_some() {
+            self.zoom_request = None;
+        }
+        request
+    }
+}
+
+/// Ctrl+scroll (or a pinch) over `area`, anchored at the pointer.
+fn wheel_zoom_request(ui: &egui::Ui, target: ZoomTarget, area: Rect) -> Option<ZoomRequest> {
+    let wheel = ui.input(|input| input.zoom_delta());
+    ((wheel - 1.0).abs() > f32::EPSILON && ui.rect_contains_pointer(area)).then(|| ZoomRequest {
+        target,
+        factor: wheel,
+        anchor_x: ui.input(|input| input.pointer.latest_pos()).map(|pos| pos.x),
+    })
+}
+
 #[cfg(test)]
 mod editing_tests {
     use super::*;
@@ -668,5 +766,74 @@ mod editing_tests {
         let last = *all.last().unwrap();
         studio.finish_track_move(&[last], 0);
         assert_eq!(studio.project.tracks[0].id, last);
+    }
+
+    #[test]
+    fn zoom_steps_are_bounded_and_reversible() {
+        let z = zoom_by(56.0, ZOOM_STEP, ARRANGE_ZOOM);
+        assert!((zoom_by(z, 1.0 / ZOOM_STEP, ARRANGE_ZOOM) - 56.0).abs() < 1e-3);
+        assert_eq!(zoom_by(300.0, 4.0, ARRANGE_ZOOM), ARRANGE_ZOOM.1);
+        assert_eq!(zoom_by(9.0, 0.1, ARRANGE_ZOOM), ARRANGE_ZOOM.0);
+        assert_eq!(zoom_by(56.0, f32::NAN, ARRANGE_ZOOM), 56.0);
+    }
+
+    #[test]
+    fn zoom_keeps_the_beat_under_the_pointer_in_place() {
+        // Track headers are 225 px; the view is scrolled 400 px; the pointer
+        // is 300 px into the view, over beat (400 + 300 - 225) / 50 = 9.5.
+        let (header, scroll, view_x) = (225.0, 400.0, 300.0);
+        let new_scroll = zoom_anchor_offset(50.0, 100.0, header, scroll, view_x);
+        let beat_after = (new_scroll + view_x - header) / 100.0;
+        assert!((beat_after - 9.5).abs() < 1e-4, "beat moved to {beat_after}");
+        // Zooming out near the start never scrolls before zero.
+        assert_eq!(zoom_anchor_offset(100.0, 10.0, header, 0.0, 250.0), 0.0);
+        // Anchor at the view's left edge keeps the left beat.
+        let left = zoom_anchor_offset(50.0, 80.0, header, 1225.0, 0.0);
+        assert!(((left - header) / 80.0 - 20.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn keyboard_zoom_targets_the_editor_under_the_pointer() {
+        let creation = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut studio = Studio::new(&creation, None);
+        studio.detail_rect = Rect::from_min_max(Pos2::new(0.0, 600.0), Pos2::new(1500.0, 900.0));
+        studio.detail = Detail::Clip;
+        studio.request_keyboard_zoom(Some(Pos2::new(700.0, 700.0)), true);
+        assert_eq!(studio.zoom_request.unwrap().target, ZoomTarget::Detail);
+        studio.request_keyboard_zoom(Some(Pos2::new(700.0, 300.0)), false);
+        let request = studio.zoom_request.unwrap();
+        assert_eq!(request.target, ZoomTarget::Arrangement);
+        assert!(request.factor < 1.0);
+        studio.request_keyboard_zoom(None, true);
+        assert_eq!(studio.zoom_request.unwrap().target, ZoomTarget::Arrangement, "default");
+        studio.detail = Detail::Mixer;
+        studio.request_keyboard_zoom(Some(Pos2::new(700.0, 700.0)), true);
+        assert_eq!(studio.zoom_request.unwrap().target, ZoomTarget::Arrangement);
+    }
+
+    /// Ctrl+scroll over the Arrangement zooms around the pointer and the
+    /// next frame scrolls so the same beat stays under it.
+    #[test]
+    fn ctrl_scroll_zooms_the_arrangement_around_the_pointer() {
+        use egui::{Event, Modifiers, MouseWheelUnit, RawInput};
+        let ctx = eg_test_context();
+        let creation = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut studio = Studio::new(&creation, None);
+        let frame = |studio: &mut Studio, events: Vec<Event>, modifiers: Modifiers| {
+            let _ = ctx.run(RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 480.0))),
+                events, modifiers, ..Default::default()
+            }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| studio.studio_arrangement(ui)); });
+        };
+        frame(&mut studio, vec![], Modifiers::NONE);
+        let pointer = Pos2::new(700.0, 300.0);
+        frame(&mut studio, vec![Event::PointerMoved(pointer)], Modifiers::NONE);
+        let before = studio.zoom;
+        frame(&mut studio, vec![Event::MouseWheel {
+            unit: MouseWheelUnit::Line, delta: Vec2::new(0.0, 3.0), modifiers: Modifiers::CTRL,
+        }], Modifiers::CTRL);
+        for _ in 0..3 { frame(&mut studio, vec![], Modifiers::NONE); }
+        assert!(studio.zoom > before, "ctrl+scroll up zooms in: {before} -> {}", studio.zoom);
+        assert!(studio.zoom <= ARRANGE_ZOOM.1);
     }
 }

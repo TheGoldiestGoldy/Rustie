@@ -5,7 +5,6 @@ const PIANO_NAMES: [&str; 12] = [
 const PIANO_ROW_H: f32 = 18.0;
 const PIANO_RULER_H: f32 = 22.0;
 const PIANO_KEY_W: f32 = 58.0;
-const PIANO_PX_PER_BEAT: f32 = 92.0;
 
 fn snap_piano_tick(tick: i64, quantum: i64) -> i64 {
     let step = quantum.max(1);
@@ -195,7 +194,11 @@ impl Studio {
         let bar_beats = bar_ticks as f32 / PPQ as f32;
         let bars = ((clip.duration.ticks() as f32 / bar_ticks as f32).ceil() as usize).clamp(8,128);
         let steps = (bars as f32 * bar_beats).ceil() as usize;
-        let width = PIANO_KEY_W + steps as f32 * PIANO_PX_PER_BEAT;
+        // Pixels per beat: Ctrl+scroll or Ctrl+= / Ctrl+- over the editor.
+        let px_beat = self.piano_zoom;
+        let key_zoom = self.take_key_zoom(ZoomTarget::Detail);
+        let mut zoom_result: Option<(f32, f32)> = None;
+        let width = PIANO_KEY_W + steps as f32 * px_beat;
         let height = PIANO_RULER_H + rows.len() as f32 * PIANO_ROW_H + 4.0;
         let quantum = self.piano_grid.ticks();
         let note_length = self.piano_note_length.ticks();
@@ -215,6 +218,10 @@ impl Studio {
             scroll_area.vertical_scroll_offset(initial_piano_scroll_offset(
                 &rows, &pitches, viewport_height))
         } else { scroll_area };
+        let scroll_area = match self.pending_piano_scroll.take() {
+            Some(x) => scroll_area.horizontal_scroll_offset(x),
+            None => scroll_area,
+        };
         scroll_area.show(ui, |ui| {
                 let (rect, canvas_response) = ui.allocate_exact_size(
                     Vec2::new(width, height), Sense::click()
@@ -222,12 +229,22 @@ impl Studio {
                 let painter = ui.painter_at(rect);
                 painter.rect_filled(rect, 0.0, EG_VOID);
                 let visible = ui.clip_rect();
+                if let Some(request) = wheel_zoom_request(ui, ZoomTarget::Detail, visible)
+                    .or(key_zoom) {
+                    let new_zoom = zoom_by(px_beat, request.factor, PIANO_ZOOM);
+                    let scroll_x = visible.left() - rect.left();
+                    let anchor_view_x = request.anchor_x
+                        .filter(|x| *x >= visible.left() + PIANO_KEY_W)
+                        .map_or(PIANO_KEY_W, |x| x - visible.left());
+                    zoom_result = Some((new_zoom, zoom_anchor_offset(px_beat, new_zoom,
+                        PIANO_KEY_W, scroll_x, anchor_view_x)));
+                }
                 let cells_per_beat = (PPQ / quantum).max(1);
                 let beat_xs = |from: f32, to: f32| {
-                    let first = ((from - rect.left() - PIANO_KEY_W) / PIANO_PX_PER_BEAT).floor().max(0.0) as usize;
-                    let last = ((to - rect.left() - PIANO_KEY_W) / PIANO_PX_PER_BEAT).ceil().max(0.0) as usize;
+                    let first = ((from - rect.left() - PIANO_KEY_W) / px_beat).floor().max(0.0) as usize;
+                    let last = ((to - rect.left() - PIANO_KEY_W) / px_beat).ceil().max(0.0) as usize;
                     (first..=last.min(steps)).map(move |beat| (beat,
-                        rect.left() + PIANO_KEY_W + beat as f32 * PIANO_PX_PER_BEAT))
+                        rect.left() + PIANO_KEY_W + beat as f32 * px_beat))
                 };
                 for (i, &pitch) in rows.iter().enumerate() {
                     let y = rect.top() + PIANO_RULER_H + i as f32 * PIANO_ROW_H;
@@ -287,7 +304,7 @@ impl Studio {
                         Pos2::new(rect.left() + PIANO_KEY_W - 1.0, y + PIANO_ROW_H - 0.5)
                     ], Stroke::new(1.0_f32, Color32::from_rgb(189, 186, 178)));
                     // FX-06 dot grid: grid cells are dots on each row line.
-                    let cell_px = PIANO_PX_PER_BEAT / cells_per_beat as f32;
+                    let cell_px = px_beat / cells_per_beat as f32;
                     for (beat, x) in beat_xs(visible.left(), visible.right()) {
                         for cell in 0..cells_per_beat {
                             let cx = x + cell as f32 * cell_px;
@@ -305,14 +322,14 @@ impl Studio {
                     Stroke::new(1.0_f32, EG_LINE2));
                 for bar in 0..=bars {
                     let x = rect.left() + PIANO_KEY_W +
-                        bar as f32 * bar_beats * PIANO_PX_PER_BEAT;
+                        bar as f32 * bar_beats * px_beat;
                     painter.line_segment([Pos2::new(x, rect.top() + PIANO_RULER_H),
                         Pos2::new(x, rect.bottom())],
                         Stroke::new(1.0_f32, if bar % 4 == 0 { EG_LINE2 } else { EG_LINE }));
                 }
                 // The clip's end is a hard edge; beyond it is dimmed.
                 let clip_end_x = rect.left() + PIANO_KEY_W
-                    + clip.duration.ticks() as f32 / PPQ as f32 * PIANO_PX_PER_BEAT;
+                    + clip.duration.ticks() as f32 / PPQ as f32 * px_beat;
                 if clip_end_x < rect.right() {
                     painter.rect_filled(Rect::from_min_max(
                         Pos2::new(clip_end_x, rect.top() + PIANO_RULER_H), rect.max), 0.0,
@@ -324,9 +341,9 @@ impl Studio {
                 for (index, note) in notes.iter().enumerate() {
                     let Some(row) = rows.iter().position(|&p| p == note.pitch) else { continue };
                     let x = rect.left() + PIANO_KEY_W +
-                        note.start.ticks() as f32 / PPQ as f32 * PIANO_PX_PER_BEAT;
+                        note.start.ticks() as f32 / PPQ as f32 * px_beat;
                     let y = rect.top() + PIANO_RULER_H + row as f32 * PIANO_ROW_H + 1.0;
-                    let note_w = (note.duration.ticks() as f32 / PPQ as f32 * PIANO_PX_PER_BEAT)
+                    let note_w = (note.duration.ticks() as f32 / PPQ as f32 * px_beat)
                         .max(6.0);
                     let note_rect = Rect::from_min_size(Pos2::new(x, y),
                         Vec2::new(note_w, PIANO_ROW_H - 3.0));
@@ -342,7 +359,7 @@ impl Studio {
                     let resize = self.piano_resize_note == Some(index);
                     let delta = response.drag_delta();
                     let dt = snap_piano_tick(
-                        (delta.x / PIANO_PX_PER_BEAT * PPQ as f32).abs() as i64,
+                        (delta.x / px_beat * PPQ as f32).abs() as i64,
                         quantum
                     ) * if delta.x < 0.0 { -1 } else { 1 };
                     let moved_row = (row as i32 + (delta.y / PIANO_ROW_H).round() as i32)
@@ -353,11 +370,11 @@ impl Studio {
                     let preview_rect = if response.dragged() && resize {
                         Rect::from_min_size(note_rect.min,
                             Vec2::new(preview_duration as f32 / PPQ as f32 *
-                                PIANO_PX_PER_BEAT, note_rect.height()))
+                                px_beat, note_rect.height()))
                     } else if response.dragged() {
                         Rect::from_min_size(Pos2::new(
                             rect.left() + PIANO_KEY_W + preview_start as f32 /
-                                PPQ as f32 * PIANO_PX_PER_BEAT,
+                                PPQ as f32 * px_beat,
                             rect.top() + PIANO_RULER_H + moved_row as f32 * PIANO_ROW_H + 1.0),
                             note_rect.size())
                     } else { note_rect };
@@ -424,7 +441,7 @@ impl Studio {
                 ], Stroke::new(1.0_f32, EG_LINE2));
                 for bar in 0..=bars {
                     let x = rect.left() + PIANO_KEY_W
-                        + bar as f32 * bar_beats * PIANO_PX_PER_BEAT;
+                        + bar as f32 * bar_beats * px_beat;
                     if x + 28.0 < ui.clip_rect().left() || x > ui.clip_rect().right() {
                         continue;
                     }
@@ -438,7 +455,7 @@ impl Studio {
                         eg_mono(10.0), if major { EG_BONE } else { EG_ASH },
                     );
                     for beat in 1..bar_beats.round().max(1.0) as usize {
-                        let bx = x + beat as f32 * PIANO_PX_PER_BEAT + 0.5;
+                        let bx = x + beat as f32 * px_beat + 0.5;
                         painter.line_segment([Pos2::new(bx, pinned.bottom() - 5.0),
                             Pos2::new(bx, pinned.bottom() - 1.0)], Stroke::new(1.0_f32, EG_SMOKE));
                     }
@@ -446,7 +463,7 @@ impl Studio {
                 // Playhead, when the transport is inside this clip (FX-05).
                 let clip_tick = self.tick_at_frame(self.playhead_frame) - clip.start.ticks();
                 if clip_tick >= 0 && clip_tick <= clip.duration.ticks() {
-                    let px = rect.left() + PIANO_KEY_W + clip_tick as f32 / PPQ as f32 * PIANO_PX_PER_BEAT;
+                    let px = rect.left() + PIANO_KEY_W + clip_tick as f32 / PPQ as f32 * px_beat;
                     let reduce_motion = ui.ctx().style().animation_time <= 0.0;
                     eg_playhead(&painter, px, pinned.bottom(), rect.bottom(), self.playing, reduce_motion);
                     eg_playhead_cap(&painter, px, pinned_top + 3.0);
@@ -466,12 +483,18 @@ impl Studio {
                             && let Some(&pitch) = rows.get(row)
                             && (!self.scale_lock || scale.contains_midi_note(pitch))
                         {
-                            let raw = (x / PIANO_PX_PER_BEAT * PPQ as f32).floor() as i64;
+                            let raw = (x / px_beat * PPQ as f32).floor() as i64;
                             let tick = (raw.max(0) / quantum) * quantum;
                             action = Some(PianoEdit::Add(pitch, tick));
                         }
                     }
             });
+        if let Some((zoom, scroll_x)) = zoom_result
+            && (zoom - self.piano_zoom).abs() > f32::EPSILON {
+            self.piano_zoom = zoom;
+            self.pending_piano_scroll = Some(scroll_x);
+            ui.ctx().request_repaint();
+        }
         ui.add_space(4.0);
         let panel_w = ui.available_width().max(240.0);
         let (velocity_rect, _) = ui.allocate_exact_size(

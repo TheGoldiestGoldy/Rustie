@@ -91,12 +91,38 @@ impl Studio {
             }
         });
         ui.separator();
+        let key_zoom = self.take_key_zoom(ZoomTarget::Detail);
+        let pending_scroll = self.pending_audio_scroll.take();
+        let mut zoom_result: Option<(f32, f32)> = None;
         match self.media.get(&audio.source) {
             Some(prepared) if !prepared.peaks.is_empty() => {
-                let width = ui.available_width().max(120.0);
+                // Zoom: Ctrl+scroll or Ctrl+= / Ctrl+- over the waveform. At
+                // 1x the clip fits the panel; larger values scroll sideways.
+                let fit_width = ui.available_width().max(120.0);
                 let height = ui.available_height().clamp(36.0, 310.0);
+                let audio_zoom = self.audio_zoom;
+                let wave_scroll = egui::ScrollArea::horizontal()
+                    .id_salt(("audio_wave_scroll", clip.id))
+                    .auto_shrink([false, true])
+                    .scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR |
+                        egui::scroll_area::ScrollSource::MOUSE_WHEEL);
+                let wave_scroll = match pending_scroll {
+                    Some(x) => wave_scroll.horizontal_scroll_offset(x),
+                    None => wave_scroll,
+                };
+                wave_scroll.show(ui, |ui| {
+                let width = fit_width * audio_zoom;
                 let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-                response.on_hover_text("Real decoded waveform amplitude. Source file is not modified by clip editing.");
+                let visible = ui.clip_rect();
+                if let Some(request) = wheel_zoom_request(ui, ZoomTarget::Detail, visible)
+                    .or(key_zoom) {
+                    let new_zoom = zoom_by(audio_zoom, request.factor, AUDIO_ZOOM);
+                    let scroll_x = visible.left() - rect.left();
+                    let anchor_view_x = request.anchor_x.map_or(0.0, |x| x - visible.left());
+                    zoom_result = Some((new_zoom, zoom_anchor_offset(audio_zoom, new_zoom, 0.0,
+                        scroll_x, anchor_view_x)));
+                }
+                response.on_hover_text("Real decoded waveform amplitude. Source file is not modified by clip editing. Ctrl+scroll zooms.");
                 let painter = ui.painter_at(rect);
                 painter.rect_filled(rect, 6.0, INK_0);
                 painter.line_segment([
@@ -104,14 +130,17 @@ impl Studio {
                     Pos2::new(rect.right(), rect.center().y)
                 ], Stroke::new(0.6_f32, STUDIO_BORDER));
                 let peaks = &prepared.peaks;
-                let count = (rect.width() as usize).clamp(64, 1500);
+                // One column per pixel, drawn only where the view can see.
+                let count = (rect.width() as usize).max(64);
+                let first_col = (((visible.left() - rect.left()).max(0.0)) as usize).min(count);
+                let last_col = (((visible.right() - rect.left()).max(0.0)).ceil() as usize + 1).min(count);
                 let bpm = self.project.tempo_map.tempo_at(MusicalTime::ZERO)
                     .map_or(120.0, |t| t.bpm());
                 let clip_frames = (clip.duration.ticks() as f64 / PPQ as f64
                     * 60.0 / bpm * self.sample_rate as f64).round().max(1.0) as u64;
                 let start_frame = audio.source_offset_frames.min(prepared.samples.len() as u64);
                 let shown_frames = clip_frames.min(prepared.samples.len() as u64 - start_frame);
-                for x in 0..count {
+                for x in first_col..last_col {
                     let source_frame = start_frame.saturating_add(
                         shown_frames.saturating_mul(x as u64) / count as u64);
                     let index = ((source_frame as u128 * peaks.len() as u128)
@@ -134,6 +163,7 @@ impl Studio {
                         Pos2::new(px, rect.center().y + h)
                     ], Stroke::new(1.15_f32, ACCENT_BRIGHT));
                 }
+                });
                 ui.label(format!("Decoded audio: {:.2}s · {} Hz · {} frames",
                     prepared.samples.len() as f64 / self.sample_rate as f64,
                     self.sample_rate, prepared.samples.len()));
@@ -143,6 +173,12 @@ impl Studio {
                 if ui.button("Retry decode").clicked()
                     && let Err(err) = self.decode_cached(&audio.source) { self.error = Some(err); }
             }
+        }
+        if let Some((zoom, scroll_x)) = zoom_result
+            && (zoom - self.audio_zoom).abs() > f32::EPSILON {
+            self.audio_zoom = zoom;
+            self.pending_audio_scroll = Some(scroll_x);
+            ui.ctx().request_repaint();
         }
     }
 }
