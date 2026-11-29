@@ -64,6 +64,7 @@ fn initial_piano_scroll_offset(rows: &[u8], pitches: &[u8], viewport_height: f32
 
 const VELOCITY_LANE_H: f32 = 32.0;
 
+#[derive(Clone, Copy)]
 enum PianoEdit {
     Add(u8, i64),
     Delete(usize),
@@ -365,7 +366,10 @@ impl Studio {
                     // being moved. Velocity sets how bright the body reads.
                     let strength = 0.45 + 0.55 * f32::from(note.velocity) / 127.0;
                     let dragging = response.dragged();
-                    let body = if note.muted {
+                    let hidden = visible_note_span(note, clip.duration.ticks()).is_none();
+                    let body = if note.muted || hidden {
+                        // Notes past the clip end (after a trim) are kept so the
+                        // clip can be extended again, but they read as ghosts.
                         EG_SMOKE
                     } else if selected || dragging {
                         EG_EMBER
@@ -615,9 +619,14 @@ impl Studio {
                     }
                 }
             }
-            let end = edited.notes.iter().map(|n| n.start.ticks()
-                .saturating_add(n.duration.ticks())).max().unwrap_or(0);
-            if end > target.duration.ticks() { target.duration = MusicalTime::from_ticks(end); }
+            let touched = match action {
+                PianoEdit::Move(index, ..) | PianoEdit::Resize(index, _) => Some(index),
+                PianoEdit::Add(..) | PianoEdit::Duplicate(_) => self.piano_selected,
+                PianoEdit::Delete(_) | PianoEdit::Velocity(..) => None,
+            };
+            let end = clip_ticks_after_note_edit(target.duration.ticks(),
+                touched.and_then(|index| edited.notes.get(index)));
+            target.duration = MusicalTime::from_ticks(end);
             self.dirty = true;
             self.restart_for_edit();
         }

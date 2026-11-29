@@ -226,6 +226,10 @@ pub struct Track {
     /// Arrangement automation lanes. Old projects have none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub automation: Vec<AutomationLane>,
+    /// Record arm. REC captures into the armed Audio or MIDI track. Old
+    /// projects have no armed track.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub armed: bool,
 }
 
 /// Parameters a track automation lane can drive during Arrangement playback.
@@ -382,6 +386,7 @@ impl Track {
             live_clap: None,
             instrument: None,
             automation: Vec::new(),
+            armed: false,
         }
     }
 }

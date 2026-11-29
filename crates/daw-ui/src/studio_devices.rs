@@ -98,52 +98,21 @@ impl Studio {
             .filter(|track| track.kind == TrackKind::Audio)
             .map(|track| (track.id, track.name.clone()))
             .collect::<Vec<_>>();
+        // Recording happens from the track's own arm button and the transport
+        // REC key. This panel only chooses the input of the armed (or
+        // selected) Audio track; there is no separate "record to" setting.
         let active_recording_track = self.recorder.as_ref().map(|recording| recording.track_id);
-        let mut target_track = active_recording_track
-            .or_else(|| {
-                self.selected_track
-                    .filter(|id| audio_tracks.iter().any(|(track_id, _)| track_id == id))
-            })
-            .or_else(|| audio_tracks.first().map(|(id, _)| *id));
-        if !recording_active && self.selected_track != target_track {
-            self.selected_track = target_track;
-            self.selected_clip = None;
-        }
-
+        let target_track = active_recording_track
+            .or_else(|| record_target_track(&self.project.tracks, self.selected_track)
+                .filter(|id| audio_tracks.iter().any(|(track_id, _)| track_id == id)))
+            .or_else(|| self.selected_track
+                .filter(|id| audio_tracks.iter().any(|(track_id, _)| track_id == id)));
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                egui::RichText::new("RECORD TO")
-                    .size(10.0)
-                    .color(STUDIO_DIM),
-            );
-            ui.add_enabled_ui(!recording_active && !audio_tracks.is_empty(), |ui| {
-                egui::ComboBox::from_id_salt("recording_audio_track")
-                    .width(265.0)
-                    .selected_text(
-                        target_track
-                            .and_then(|id| {
-                                audio_tracks.iter().find(|(track_id, _)| *track_id == id)
-                            })
-                            .map_or("Choose an Audio track", |(_, name)| name.as_str()),
-                    )
-                    .show_ui(ui, |ui| {
-                        for (id, name) in &audio_tracks {
-                            ui.selectable_value(&mut target_track, Some(*id), name);
-                        }
-                    });
-            });
-            if ui
-                .add_enabled(!recording_active, egui::Button::new("＋ New Audio track"))
-                .clicked()
-            {
-                self.add_audio_track();
-                target_track = self.selected_track;
-            }
+            ui.label(egui::RichText::new("TRACK").size(10.0).color(STUDIO_DIM));
+            ui.label(target_track
+                .and_then(|id| audio_tracks.iter().find(|(track_id, _)| *track_id == id))
+                .map_or("Select an Audio track", |(_, name)| name.as_str()));
         });
-        if !recording_active && self.selected_track != target_track {
-            self.selected_track = target_track;
-            self.selected_clip = None;
-        }
 
         if !recording_active {
             self.capture_device_cache();
@@ -295,25 +264,9 @@ impl Studio {
         } else if !recording_active && unsupported_channels {
             ui.colored_label(RECORDING_RED, "Choose a channel available on this input.");
         } else if target_track.is_none() {
-            ui.weak("Create an Audio track to choose its input and record a WAV take.");
+            ui.weak("Select an Audio track to choose its input. Arm it with ● in its header, then press REC.");
         }
 
-        let record_enabled = recording_active
-            || (target_track.is_some()
-                && source_count != 0
-                && !missing_selected_input
-                && !unsupported_channels);
-        let record_clicked = ui
-            .add_enabled(
-                record_enabled,
-                egui::Button::new(if recording_active {
-                    "■ Stop recording and keep take"
-                } else {
-                    "● Record into selected Audio track"
-                }),
-            )
-            .on_disabled_hover_text("Choose an available input on an Audio track before recording.")
-            .clicked();
         let monitor = ui.add_enabled(
             !recording_active,
             egui::Checkbox::new(
@@ -341,9 +294,6 @@ impl Studio {
                 ACCENT_BRIGHT,
                 format!("Recording MIDI · {} completed notes", take.notes.len()),
             );
-        }
-        if record_clicked {
-            self.toggle_recording();
         }
         ui.separator();
         self.midi_device_editor(ui);

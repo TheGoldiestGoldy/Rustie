@@ -595,6 +595,7 @@ impl Studio {
         let mut track_action: Option<TrackAction> = None;
         let mut clip_action: Option<ClipAction> = None;
         let mut open_recording_for: Option<u64> = None;
+        let mut arm_toggle: Option<u64> = None;
         let primary = self.selected_clip;
         let selected_ids = &self.arrangement_selection;
         let is_clip_selected = |id| {
@@ -770,10 +771,11 @@ impl Studio {
                     let track_name = if track.group_id.is_some() {
                         format!("· {}", track.name)
                     } else { track.name.clone() };
-                    let title_width = if track.kind == TrackKind::Audio {
-                        93.0
-                    } else {
-                        121.0
+                    let recordable = matches!(track.kind, TrackKind::Audio | TrackKind::Midi);
+                    let title_width = match track.kind {
+                        TrackKind::Audio => 68.0,
+                        _ if recordable => 95.0,
+                        _ => 121.0,
                     };
                     let title_rect = Rect::from_min_size(
                         row_rect.min + Vec2::new(38.0, 7.0),
@@ -800,7 +802,7 @@ impl Studio {
                         if ui
                             .put(
                                 Rect::from_min_size(
-                                    Pos2::new(row_rect.left() + 136.0, row_y + 7.0),
+                                    Pos2::new(row_rect.left() + 110.0, row_y + 7.0),
                                     Vec2::new(25.0, 22.0),
                                 ),
                                 |ui: &mut egui::Ui| {
@@ -816,6 +818,20 @@ impl Studio {
                         }
                     }
                     let key_track = track.id;
+                    if recordable {
+                        let rect = Rect::from_min_size(
+                            Pos2::new(row_rect.left() + 137.0, row_y + 7.0), Vec2::splat(22.0));
+                        let armed = track.armed;
+                        if ui.put(rect, |ui: &mut egui::Ui| eg_key(ui, ("arm", key_track),
+                            Vec2::splat(22.0), "●", armed, EgKeyStyle::Record))
+                            .on_hover_text(if armed {
+                                "Armed: REC records into this track. Click to disarm."
+                            } else {
+                                "Arm this track for recording"
+                            }).clicked() {
+                            arm_toggle = Some(track.id);
+                        }
+                    }
                     let mut btn = |label: &str, x: f32, on: bool| {
                         let rect = Rect::from_min_size(
                             Pos2::new(row_rect.left() + x, row_y + 7.0),
@@ -946,15 +962,20 @@ impl Studio {
                                 }
                             }
                             ClipKind::Midi(midi) => {
+                                let clip_ticks = clip.duration.ticks();
+                                let clip_painter = painter.with_clip_rect(clip_rect);
                                 for note in &midi.notes {
                                     if note.muted { continue; }
-                                    let rel_x = note.start.ticks() as f32 / PPQ as f32 * self.zoom;
-                                    let note_w = (note.duration.ticks() as f32 / PPQ as f32 * self.zoom).max(2.0);
+                                    // Only the part inside the (possibly trimmed) clip shows.
+                                    let Some((begin, end)) = visible_note_span(note, clip_ticks)
+                                        else { continue };
+                                    let rel_x = begin as f32 / PPQ as f32 * self.zoom;
+                                    let note_w = ((end - begin) as f32 / PPQ as f32 * self.zoom).max(2.0);
                                     let note_y = (88.0 - note.pitch as f32).clamp(0.0, 38.0) * 0.55;
                                     let note_rect = Rect::from_min_size(
                                         Pos2::new(x + rel_x, row_y + 26.0 + note_y),
                                         Vec2::new(note_w.min(clip_rect.width()), 3.0));
-                                    painter.rect_filled(note_rect, 0.0, ink);
+                                    clip_painter.rect_filled(note_rect, 0.0, ink);
                                 }
                             }
                         }
@@ -1196,6 +1217,16 @@ impl Studio {
             self.select_arrangement_clip(track, clip, false, keep_group);
         } else if clicked_empty_lane {
             self.clear_arrangement_selection();
+        }
+        if arm_toggle.is_some() && (self.recorder.is_some() || self.midi_take.is_some()) {
+            self.status = "Stop the current take before changing the armed track".into();
+        } else if let Some(track) = arm_toggle {
+            toggle_track_arm(&mut self.project.tracks, track);
+            self.dirty = true;
+            let armed = self.project.tracks.iter().find(|t| t.id == track)
+                .filter(|t| t.armed).map(|t| t.name.clone());
+            self.status = armed.map_or_else(|| "Record arm off".into(),
+                |name| format!("{name} armed • press REC to record"));
         }
         if let Some(track) = open_recording_for {
             self.selected_track = Some(track);

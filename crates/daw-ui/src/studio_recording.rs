@@ -1066,11 +1066,29 @@ impl Studio {
             if self.playing { self.restart_for_edit(); }
         } else if self.recorder.is_some() {
             self.finish_recording();
-        } else if self.selected_track.is_some_and(|id| self.project.tracks.iter()
-            .any(|track| track.id == id && track.kind == TrackKind::Midi)) {
-            self.start_midi_take();
         } else {
-            self.start_recording();
+            // REC captures into the armed track. With nothing armed, the
+            // selected track is armed for the user (or a new Audio track is
+            // created and armed by `start_recording`).
+            if let Some(target) = record_target_track(&self.project.tracks, self.selected_track) {
+                if !self.project.track_mut(target).is_some_and(|track| track.armed) {
+                    toggle_track_arm(&mut self.project.tracks, target);
+                }
+                if self.selected_track != Some(target) {
+                    self.selected_track = Some(target);
+                    self.selected_clip = None;
+                }
+            }
+            if self.selected_track.is_some_and(|id| self.project.tracks.iter()
+                .any(|track| track.id == id && track.kind == TrackKind::Midi)) {
+                self.start_midi_take();
+            } else {
+                self.start_recording();
+                if let Some(id) = self.recorder.as_ref().map(|recording| recording.track_id)
+                    && !self.project.track_mut(id).is_some_and(|track| track.armed) {
+                    toggle_track_arm(&mut self.project.tracks, id);
+                }
+            }
         }
     }
 }

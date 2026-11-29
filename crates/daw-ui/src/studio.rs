@@ -1825,8 +1825,12 @@ impl Studio {
                                 if ui.button(if self.recorder.is_some() {
                                     "■ Stop recording and keep take"
                                 } else {
-                                    "● Record into this Audio track"
+                                    "● Arm and record this track"
                                 }).clicked() {
+                                    if self.recorder.is_none()
+                                        && !self.project.track_mut(id).is_some_and(|t| t.armed) {
+                                        toggle_track_arm(&mut self.project.tracks, id);
+                                    }
                                     self.toggle_recording();
                                 }
                             });
@@ -2328,6 +2332,7 @@ include!("studio_lnf1.rs");
 include!("studio_output.rs");
 include!("studio_meters.rs");
 include!("studio_automation.rs");
+include!("studio_editing.rs");
 
 #[cfg(test)]
 mod sample_rate_selection_tests {

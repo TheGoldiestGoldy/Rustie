@@ -12,7 +12,7 @@ impl Studio {
                     ("Listen", "Press Space to play or stop. Click the ruler to seek. Use Click in the transport for a metronome."),
                     ("Edit", "Select a clip to edit it below the timeline. Right-click for track and clip actions. Tab switches between Arrangement and Session."),
                     ("Add devices", "Choose a track, then an effect in the Library. F3 opens its chain. Choose Plug-ins to inspect a bundle and assign an instrument or effect."),
-                    ("Record and save", "Choose an input in Devices → Audio / MIDI. Select the target track and press REC. Stop finishes the take. Ctrl+S saves the project."),
+                    ("Record and save", "Choose a track input with IN, arm the track with ● in its header and press REC. Stop finishes the take. Ctrl+S saves the project."),
                 ] {
                     ui.strong(title);
                     ui.label(body);
