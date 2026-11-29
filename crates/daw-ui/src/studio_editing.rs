@@ -47,6 +47,215 @@ fn toggle_track_arm(tracks: &mut [Track], id: u64) {
     }
 }
 
+/// Arrangement grid spacing, from four bars down to a 1/32 note. Snapping
+/// can be turned off separately; the spacing is remembered while it is off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArrangeGrid {
+    FourBars,
+    TwoBars,
+    Bar,
+    Half,
+    Quarter,
+    Eighth,
+    Sixteenth,
+    ThirtySecond,
+}
+
+const ARRANGE_GRIDS: [ArrangeGrid; 8] = [
+    ArrangeGrid::FourBars,
+    ArrangeGrid::TwoBars,
+    ArrangeGrid::Bar,
+    ArrangeGrid::Half,
+    ArrangeGrid::Quarter,
+    ArrangeGrid::Eighth,
+    ArrangeGrid::Sixteenth,
+    ArrangeGrid::ThirtySecond,
+];
+
+impl ArrangeGrid {
+    /// Grid step in ticks. Bar-based steps follow the time signature.
+    fn ticks(self, bar_ticks: i64) -> i64 {
+        let bar = bar_ticks.max(1);
+        match self {
+            Self::FourBars => bar.saturating_mul(4),
+            Self::TwoBars => bar.saturating_mul(2),
+            Self::Bar => bar,
+            Self::Half => PPQ * 2,
+            Self::Quarter => PPQ,
+            Self::Eighth => PPQ / 2,
+            Self::Sixteenth => PPQ / 4,
+            Self::ThirtySecond => PPQ / 8,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::FourBars => "4 bars",
+            Self::TwoBars => "2 bars",
+            Self::Bar => "1 bar",
+            Self::Half => "1/2",
+            Self::Quarter => "1/4",
+            Self::Eighth => "1/8",
+            Self::Sixteenth => "1/16",
+            Self::ThirtySecond => "1/32",
+        }
+    }
+}
+
+/// A grid choice made in a right-click menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GridChoice {
+    Spacing(ArrangeGrid),
+    SnapOff,
+}
+
+/// "Grid" submenu shared by every Arrangement right-click menu.
+fn grid_menu(ui: &mut egui::Ui, current: ArrangeGrid, snap: bool, choice: &mut Option<GridChoice>) {
+    ui.separator();
+    ui.menu_button(format!("Grid · {}", if snap { current.label() } else { "off" }), |ui| {
+        for grid in ARRANGE_GRIDS {
+            if ui.radio(snap && grid == current, grid.label()).clicked() {
+                *choice = Some(GridChoice::Spacing(grid));
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui.radio(!snap, "Snap off").on_hover_text("Q toggles snapping").clicked() {
+            *choice = Some(GridChoice::SnapOff);
+            ui.close();
+        }
+    });
+}
+
+/// Snap an absolute tick to the nearest grid line (or leave it when off).
+fn snap_to_grid(tick: i64, snap: bool, grid_ticks: i64) -> i64 {
+    if !snap {
+        return tick.max(0);
+    }
+    let q = grid_ticks.max(1);
+    (tick.max(0).saturating_add(q / 2) / q).saturating_mul(q)
+}
+
+/// Delta that moves `anchor` (the earliest selected clip) by `raw` ticks and
+/// lands it on the grid, so off-grid clips snap onto it instead of keeping
+/// their offset.
+fn grid_move_delta(anchor: i64, raw: i64, snap: bool, grid_ticks: i64) -> i64 {
+    snap_to_grid(anchor.saturating_add(raw), snap, grid_ticks) - anchor
+}
+
+/// Next grid line from `tick` in `direction` (-1 or +1). Off-grid clips land
+/// on the adjacent line instead of keeping their offset. Never below zero.
+fn next_grid_tick(tick: i64, direction: i64, grid_ticks: i64) -> i64 {
+    let q = grid_ticks.max(1);
+    let tick = tick.max(0);
+    let target = if direction >= 0 {
+        (tick / q).saturating_add(1).saturating_mul(q)
+    } else {
+        (tick.saturating_add(q - 1) / q).saturating_sub(1).saturating_mul(q)
+    };
+    target.max(0)
+}
+
+/// Destination track for moving a clip from `from` one step up (-1) or down
+/// (+1): the nearest track of the same kind, skipping incompatible tracks.
+fn adjacent_compatible_track(tracks: &[Track], from: usize, direction: i64) -> Option<usize> {
+    let kind = tracks.get(from)?.kind;
+    if !matches!(kind, TrackKind::Audio | TrackKind::Midi) {
+        return None;
+    }
+    let mut index = from as i64;
+    loop {
+        index += direction.signum();
+        let track = tracks.get(usize::try_from(index).ok()?)?;
+        if track.kind == kind {
+            return Some(index as usize);
+        }
+    }
+}
+
+impl Studio {
+    /// Arrow-key clip move: one grid step (or one bar with Shift), landing on
+    /// the grid when snapping is on. Returns false when nothing is selected.
+    fn nudge_selected_clips(&mut self, direction: i64, by_bar: bool) -> bool {
+        if self.view != View::Arrangement || self.recorder.is_some() || self.midi_take.is_some() {
+            return false;
+        }
+        let Some(anchor) = self.selected_arrangement_clips()
+            .map(|(_, clip)| clip.start.ticks()).min() else { return false };
+        let step = if by_bar { self.bar_ticks() } else { self.arrange_grid_ticks() };
+        let target = if self.snap {
+            next_grid_tick(anchor, direction, step)
+        } else {
+            anchor.saturating_add(direction.signum() * step).max(0)
+        };
+        let delta = target - anchor;
+        if delta == 0 {
+            self.status = "Clip is already at the start of the timeline".into();
+            return true;
+        }
+        self.move_arrangement_selection(delta);
+        let beats = target as f64 / PPQ as f64;
+        self.status = format!("Moved clip to beat {:.2}", beats + 1.0);
+        true
+    }
+
+    /// Arrow up/down: move the selected clips to the nearest track of the
+    /// same kind. All clips move or none do.
+    fn move_selected_clips_vertically(&mut self, direction: i64) -> bool {
+        if self.view != View::Arrangement || self.recorder.is_some() || self.midi_take.is_some() {
+            return false;
+        }
+        let ids: Vec<u64> = self.selected_arrangement_clips().map(|(_, clip)| clip.id).collect();
+        if ids.is_empty() {
+            return false;
+        }
+        let mut moves = Vec::new();
+        for (index, track) in self.project.tracks.iter().enumerate() {
+            for clip in track.clips.iter().filter(|clip| ids.contains(&clip.id)) {
+                let Some(to) = adjacent_compatible_track(&self.project.tracks, index, direction)
+                    else {
+                        self.status = "No track of the same kind in that direction".into();
+                        return true;
+                    };
+                moves.push((clip.id, index, to));
+            }
+        }
+        for (clip_id, from, to) in moves {
+            let tracks = &mut self.project.tracks;
+            if let Some(position) = tracks[from].clips.iter().position(|clip| clip.id == clip_id) {
+                let clip = tracks[from].clips.remove(position);
+                tracks[to].clips.push(clip);
+                tracks[to].clips.sort_by_key(|clip| clip.start.ticks());
+            }
+        }
+        if let Some(track) = self.project.tracks.iter()
+            .find(|track| track.clips.iter().any(|clip| Some(clip.id) == self.selected_clip)) {
+            self.selected_track = Some(track.id);
+        }
+        self.dirty = true;
+        self.restart_for_edit();
+        true
+    }
+
+    fn arrange_grid_ticks(&self) -> i64 {
+        self.grid.ticks(self.bar_ticks())
+    }
+
+    fn apply_grid_choice(&mut self, choice: GridChoice) {
+        match choice {
+            GridChoice::Spacing(grid) => {
+                self.grid = grid;
+                self.snap = true;
+                self.status = format!("Grid {} • snap on", grid.label());
+            }
+            GridChoice::SnapOff => {
+                self.snap = false;
+                self.status = "Snap off • clips move freely".into();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod editing_tests {
     use super::*;
@@ -184,5 +393,117 @@ mod editing_tests {
                     "panel snapped back on a tab: dragged={dragged} now={top}");
             }
         }
+    }
+
+    #[test]
+    fn grid_offers_four_bars_to_a_thirty_second_and_follows_the_meter() {
+        let bar = 4 * PPQ;
+        let ticks: Vec<i64> = ARRANGE_GRIDS.iter().map(|g| g.ticks(bar)).collect();
+        assert_eq!(ticks, vec![16 * PPQ, 8 * PPQ, 4 * PPQ, 2 * PPQ, PPQ, PPQ / 2, PPQ / 4, PPQ / 8]);
+        assert!(ticks.windows(2).all(|w| w[0] > w[1]), "coarsest to finest");
+        // 6/8: a bar is three quarter notes.
+        assert_eq!(ArrangeGrid::Bar.ticks(3 * PPQ), 3 * PPQ);
+        assert_eq!(ArrangeGrid::FourBars.ticks(3 * PPQ), 12 * PPQ);
+        assert_eq!(ARRANGE_GRIDS.first().unwrap().label(), "4 bars");
+        assert_eq!(ARRANGE_GRIDS.last().unwrap().label(), "1/32");
+    }
+
+    #[test]
+    fn moves_land_on_the_grid_and_snap_off_is_free() {
+        let bar = 4 * PPQ;
+        assert_eq!(snap_to_grid(PPQ + 7, true, PPQ / 8), PPQ);
+        assert_eq!(snap_to_grid(3 * PPQ, true, bar), bar, "rounds to the nearest bar");
+        assert_eq!(snap_to_grid(PPQ + 7, false, bar), PPQ + 7);
+        // An off-grid clip at 1.1 beats dragged right by ~one bar lands on bar 2.
+        let anchor = PPQ + PPQ / 10;
+        assert_eq!(anchor + grid_move_delta(anchor, bar - 30, true, bar), bar);
+        assert_eq!(grid_move_delta(anchor, 13, false, bar), 13);
+        assert_eq!(anchor + grid_move_delta(anchor, -10 * bar, true, bar), 0, "never before zero");
+    }
+
+    #[test]
+    fn grid_menu_choices_set_spacing_and_toggle_snap() {
+        let creation = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut studio = Studio::new(&creation, None);
+        studio.apply_grid_choice(GridChoice::SnapOff);
+        assert!(!studio.snap);
+        studio.apply_grid_choice(GridChoice::Spacing(ArrangeGrid::TwoBars));
+        assert!(studio.snap);
+        assert_eq!(studio.arrange_grid_ticks(), 2 * studio.bar_ticks());
+    }
+
+    #[test]
+    fn keyboard_steps_land_on_the_next_grid_line() {
+        let q = PPQ;
+        assert_eq!(next_grid_tick(0, 1, q), q);
+        assert_eq!(next_grid_tick(q, 1, q), 2 * q);
+        assert_eq!(next_grid_tick(q + 10, 1, q), 2 * q, "off-grid goes to the next line");
+        assert_eq!(next_grid_tick(q + 10, -1, q), q, "and back to the previous line");
+        assert_eq!(next_grid_tick(2 * q, -1, q), q);
+        assert_eq!(next_grid_tick(0, -1, q), 0, "never before the start");
+    }
+
+    fn studio_with_clip() -> (Studio, u64) {
+        let creation = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut studio = Studio::new(&creation, None);
+        studio.view = View::Arrangement;
+        let (track, clip) = studio.project.tracks.iter()
+            .find_map(|track| track.clips.first().map(|clip| (track.id, clip.id))).unwrap();
+        studio.select_arrangement_clip(track, clip, false, false);
+        (studio, clip)
+    }
+
+    fn clip_start(studio: &Studio, id: u64) -> i64 {
+        studio.project.tracks.iter().flat_map(|t| &t.clips)
+            .find(|clip| clip.id == id).unwrap().start.ticks()
+    }
+
+    #[test]
+    fn arrow_keys_move_the_selected_clip_by_the_chosen_grid() {
+        let (mut studio, clip) = studio_with_clip();
+        let start = clip_start(&studio, clip);
+        studio.apply_grid_choice(GridChoice::Spacing(ArrangeGrid::Quarter));
+        assert!(studio.nudge_selected_clips(1, false));
+        assert_eq!(clip_start(&studio, clip), next_grid_tick(start, 1, PPQ));
+        let bar = studio.bar_ticks();
+        let before = clip_start(&studio, clip);
+        assert!(studio.nudge_selected_clips(1, true), "shift moves a bar");
+        assert_eq!(clip_start(&studio, clip), next_grid_tick(before, 1, bar));
+        studio.apply_grid_choice(GridChoice::Spacing(ArrangeGrid::ThirtySecond));
+        let before = clip_start(&studio, clip);
+        studio.nudge_selected_clips(-1, false);
+        assert_eq!(clip_start(&studio, clip), before - PPQ / 8);
+        // Snap off: exact step, no rounding to a line.
+        studio.project.tracks.iter_mut().flat_map(|t| &mut t.clips)
+            .find(|c| c.id == clip).unwrap().start = MusicalTime::from_ticks(PPQ + 3);
+        studio.apply_grid_choice(GridChoice::SnapOff);
+        studio.nudge_selected_clips(1, false);
+        assert_eq!(clip_start(&studio, clip), PPQ + 3 + PPQ / 8);
+        studio.clear_arrangement_selection();
+        assert!(!studio.nudge_selected_clips(1, false), "no selection: arrows seek instead");
+    }
+
+    #[test]
+    fn arrow_up_down_moves_clips_between_tracks_of_the_same_kind() {
+        let mut tracks = vec![
+            Track::new(1, "A1", TrackKind::Audio),
+            Track::new(2, "M1", TrackKind::Midi),
+            Track::new(3, "A2", TrackKind::Audio),
+            Track::new(4, "G", TrackKind::Group),
+        ];
+        assert_eq!(adjacent_compatible_track(&tracks, 0, 1), Some(2), "skips the MIDI track");
+        assert_eq!(adjacent_compatible_track(&tracks, 2, -1), Some(0));
+        assert_eq!(adjacent_compatible_track(&tracks, 2, 1), None);
+        assert_eq!(adjacent_compatible_track(&tracks, 1, -1), None);
+        tracks.push(Track::new(5, "M2", TrackKind::Midi));
+        assert_eq!(adjacent_compatible_track(&tracks, 1, 1), Some(4));
+
+        let (mut studio, clip) = studio_with_clip();
+        let from = studio.project.tracks.iter().position(|t| t.clips.iter().any(|c| c.id == clip))
+            .unwrap();
+        let expected = adjacent_compatible_track(&studio.project.tracks, from, 1);
+        studio.move_selected_clips_vertically(1);
+        let now = studio.project.tracks.iter().position(|t| t.clips.iter().any(|c| c.id == clip));
+        assert_eq!(now, Some(expected.unwrap_or(from)));
     }
 }

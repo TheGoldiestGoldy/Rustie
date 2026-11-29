@@ -201,6 +201,8 @@ pub struct Studio {
     status: String,
     zoom: f32,
     snap: bool,
+    /// Arrangement grid spacing used by snapping and keyboard moves.
+    grid: ArrangeGrid,
     clip_drag_preview: Option<(u64, f32)>,
     clip_drag_origin_x: Option<f32>,
     clip_resize_drag: Option<ClipTrimEdge>,
@@ -551,6 +553,7 @@ impl Studio {
             status: "Ready • Start with ▶ Play to hear the built-in MIDI demo".into(),
             zoom: 56.0,
             snap: true,
+            grid: ArrangeGrid::Sixteenth,
             clip_drag_preview: None,
             clip_drag_origin_x: None,
             clip_resize_drag: None,
@@ -1932,7 +1935,7 @@ impl Studio {
                 }
                 ui.separator();
                 ui.small("F3 Devices · Tab switches view · Help opens the guide")
-                    .on_hover_text("Space plays or stops. Shift+Tab switches the editor. Ctrl+C/V copies and pastes clips. S splits and Delete removes the selected clip. Q toggles snap. Arrow keys seek by bar. Ctrl+Z/Y undoes or redoes an edit.");
+                    .on_hover_text("Space plays or stops. Shift+Tab switches the editor. Ctrl+C/V copies and pastes clips. S splits and Delete removes the selected clip. Q toggles snap; right-click the timeline for grid spacing. Arrow keys move the selected clip on the grid (Shift: a bar; Up/Down: next track), or seek by bar with nothing selected. Ctrl+Z/Y undoes or redoes an edit.");
             });
         });
     }
@@ -1987,6 +1990,8 @@ impl eframe::App for Studio {
                 input.key_pressed(egui::Key::ArrowLeft),
                 input.key_pressed(egui::Key::ArrowRight),
                 input.key_pressed(egui::Key::L),
+                input.key_pressed(egui::Key::ArrowUp),
+                input.key_pressed(egui::Key::ArrowDown),
             )
         });
         if !ctx.wants_keyboard_input() {
@@ -2006,6 +2011,8 @@ impl eframe::App for Studio {
                 key_left,
                 key_right,
                 key_l,
+                key_up,
+                key_down,
             ) = keys;
             if command {
                 if key_c {
@@ -2051,7 +2058,14 @@ impl eframe::App for Studio {
                 if key_home {
                     self.seek_to_frame(0);
                 }
-                if key_left || key_right {
+                // Arrows move the selected clips on the grid; with no clip
+                // selected they keep seeking the playhead.
+                let moved_clip = if key_left || key_right {
+                    self.nudge_selected_clips(if key_left { -1 } else { 1 }, shift)
+                } else if key_up || key_down {
+                    self.move_selected_clips_vertically(if key_up { -1 } else { 1 })
+                } else { false };
+                if (key_left || key_right) && !moved_clip {
                     let beat_ticks = (self.bar_ticks() / 4).max(1);
                     let step = if shift { beat_ticks } else { self.bar_ticks() };
                     let current = self.tick_at_frame(self.playhead_frame);

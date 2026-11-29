@@ -534,9 +534,19 @@ impl Studio {
                 "{:02} TRK · {:02} CLP", self.project.tracks.len(), self.clip_count()
             )).font(eg_mono(10.0)).color(EG_ASH));
             ui.add_space(8.0);
-            if eg_key(ui, "arrangement-snap", Vec2::new(54.0, 22.0), "SNAP", self.snap,
-                EgKeyStyle::Toggle).on_hover_text("Sixteenth-note snapping (Q)").clicked() {
+            let snap_label = format!("SNAP {}", self.grid.label().to_uppercase());
+            let snap_key = eg_key(ui, "arrangement-snap",
+                Vec2::new(22.0 + snap_label.chars().count() as f32 * 7.0, 22.0), &snap_label,
+                self.snap, EgKeyStyle::Toggle)
+                .on_hover_text("Grid snapping (Q). Right-click for grid spacing, 4 bars to 1/32.");
+            if snap_key.clicked() {
                 self.snap = !self.snap;
+            }
+            let mut snap_choice = None;
+            let (grid_now, snap_now) = (self.grid, self.snap);
+            snap_key.context_menu(|ui| grid_menu(ui, grid_now, snap_now, &mut snap_choice));
+            if let Some(choice) = snap_choice {
+                self.apply_grid_choice(choice);
             }
             ui.add_space(4.0);
             let looping = self.project.arrangement_loop.is_some_and(|r| r.active());
@@ -598,6 +608,9 @@ impl Studio {
         let mut clip_action: Option<ClipAction> = None;
         let mut open_recording_for: Option<u64> = None;
         let mut arm_toggle: Option<u64> = None;
+        let mut grid_choice: Option<GridChoice> = None;
+        let (grid_now, snap_now) = (self.grid, self.snap);
+        let grid_now_ticks = self.arrange_grid_ticks();
         let primary = self.selected_clip;
         let selected_ids = &self.arrangement_selection;
         let is_clip_selected = |id| {
@@ -688,6 +701,21 @@ impl Studio {
                         painter.line_segment([Pos2::new(x, row_y), Pos2::new(x, row_y + row_h)],
                             Stroke::new(1.0_f32, if bar % 4 == 0 { EG_LINE2 } else { EG_LINE }));
                     }
+                    // Sub-bar snap grid: faint ticks at the chosen spacing,
+                    // only when they are far enough apart to read.
+                    let grid_px = grid_now_ticks as f32 / PPQ as f32 * zoom;
+                    if snap_now && grid_now_ticks < bar_ticks && grid_px >= 9.0 {
+                        let first = (first_bar as i64 * bar_ticks) / grid_now_ticks.max(1);
+                        let last = ((last_bar as i64 + 1) * bar_ticks) / grid_now_ticks.max(1);
+                        for step in first..=last {
+                            let tick = step * grid_now_ticks;
+                            if tick.rem_euclid(PPQ) == 0 { continue; }
+                            let x = canvas.left() + TRACK_HEADER_W + tick as f32 / PPQ as f32 * zoom;
+                            painter.line_segment(
+                                [Pos2::new(x, row_y + row_h - 5.0), Pos2::new(x, row_y + row_h - 1.0)],
+                                Stroke::new(1.0_f32, EG_LINE));
+                        }
+                    }
                     let head_rect = Rect::from_min_size(row_rect.min,
                         Vec2::new(TRACK_HEADER_W, row_h));
                     painter.rect_filled(head_rect, 0.0,
@@ -718,8 +746,10 @@ impl Studio {
                     let id = track.id;
                     let kind = track.kind;
                     let parent = track.group_id;
-                    lane_response.context_menu(|ui| track_context_menu(
-                        ui, id, kind, parent, &groups, &mut track_action));
+                    lane_response.context_menu(|ui| {
+                        track_context_menu(ui, id, kind, parent, &groups, &mut track_action);
+                        grid_menu(ui, grid_now, snap_now, &mut grid_choice);
+                    });
                     if lane_response.clicked() {
                         selected_track = Some(id);
                         if let Some(pos) = lane_response.interact_pointer_pos() {
@@ -1059,10 +1089,13 @@ impl Studio {
                         }
                         // The clip itself covers most of the lane. Give it
                         // the same track menu without swallowing left drags.
-                        response.context_menu(|ui| clip_context_menu(
-                            ui, ClipMenuTarget { track: id, clip: clip.id, kind,
-                                parent, can_split: true }, &groups,
-                            &mut track_action, &mut clip_action));
+                        response.context_menu(|ui| {
+                            clip_context_menu(
+                                ui, ClipMenuTarget { track: id, clip: clip.id, kind,
+                                    parent, can_split: true }, &groups,
+                                &mut track_action, &mut clip_action);
+                            grid_menu(ui, grid_now, snap_now, &mut grid_choice);
+                        });
                     }
                     if let Some(take) = active_take {
                         let pixels_per_frame = self.zoom / (seconds_per_beat * f64::from(self.sample_rate)) as f32;
@@ -1145,8 +1178,10 @@ impl Studio {
                         canvas.bottom(), self.playing, reduce_motion);
                 }
 
-                canvas_response.context_menu(|ui| empty_track_context_menu(
-                    ui, &mut track_action));
+                canvas_response.context_menu(|ui| {
+                    empty_track_context_menu(ui, &mut track_action);
+                    grid_menu(ui, grid_now, snap_now, &mut grid_choice);
+                });
                 ui.set_clip_rect(viewport_clip);
                 let ruler_painter = ui.painter_at(ruler_band);
                 ruler_painter.rect_filled(ruler_band, 0.0, EG_CARBON);
@@ -1196,7 +1231,9 @@ impl Studio {
                         pos.x, canvas.left(), self.zoom, tempo_map, self.sample_rate,
                     ));
                 }
-                let beat_grid = if self.snap { 1.0 } else { 0.25 };
+                let beat_grid = if snap_now {
+                    grid_now_ticks as f32 / PPQ as f32
+                } else { 0.25 / 8.0 };
                 let (next_loop, finished) = loop_bracket_ui(ui, &ruler_painter,
                     self.project.arrangement_loop, ruler_rect, lanes_left, self.zoom,
                     beat_grid, &mut self.loop_drag);
@@ -1220,6 +1257,9 @@ impl Studio {
         } else if clicked_empty_lane {
             self.clear_arrangement_selection();
         }
+        if let Some(choice) = grid_choice {
+            self.apply_grid_choice(choice);
+        }
         if arm_toggle.is_some() && (self.recorder.is_some() || self.midi_take.is_some()) {
             self.status = "Stop the current take before changing the armed track".into();
         } else if let Some(track) = arm_toggle {
@@ -1239,7 +1279,7 @@ impl Studio {
         if !changed_tracks.is_empty() { self.volume_changed(changed_tracks[0]); }
         if let Some((id, edge, delta)) = drop_trim {
             let raw_ticks = (delta / self.zoom * PPQ as f32).round() as i64;
-            let tick_delta = snapped_tick_delta(raw_ticks, self.snap, PPQ / 4);
+            let tick_delta = snapped_tick_delta(raw_ticks, self.snap, self.arrange_grid_ticks());
             self.apply_clip_trim(id, edge, tick_delta);
         }
         if let Some((id, delta)) = drop_move

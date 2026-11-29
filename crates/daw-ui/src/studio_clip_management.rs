@@ -523,7 +523,7 @@ impl Studio {
             return;
         }
         let raw_tick = self.tick_at_frame(self.playhead_frame);
-        let paste_tick = snapped_absolute_tick(raw_tick, self.snap, PPQ / 4).max(0);
+        let paste_tick = snapped_absolute_tick(raw_tick, self.snap, self.arrange_grid_ticks()).max(0);
         let first_tick = clips.iter().map(|(_, clip)| clip.start.ticks()).min().unwrap_or(0);
         self.insert_clip_copies(clips, paste_tick.saturating_sub(first_tick), false);
     }
@@ -704,14 +704,15 @@ impl Studio {
 
     fn arrangement_move_delta(&self, pixels: f32) -> i64 {
         let raw_ticks = (pixels / self.zoom * PPQ as f32).round() as i64;
-        let ticks = snapped_tick_delta(raw_ticks, self.snap, PPQ / 4);
         let mut earliest = i64::MAX;
         let mut latest = 0;
         for (_, clip) in self.selected_arrangement_clips() {
             earliest = earliest.min(clip.start.ticks());
             latest = latest.max(clip.start.ticks().saturating_add(clip.duration.ticks()));
         }
-        if earliest == i64::MAX { 0 } else { ticks.clamp(-earliest, i64::MAX - latest) }
+        if earliest == i64::MAX { return 0; }
+        let ticks = grid_move_delta(earliest, raw_ticks, self.snap, self.arrange_grid_ticks());
+        ticks.clamp(-earliest, i64::MAX - latest)
     }
 
     fn copy_into_session(&mut self, track: u64, clip: Clip) {
