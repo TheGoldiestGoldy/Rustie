@@ -103,6 +103,9 @@ pub struct Studio {
     driver: Option<AudioDriver>,
     parked_driver: Option<ParkedDriver>,
     master_meter: EgMeter,
+    /// Per-track meters fed by engine node peaks.
+    track_meters: HashMap<u64, EgMeter>,
+    meters_need_repaint: bool,
     scope_history: std::collections::VecDeque<f32>,
     output_warm_attempted: bool,
     backend: Backend,
@@ -467,6 +470,8 @@ impl Studio {
             driver: None,
             parked_driver: None,
             master_meter: EgMeter::default(),
+            track_meters: HashMap::new(),
+            meters_need_repaint: false,
             scope_history: std::collections::VecDeque::with_capacity(128),
             output_warm_attempted: false,
             // Desktop PulseAudio usually owns the physical audio interface;
@@ -1878,6 +1883,11 @@ impl eframe::App for Studio {
             self.warm_output_once();
         }
         self.collect_retired_graphs();
+        self.meters_need_repaint = false;
+        self.update_track_meters(ctx.input(|input| input.stable_dt).min(0.1));
+        if self.meters_need_repaint {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
         let shortcuts = ctx.input(|input| {
             (
                 input.key_pressed(egui::Key::Space),
@@ -2299,6 +2309,7 @@ include!("studio_export.rs");
 include!("studio_instruments.rs");
 include!("studio_lnf1.rs");
 include!("studio_output.rs");
+include!("studio_meters.rs");
 
 #[cfg(test)]
 mod sample_rate_selection_tests {

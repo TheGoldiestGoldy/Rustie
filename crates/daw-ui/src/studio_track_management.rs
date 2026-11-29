@@ -254,22 +254,21 @@ impl Studio {
 
     fn mixer_editor(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("MIXER")
-                .size(12.0).strong().color(ACCENT));
-            ui.separator();
-            ui.label(egui::RichText::new("CH. STRIPS  /  AUDIO ROUTING")
-                .size(10.0).color(STUDIO_DIM));
-            ui.separator();
-            if ui.small_button("＋ MIDI").clicked() { self.add_midi_track(); }
-            if ui.small_button("＋ AUDIO").clicked() { self.add_audio_track(); }
-            if ui.small_button("＋ GROUP").clicked() {
+            ui.label(egui::RichText::new("MIXER").font(eg_display(14.0)).color(EG_BONE));
+            ui.label(egui::RichText::new("M · STRIPS / ROUTING").font(eg_mono(9.0)).color(EG_EMBER));
+            ui.add_space(10.0);
+            if ui.small_button("+ MIDI").clicked() { self.add_midi_track(); }
+            if ui.small_button("+ AUDIO").clicked() { self.add_audio_track(); }
+            if ui.small_button("+ GROUP").clicked() {
                 self.apply_track_action(TrackAction::NewGroup(None));
             }
         });
-        ui.separator();
+        ui.add_space(4.0);
 
         let mut changed = false;
         let mut select = None;
+        let meters = self.track_meters.clone();
+        let master_meter = self.master_meter;
         let mut action = None;
         let groups = self.project.tracks.iter()
             .filter(|t| t.kind == TrackKind::Group)
@@ -281,7 +280,7 @@ impl Studio {
         });
         let peak = self.driver.as_ref().map_or(0.0, |d| f32::from_bits(
             d.telemetry().current_peak_bits.load(Ordering::Relaxed)
-        )).clamp(0.0, 1.0);
+        ));
         let fader_height = (ui.available_height() - 150.0).clamp(92.0, 218.0);
         // A console has tall, separate channel strips. In a narrow window,
         // the strips scroll horizontally *without* squeezing their contents.
@@ -293,20 +292,19 @@ impl Studio {
             .show(ui, |ui| {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 7.0;
-                    for track in &mut self.project.tracks {
+                    for (index, track) in self.project.tracks.iter_mut().enumerate() {
                         let is_group = track.kind == TrackKind::Group;
                         let kind = track.kind;
                         let id = track.id;
                         let group_id = track.group_id;
-                        let color = if is_group { CLIP_PURPLE }
-                            else if kind == TrackKind::Midi { ACCENT }
-                            else { CLIP_PINK };
+                        let color = eg_track_color(kind, index);
+                        let meter = meters.get(&id).copied().unwrap_or_default();
                         egui::Frame::new()
-                            .fill(if selected == Some(id) { ACCENT_TINT } else { INK_2 })
+                            .fill(if selected == Some(id) { EG_EMBER_LO } else { EG_CARBON })
                             .stroke(Stroke::new(1.0_f32, if selected == Some(id) {
-                                ACCENT_DARK
-                            } else { STUDIO_BORDER }))
-                            .corner_radius(7)
+                                EG_EMBER
+                            } else { EG_LINE }))
+                            .corner_radius(3)
                             .inner_margin(egui::Margin::symmetric(9, 10))
                             .show(ui, |ui| {
                                 ui.set_width(117.0);
@@ -314,24 +312,25 @@ impl Studio {
                                     let (tab, _) = ui.allocate_exact_size(
                                         Vec2::new(114.0, 3.0), Sense::hover());
                                     ui.painter().rect_filled(tab, 1.0, color);
-                                    let label = if is_group {
-                                        format!("▣ {}", track.name)
-                                    } else if group_id.is_some() {
-                                        format!("↳ {}", track.name)
+                                    ui.label(egui::RichText::new(format!("{:02}", index + 1))
+                                        .font(eg_mono(10.0))
+                                        .color(if selected == Some(id) { EG_EMBER } else { EG_ASH }));
+                                    let label = if group_id.is_some() {
+                                        format!("· {}", track.name)
                                     } else { track.name.clone() };
                                     let short = if label.chars().count() > 14 {
                                         format!("{}…", label.chars().take(13).collect::<String>())
                                     } else { label.clone() };
                                     let name = ui.add_sized([115.0, 28.0],
                                         egui::Button::new(egui::RichText::new(short)
-                                            .size(11.0).color(OFFWHITE))
-                                            .fill(INK_3)).on_hover_text(&label);
+                                            .font(eg_ui(11.5)).color(EG_BONE))
+                                            .fill(EG_GRAPHITE)).on_hover_text(&label);
                                     if name.clicked() { select = Some(id); }
                                     name.context_menu(|ui| track_context_menu(
                                         ui, id, kind, group_id, &groups, &mut action));
                                     ui.label(egui::RichText::new(if is_group { "GROUP BUS" }
                                         else if kind == TrackKind::Midi { "INSTRUMENT" }
-                                        else { "AUDIO" }).color(STUDIO_DIM).size(9.0));
+                                        else { "AUDIO" }).font(eg_mono(8.5)).color(EG_ASH));
                                     if kind == TrackKind::Audio {
                                         let (meter_rect, _) = ui.allocate_exact_size(Vec2::new(109.0, 20.0), Sense::hover());
                                         let elapsed = recording.as_ref().filter(|(track, _)| *track == id)
@@ -340,16 +339,14 @@ impl Studio {
                                     }
                                     ui.add_space(5.0);
                                     ui.horizontal(|ui| {
-                                        if ui.add_sized([49.0, 24.0],
-                                            egui::Button::new("M")
-                                                .fill(if track.muted { SUNSET } else { INK_3 }))
+                                        if eg_key(ui, ("mixer-mute", id), Vec2::new(49.0, 24.0), "M",
+                                            track.muted, EgKeyStyle::Toggle)
                                             .on_hover_text("Mute channel").clicked() {
                                             track.muted = !track.muted;
                                             changed = true;
                                         }
-                                        if ui.add_sized([49.0, 24.0],
-                                            egui::Button::new("S")
-                                                .fill(if track.solo { TEAL } else { INK_3 }))
+                                        if eg_key(ui, ("mixer-solo", id), Vec2::new(49.0, 24.0), "S",
+                                            track.solo, EgKeyStyle::Toggle)
                                             .on_hover_text("Solo channel").clicked() {
                                             track.solo = !track.solo;
                                             changed = true;
@@ -357,84 +354,70 @@ impl Studio {
                                     });
                                     ui.add_space(7.0);
                                     ui.label(egui::RichText::new("LEVEL")
-                                        .size(9.0).color(STUDIO_DIM));
+                                        .font(eg_mono(8.5)).color(EG_ASH));
                                     ui.horizontal(|ui| {
-                                        ui.add_space(39.0);
+                                        ui.add_space(30.0);
                                         if ui.add_sized([34.0, fader_height],
                                             egui::Slider::new(&mut track.volume, 0.0..=1.5)
                                                 .vertical().show_value(false).trailing_fill(true))
                                             .on_hover_text("Channel level (0–150%)").changed() {
                                             changed = true;
                                         }
+                                        ui.add_space(4.0);
+                                        let (meter_rect, meter_response) = ui.allocate_exact_size(
+                                            Vec2::new(8.0, fader_height), Sense::hover());
+                                        eg_segment_meter(ui.painter(), meter_rect, meter, 24, true);
+                                        meter_response.on_hover_text(
+                                            "Live post-fader level of this channel from the engine");
                                     });
                                     ui.label(egui::RichText::new(format!("{:.0}%", track.volume * 100.0))
-                                        .monospace().size(11.0).color(OFFWHITE));
+                                        .font(eg_mono(11.0)).color(EG_BONE));
                                     ui.add_space(5.0);
-                                    ui.label(egui::RichText::new("PAN")
-                                        .size(9.0).color(STUDIO_DIM));
-                                    if ui.add_sized([109.0, 18.0],
-                                        egui::Slider::new(&mut track.pan, -1.0..=1.0)
-                                            .show_value(false)).changed() {
-                                        changed = true;
-                                    }
-                                    let pan_text = if track.pan.abs() < 0.02 {
-                                        "CENTER".to_string()
-                                    } else if track.pan < 0.0 {
-                                        format!("L {:.0}", track.pan.abs() * 100.0)
-                                    } else { format!("R {:.0}", track.pan * 100.0) };
-                                    ui.label(egui::RichText::new(pan_text)
-                                        .monospace().size(10.0).color(OFFWHITE));
+                                    changed |= eg_device_knob(ui, ("mixer-pan", id), "PAN",
+                                        &mut track.pan, -1.0..=1.0, 0.0,
+                                        |pan| if pan.abs() < 0.02 { "C".to_string() }
+                                            else if pan < 0.0 { format!("L{:.0}", pan.abs() * 100.0) }
+                                            else { format!("R{:.0}", pan * 100.0) },
+                                        "Pan. Double-click centres.");
                                     ui.add_space(3.0);
                                     ui.label(egui::RichText::new(if group_id.is_some() {
-                                        "↳ GROUP"
+                                        "→ GROUP"
                                     } else if is_group { "BUS → MASTER" }
-                                    else { "→ MASTER" }).size(9.0).color(STUDIO_DIM));
+                                    else { "→ MASTER" }).font(eg_mono(8.5)).color(EG_SMOKE));
                                 });
                             });
                     }
                     egui::Frame::new()
-                        .fill(INK_3)
-                        .stroke(Stroke::new(1.0_f32, ACCENT_DARK))
-                        .corner_radius(7)
+                        .fill(EG_CARBON)
+                        .stroke(Stroke::new(1.0_f32, EG_LINE2))
+                        .corner_radius(3)
                         .inner_margin(egui::Margin::symmetric(10, 10))
                         .show(ui, |ui| {
                             ui.set_width(117.0);
                             ui.vertical_centered(|ui| {
                                 let (tab, _) = ui.allocate_exact_size(
                                     Vec2::new(114.0, 3.0), Sense::hover());
-                                ui.painter().rect_filled(tab, 1.0, ACCENT);
+                                ui.painter().rect_filled(tab, 0.0, EG_EMBER);
                                 ui.add_space(6.0);
                                 ui.label(egui::RichText::new("MASTER")
-                                    .size(13.0).strong().color(OFFWHITE));
+                                    .font(eg_display(14.0)).color(EG_BONE));
                                 ui.label(egui::RichText::new("STEREO OUT")
-                                    .size(9.0).color(STUDIO_DIM));
+                                    .font(eg_mono(8.5)).color(EG_ASH));
                                 ui.add_space(48.0);
                                 ui.label(egui::RichText::new("PEAK")
-                                    .size(9.0).color(STUDIO_DIM));
+                                    .font(eg_mono(8.5)).color(EG_ASH));
                                 let meter_height = fader_height + 14.0;
                                 let (r, resp) = ui.allocate_exact_size(
-                                    Vec2::new(30.0, meter_height), Sense::hover());
-                                let painter = ui.painter();
-                                painter.rect_filled(r, 3.0, INK_0);
-                                let filled = Rect::from_min_max(
-                                    Pos2::new(r.left() + 5.0,
-                                        r.bottom() - 5.0 - (r.height() - 10.0) * peak),
-                                    Pos2::new(r.right() - 5.0, r.bottom() - 5.0));
-                                painter.rect_filled(filled, 2.0,
-                                    if peak > 0.88 { SUNSET } else { ACCENT });
-                                for i in 1..=4 {
-                                    let y = r.top() + i as f32 * r.height() / 5.0;
-                                    painter.line_segment([
-                                        Pos2::new(r.left() - 5.0, y),
-                                        Pos2::new(r.right() + 5.0, y),
-                                    ], Stroke::new(0.7_f32, STUDIO_BORDER));
-                                }
+                                    Vec2::new(18.0, meter_height), Sense::hover());
+                                eg_segment_meter(ui.painter(), r, master_meter, 32, true);
                                 resp.on_hover_text("Live master output peak, not a simulated meter");
-                                ui.label(egui::RichText::new(format!("{:.1}%", peak * 100.0))
-                                    .monospace().size(11.0).color(OFFWHITE));
+                                ui.label(egui::RichText::new(if peak > 0.0 {
+                                    format!("{:.1} dB", 20.0 * peak.log10())
+                                } else { "-INF".to_string() })
+                                    .font(eg_mono(11.0)).color(EG_BONE));
                                 ui.add_space(16.0);
-                                ui.label(egui::RichText::new("No master FX")
-                                    .size(9.0).color(STUDIO_DIM));
+                                ui.label(egui::RichText::new("NO MASTER FX")
+                                    .font(eg_mono(8.5)).color(EG_SMOKE));
                             });
                         });
                 });

@@ -7,10 +7,6 @@ const TRACK_ROW_H: f32 = 78.0;
 const AUDIO_TRACK_ROW_H: f32 = 98.0;
 const BG_CANVAS: Color32 = INK_0;
 const BG_HEADER: Color32 = INK_2;
-const GRID_FAINT: Color32 = Color32::from_rgb(29, 30, 36);
-const TEAL: Color32 = ACCENT;
-const MIDI_GREEN: Color32 = Color32::from_rgb(91, 45, 30);
-const OFFWHITE: Color32 = STUDIO_TEXT;
 const SUNSET: Color32 = ACCENT_BRIGHT;
 const RECORDING_RED: Color32 = Color32::from_rgb(255, 132, 121);
 const RECORDING_FILL: Color32 = Color32::from_rgb(74, 28, 31);
@@ -607,6 +603,7 @@ impl Studio {
             }
         });
         let plain_click = self.arrangement_plain_press;
+        let meters = self.track_meters.clone();
 
         egui::ScrollArea::both()
             .id_salt("slate_arrangement_surface")
@@ -843,6 +840,12 @@ impl Studio {
                             format!("L{:.0}", track.pan.abs() * 100.0)
                         } else { format!("R{:.0}", track.pan * 100.0) },
                         eg_mono(10.0), EG_BONE);
+                    // Real post-fader level of this track's graph nodes.
+                    let meter_rect = Rect::from_min_max(
+                        Pos2::new(head_rect.right() - 10.0, row_y + 36.0),
+                        Pos2::new(head_rect.right() - 6.0, row_y + row_h - 8.0));
+                    eg_segment_meter(&painter, meter_rect,
+                        meters.get(&track.id).copied().unwrap_or_default(), 12, true);
                     let active_take = take.as_ref().filter(|take| take.track_id == track.id);
                     if track.kind == TrackKind::Audio {
                         let meter_rect = Rect::from_min_size(row_rect.min + Vec2::new(12.0, 77.0),

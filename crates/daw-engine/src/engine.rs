@@ -90,6 +90,45 @@ pub struct ScheduledCommand {
     pub command: EngineCommand,
 }
 
+/// Per-node post-fader peaks for UI meters, one packed slot per graph node:
+/// `(node id << 32) | f32 peak bits`. Written once per callback block.
+pub struct NodePeaks(Box<[AtomicU64]>);
+
+impl NodePeaks {
+    /// Graphs with more nodes than this meter only the first ones.
+    pub const CAPACITY: usize = 512;
+    pub const EMPTY: u64 = u64::MAX;
+
+    pub fn slots(&self) -> &[AtomicU64] {
+        &self.0
+    }
+
+    /// Peak of one node in the latest published block, if it is metered.
+    pub fn peak_of(&self, node_id: u32) -> Option<f32> {
+        self.iter()
+            .find(|(id, _)| *id == node_id)
+            .map(|(_, peak)| peak)
+    }
+
+    /// Every metered node and its latest block peak.
+    pub fn iter(&self) -> impl Iterator<Item = (u32, f32)> + '_ {
+        self.0.iter().filter_map(|slot| {
+            let value = slot.load(Ordering::Relaxed);
+            (value != Self::EMPTY).then(|| ((value >> 32) as u32, f32::from_bits(value as u32)))
+        })
+    }
+}
+
+impl Default for NodePeaks {
+    fn default() -> Self {
+        Self(
+            (0..Self::CAPACITY)
+                .map(|_| AtomicU64::new(Self::EMPTY))
+                .collect(),
+        )
+    }
+}
+
 #[derive(Default)]
 pub struct EngineTelemetry {
     /// Snapshot, updated once per audio callback rather than every sample.
@@ -109,6 +148,8 @@ pub struct EngineTelemetry {
     pub predicted_playback_delay_us: AtomicU64,
     /// Replacement graphs adopted by the callback since the stream opened.
     pub graph_swaps: AtomicU64,
+    /// Per-node peaks of the latest callback block, for track meters.
+    pub node_peaks: NodePeaks,
 }
 
 pub struct Controller {
@@ -595,6 +636,7 @@ impl RenderEngine {
         self.telemetry
             .current_peak_bits
             .store(peak.to_bits(), Ordering::Relaxed);
+        self.graph.publish_node_peaks(&self.telemetry.node_peaks);
         self.telemetry
             .rendered_frames
             .store(self.engine_frame, Ordering::Relaxed);
@@ -1009,6 +1051,60 @@ mod graph_swap_tests {
         let mut builder = GraphBuilder::new(48_000);
         builder.add_node(NodeSpec::master(99));
         builder.build().unwrap()
+    }
+
+    #[test]
+    fn node_peaks_report_each_node_per_block_and_reset() {
+        let mut builder = GraphBuilder::new(48_000);
+        let mut quiet = NodeSpec::audio(
+            2,
+            Source::Tone {
+                frequency_hz: 440.0,
+                phase: 0.0,
+            },
+        );
+        quiet.gain = 0.0;
+        builder
+            .add_node(NodeSpec::audio(
+                1,
+                Source::Tone {
+                    frequency_hz: 440.0,
+                    phase: 0.0,
+                },
+            ))
+            .add_node(quiet)
+            .add_node(NodeSpec::master(99));
+        builder.route(1, 99, 1.0);
+        builder.route(2, 99, 1.0);
+        let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+        let mut block = [0.0_f32; 512];
+        engine.process_interleaved(&mut block, 2);
+        let peaks = &controller.telemetry().node_peaks;
+        assert_eq!(peaks.peak_of(1), Some(0.0), "stopped transport is silent");
+        assert_eq!(peaks.peak_of(42), None, "unknown nodes are not metered");
+
+        controller.immediate(EngineCommand::Play).unwrap();
+        engine.process_interleaved(&mut block, 2);
+        let peaks = &controller.telemetry().node_peaks;
+        let tone = peaks.peak_of(1).unwrap();
+        assert!(tone > 0.05, "tone node should meter, got {tone}");
+        assert_eq!(
+            peaks.peak_of(2),
+            Some(0.0),
+            "a node at zero gain meters silence"
+        );
+        let master = peaks.peak_of(99).unwrap();
+        assert!((master - tone).abs() < 1e-6, "master carries the tone");
+        assert_eq!(peaks.iter().count(), 3);
+
+        controller.immediate(EngineCommand::Stop).unwrap();
+        engine.process_interleaved(&mut block, 2);
+        engine.process_interleaved(&mut block, 2);
+        assert_eq!(
+            controller.telemetry().node_peaks.peak_of(1),
+            Some(0.0),
+            "peaks reset every block"
+        );
     }
 
     #[test]

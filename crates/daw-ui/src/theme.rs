@@ -12,9 +12,6 @@ const ACCENT: Color32 = EG_EMBER;
 const ACCENT_BRIGHT: Color32 = EG_EMBER_HI;
 const ACCENT_DARK: Color32 = Color32::from_rgb(90, 34, 14);
 const ACCENT_TINT: Color32 = EG_EMBER_LO;
-/// Former purple/pink clip contrast colours, now warm amber and bone tints.
-const CLIP_PURPLE: Color32 = Color32::from_rgb(66, 46, 8);
-const CLIP_PINK: Color32 = Color32::from_rgb(48, 46, 42);
 
 fn install_midnight_ember_theme(ctx: &egui::Context) {
     install_ember_grid_fonts(ctx);
