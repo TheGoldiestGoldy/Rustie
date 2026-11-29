@@ -99,7 +99,7 @@ impl Studio {
         self.midi_overflow = Arc::default();
         self.midi_name = None;
         if !self.playing {
-            self.driver = None;
+            self.park_driver();
         }
         self.status = "MIDI input disconnected".into();
     }
@@ -144,7 +144,7 @@ impl Studio {
         if self.midi_connection.is_none() || self.playing {
             return;
         }
-        self.driver = None;
+        self.park_driver();
         self.start_monitor_driver();
     }
 

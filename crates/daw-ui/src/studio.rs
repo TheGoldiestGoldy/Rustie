@@ -101,6 +101,8 @@ pub struct Studio {
     autosave_job: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
     media: HashMap<PathBuf, PreparedAudio>,
     driver: Option<AudioDriver>,
+    parked_driver: Option<ParkedDriver>,
+    output_warm_attempted: bool,
     backend: Backend,
     show_devices: bool,
     device_tab: DeviceTab,
@@ -461,6 +463,8 @@ impl Studio {
             project,
             media: HashMap::new(),
             driver: None,
+            parked_driver: None,
+            output_warm_attempted: false,
             // Desktop PulseAudio usually owns the physical audio interface;
             // direct ALSA often opens a discovered but busy device.
             backend: Backend::PulseAudio,
@@ -1279,7 +1283,7 @@ impl Studio {
     fn start_playback_with_sources(&mut self, select_first_scene: bool) {
         self.playback_view = self.view;
         self.midi_reset_routing();
-        self.driver = None;
+        self.park_driver();
         // USB interfaces can share a hardware clock with an already-open
         // microphone. If the input was switched between 44.1/48 kHz while
         // Rusty was open, recompile and resample all cached media at the new
@@ -1316,9 +1320,8 @@ impl Studio {
             backend_preference: self.backend,
             ..DriverConfig::default()
         };
-        let Some(mut driver) =
-            self.apply_error(AudioDriver::start(graph, &config).map_err(|e| e.to_string()))
-        else {
+        let acquired = self.acquire_driver(graph, &config);
+        let Some(mut driver) = self.apply_error(acquired) else {
             self.playing = false;
             return;
         };
@@ -1361,7 +1364,7 @@ impl Studio {
         if self.recorder.is_some() {
             self.finish_recording();
         }
-        self.driver = None;
+        self.park_driver();
         self.midi_reset_routing();
         self.playing = false;
         self.events.clear();
@@ -1377,7 +1380,7 @@ impl Studio {
     fn stop_playback(&mut self) {
         let finishing_audio_take = self.recorder.is_some();
         self.finish_midi_take();
-        self.driver = None;
+        self.park_driver();
         self.midi_reset_routing();
         self.playing = false;
         if self.recorder.is_some() {
@@ -1404,7 +1407,7 @@ impl Studio {
         if self.playing {
             let visible = self.view;
             self.view = self.playback_view;
-            self.driver = None;
+            self.park_driver();
             self.playing = false;
             self.start_playback_with_sources(false);
             self.view = visible;
@@ -1867,6 +1870,10 @@ impl Studio {
 
 impl eframe::App for Studio {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if cfg!(not(test)) {
+            self.warm_output_once();
+        }
+        self.collect_retired_graphs();
         let shortcuts = ctx.input(|input| {
             (
                 input.key_pressed(egui::Key::Space),
@@ -2047,7 +2054,8 @@ impl eframe::App for Studio {
             && !ctx.input(|i| i.pointer.any_down())
         {
             self.soundfont_rebuild_pending = false;
-            if !self.playing && self.driver.take().is_some() {
+            if !self.playing && self.driver.is_some() {
+                self.park_driver();
                 self.start_monitor_driver();
             } else {
                 self.restart_for_edit();
@@ -2098,7 +2106,7 @@ impl eframe::App for Studio {
                 // The playback clock is part of the take alignment contract.
                 // A dead output stream cannot support a valid continuing take:
                 // stop capture promptly and preserve the already written WAV.
-                self.driver = None;
+                self.drop_all_drivers();
                 self.playing = false;
                 self.finish_recording();
                 let writer_error = self.error.take();
@@ -2117,7 +2125,7 @@ impl eframe::App for Studio {
                     self.status = "Audio clock changed: rebuilding graph at new rate".into();
                     self.restart_for_edit();
                 } else {
-                    self.driver = None;
+                    self.drop_all_drivers();
                     self.playing = false;
                     self.error = Some(format!(
                         "Playback stream stalled at {} Hz. Check the interface clock and PulseAudio output. The project was not modified.",
@@ -2283,6 +2291,7 @@ include!("studio_live_plugins.rs");
 include!("studio_export.rs");
 include!("studio_instruments.rs");
 include!("studio_lnf1.rs");
+include!("studio_output.rs");
 
 #[cfg(test)]
 mod sample_rate_selection_tests {

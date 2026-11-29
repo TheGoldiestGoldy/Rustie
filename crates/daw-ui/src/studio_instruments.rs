@@ -244,9 +244,8 @@ impl Studio {
             backend_preference: self.backend,
             ..DriverConfig::default()
         };
-        let Some(mut driver) =
-            self.apply_error(AudioDriver::start(graph, &config).map_err(|e| e.to_string()))
-        else {
+        let acquired = self.acquire_driver(graph, &config);
+        let Some(mut driver) = self.apply_error(acquired) else {
             return;
         };
         if driver

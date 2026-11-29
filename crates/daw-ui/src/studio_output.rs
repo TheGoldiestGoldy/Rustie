@@ -1,0 +1,114 @@
+// Warm output stream. Opening a PulseAudio playback stream costs up to ~2 s
+// before the server starts pulling audio (measured on 2026-11-29 with both the
+// native PulseAudio and ALSA-pulse paths, at 64/128/512 frames). Rusty used to
+// open a new stream on every Play, so every Play waited that long. Instead,
+// Stop/Pause park the open stream, and Play hands it a freshly compiled graph
+// through the engine's lock-free graph swap. A silent stream is also opened at
+// startup so the first Play is fast too.
+
+/// An open output stream kept running silently between plays.
+struct ParkedDriver {
+    driver: AudioDriver,
+    backend: Backend,
+    parked_at: Instant,
+    callbacks_at_park: u64,
+}
+
+impl Studio {
+    /// Stop the transport but keep the device stream open for the next Play.
+    fn park_driver(&mut self) {
+        let Some(mut driver) = self.driver.take() else {
+            return;
+        };
+        let controller = driver.controller();
+        let _ = controller.immediate(EngineCommand::Stop);
+        let _ = controller.immediate(EngineCommand::SetMonitoring(false));
+        controller.collect_retired();
+        let callbacks_at_park = driver.telemetry().callbacks.load(Ordering::Relaxed);
+        self.parked_driver = Some(ParkedDriver {
+            driver,
+            backend: self.backend,
+            parked_at: Instant::now(),
+            callbacks_at_park,
+        });
+    }
+
+    /// Forget every open stream, e.g. after a stall or a device change.
+    fn drop_all_drivers(&mut self) {
+        self.driver = None;
+        self.parked_driver = None;
+    }
+
+    /// Reuse the parked stream when it is alive and matches; otherwise open a
+    /// new one. The returned driver plays `graph`, stopped, ready for Seek/Play.
+    fn acquire_driver(
+        &mut self,
+        graph: daw_engine::AudioGraph,
+        config: &DriverConfig,
+    ) -> Result<AudioDriver, String> {
+        let mut graph: daw_engine::AudioGraph = graph;
+        if let Some(parked) = self.parked_driver.take() {
+            let callbacks = parked.driver.telemetry().callbacks.load(Ordering::Relaxed);
+            let alive = callbacks > parked.callbacks_at_park
+                || parked.parked_at.elapsed() < Duration::from_millis(250);
+            if alive
+                && parked.backend == config.backend_preference
+                && parked.driver.info().sample_rate == config.sample_rate
+            {
+                let mut driver = parked.driver;
+                match driver.replace_graph(graph) {
+                    Ok(()) => return Ok(driver),
+                    Err(returned) => graph = *returned,
+                }
+            }
+        }
+        AudioDriver::start(graph, config).map_err(|error| error.to_string())
+    }
+
+    /// Open a silent stream once at startup so the first Play reuses it.
+    fn warm_output_once(&mut self) {
+        if self.output_warm_attempted {
+            return;
+        }
+        self.output_warm_attempted = true;
+        if self.driver.is_some() || self.parked_driver.is_some() || self.recorder.is_some() {
+            return;
+        }
+        if self.backend == Backend::PulseAudio {
+            let rate = Self::negotiate_sample_rate();
+            if rate != self.sample_rate {
+                self.sample_rate = rate;
+                self.media.clear();
+            }
+        }
+        let mut builder = GraphBuilder::new(self.sample_rate);
+        builder.add_node(NodeSpec::master(MASTER_ID));
+        let Ok(graph) = builder.build() else {
+            return;
+        };
+        let config = DriverConfig {
+            sample_rate: self.sample_rate,
+            backend_preference: self.backend,
+            ..DriverConfig::default()
+        };
+        // Best effort: if no device is available the first Play reports it.
+        if let Ok(driver) = AudioDriver::start(graph, &config) {
+            self.parked_driver = Some(ParkedDriver {
+                driver,
+                backend: self.backend,
+                parked_at: Instant::now(),
+                callbacks_at_park: 0,
+            });
+        }
+    }
+
+    /// Free graphs the audio callback has swapped out. Called every frame.
+    fn collect_retired_graphs(&mut self) {
+        if let Some(driver) = self.driver.as_mut() {
+            driver.controller().collect_retired();
+        }
+        if let Some(parked) = self.parked_driver.as_mut() {
+            parked.driver.controller().collect_retired();
+        }
+    }
+}

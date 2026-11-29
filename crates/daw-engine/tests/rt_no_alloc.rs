@@ -484,3 +484,36 @@ fn arrangement_seek_barriers_and_rebased_midi_are_allocation_free() {
         assert_no_alloc(|| engine.process_interleaved(&mut output, 2));
     }
 }
+
+#[test]
+fn replacing_the_graph_on_a_running_callback_neither_allocates_nor_frees() {
+    let tone = |frequency_hz| {
+        let mut builder = GraphBuilder::new(48_000);
+        builder
+            .add_node(NodeSpec::audio(
+                1,
+                Source::Tone {
+                    frequency_hz,
+                    phase: 0.0,
+                },
+            ))
+            .add_node(NodeSpec::master(99));
+        builder.route(1, 99, 1.0);
+        builder.build().unwrap()
+    };
+    let (mut controller, mut engine) = create_engine(tone(220.0));
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut output = [0.0_f32; 256];
+    engine.process_interleaved(&mut output, 2);
+    // Two replacements queued at once: the callback must take both and hand
+    // both old graphs back without dropping either on the audio thread.
+    assert!(controller.replace_graph(tone(330.0)).is_ok());
+    assert!(controller.replace_graph(tone(440.0)).is_ok());
+    assert_no_alloc(|| {
+        for _ in 0..8 {
+            engine.process_interleaved(&mut output, 2);
+        }
+    });
+    assert!(controller.graph_swap_settled());
+    assert_eq!(controller.collect_retired(), 2);
+}

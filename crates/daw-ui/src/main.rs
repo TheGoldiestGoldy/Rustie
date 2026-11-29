@@ -396,6 +396,46 @@ fn main() -> eframe::Result {
         println!(
             "Transport callback timing: open_ms={stream_open_ms:.2}; play_ms={play_ms:.2}; seek_ms={seek_ms:.2}; stop_hold_ms={hold_ms:.2}; resume_ms={resume_ms:.2}"
         );
+        // What the app now does on every Play: keep the open stream, swap in a
+        // freshly compiled graph, then Seek + Play. Measure first advance.
+        let mut warm_play_ms = Vec::new();
+        for attempt in 0..20_u64 {
+            let _ = driver.controller().immediate(EngineCommand::Stop);
+            let mut builder = GraphBuilder::new(sample_rate);
+            builder.add_node(NodeSpec::master(900_000));
+            let graph = builder.build().expect("silent master graph");
+            let target = (attempt + 2) * u64::from(sample_rate);
+            let queued_at = std::time::Instant::now();
+            if driver.replace_graph(graph).is_err() {
+                eprintln!("Graph swap queue unexpectedly full");
+                std::process::exit(2);
+            }
+            let controller = driver.controller();
+            let _ = controller.immediate(EngineCommand::Seek {
+                project_frame: target,
+            });
+            let _ = controller.immediate(EngineCommand::Play);
+            match wait_for_probe_transport(wait_ms, || {
+                driver.telemetry().project_frame.load(Ordering::Relaxed) > target
+            }) {
+                Some(()) => warm_play_ms.push(queued_at.elapsed().as_secs_f64() * 1000.0),
+                None => {
+                    eprintln!("Warm Play {attempt} did not advance within {wait_ms} ms");
+                    std::process::exit(2);
+                }
+            }
+            driver.controller().collect_retired();
+        }
+        let worst = warm_play_ms.iter().copied().fold(0.0_f64, f64::max);
+        let mean = warm_play_ms.iter().sum::<f64>() / warm_play_ms.len() as f64;
+        println!(
+            "Warm Play over open stream: runs={}; mean_ms={mean:.2}; worst_ms={worst:.2}",
+            warm_play_ms.len()
+        );
+        if worst > 100.0 {
+            eprintln!("Warm Play exceeded the 100 ms budget");
+            std::process::exit(3);
+        }
         let _ = driver.controller().immediate(EngineCommand::Stop);
         return Ok(());
     }
