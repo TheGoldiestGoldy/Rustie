@@ -40,6 +40,12 @@ The needle rests at 0 because the container has no audio device, so nothing was 
 
 ![COMP device with gain-reduction needle and five knobs](screenshots/ember-grid-comp.png)
 
+### COMP sidechain (29 November, wave 1 lane B)
+
+Debug build under Xvfb at 1600x1000, demo project. COMP on Sine Bassline keyed from Demo Sine Synth. No audio device in the container, so the needle and key LED are at rest.
+
+![COMP with SIDECHAIN KEY selector, LISTEN, KEY HPF and KEY GAIN](screenshots/ember-grid-comp-sidechain.png)
+
 ## 22 November: microphone workflow candidate
 
 The mic agent captured these in a native GUI acceptance run against base `bf52dee0003b` plus its working-tree mic changes. The title's base SHA alone does **not** reproduce that candidate. These captures predate the final combined mic/seek snapshot and are labeled accordingly. The QA media itself is not published.

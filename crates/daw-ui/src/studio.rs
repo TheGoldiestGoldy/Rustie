@@ -924,6 +924,8 @@ impl Studio {
         builder.add_node(click);
         let mut routes = vec![(METRONOME_ID, MASTER_ID)];
         let mut live_buses = HashMap::<u64, u32>::new();
+        // Nodes carrying each track's effect rack: sidechain sources and targets.
+        let mut key_nodes = HashMap::<u64, Vec<u32>>::new();
         for group in self
             .project
             .tracks
@@ -954,6 +956,7 @@ impl Studio {
                 }
             }
             builder.add_node(bus);
+            key_nodes.entry(group.id).or_default().push(node_id);
             routes.push((node_id, MASTER_ID));
         }
         for (lane, track) in self.project.tracks.iter().enumerate() {
@@ -1049,6 +1052,7 @@ impl Studio {
                             spec.source = source;
                         }
                         builder.add_node(spec);
+                        key_nodes.entry(track.id).or_default().push(id);
                         routes.push((id, destination));
                     }
                 }
@@ -1145,6 +1149,7 @@ impl Studio {
                         spec.pan = track.pan;
                         spec.effects = EffectRack::prepare(&track.effects, self.sample_rate);
                         builder.add_node(spec);
+                        key_nodes.entry(track.id).or_default().push(id);
                         routes.push((id, audio_destination));
                     }
                 }
@@ -1191,6 +1196,7 @@ impl Studio {
         for (from, to) in routes {
             builder.route(from, to, 1.0);
         }
+        add_sidechain_routes(&mut builder, &self.project, &key_nodes);
         builder
             .build()
             .map_err(|err| format!("Cannot compile audio graph: {err:?}"))
@@ -2425,6 +2431,7 @@ include!("studio_meters.rs");
 include!("studio_automation.rs");
 include!("studio_editing.rs");
 include!("studio_library_dnd.rs");
+include!("studio_sidechain.rs");
 
 #[cfg(test)]
 mod sample_rate_selection_tests {

@@ -585,3 +585,61 @@ fn compressor_loop_wrap_and_automation_ramps_are_allocation_free() {
     assert!(reduction > 1.0, "compressor meter published {reduction} dB");
     assert!(engine.project_frame() >= 1_000 && engine.project_frame() < 3_000);
 }
+
+#[test]
+fn sidechain_keyed_compressor_renders_and_meters_without_allocations() {
+    use daw_core::SidechainConfig;
+    use daw_core::model::{BuiltinEffect, BuiltinEffectKind};
+    use daw_engine::effects::EffectRack;
+
+    let mut builder = GraphBuilder::new(48_000);
+    let kick = NodeSpec::audio(
+        1,
+        Source::Tone {
+            frequency_hz: 50.0,
+            phase: 0.0,
+        },
+    );
+    let mut bass = NodeSpec::audio(
+        2,
+        Source::Tone {
+            frequency_hz: 110.0,
+            phase: 0.0,
+        },
+    );
+    let mut comp = BuiltinEffect::new(BuiltinEffectKind::Compressor);
+    comp.threshold_db = -30.0;
+    let mut key = SidechainConfig::new(1);
+    key.hpf_hz = 40.0;
+    comp.sidechain = Some(key);
+    bass.effects = EffectRack::prepare(&[comp], 48_000);
+    builder
+        .add_node(bass)
+        .add_node(kick)
+        .add_node(NodeSpec::returns(3))
+        .add_node(NodeSpec::master(9));
+    builder
+        .route(1, 3, 1.0)
+        .route(2, 9, 1.0)
+        .route(3, 9, 1.0)
+        .sidechain(1, 2)
+        .sidechain(3, 2);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller.immediate(EngineCommand::Play).unwrap();
+    controller
+        .schedule(ScheduledCommand {
+            at_engine_frame: 3_000,
+            command: EngineCommand::Seek { project_frame: 0 },
+        })
+        .unwrap();
+    let mut output = [0.0_f32; 256];
+    assert_no_alloc(|| {
+        for _ in 0..100 {
+            engine.process_interleaved(&mut output, 2);
+        }
+    });
+    let telemetry = controller.telemetry();
+    assert!(telemetry.node_gain_reduction.peak_of(2).unwrap() > 1.0);
+    assert!(telemetry.node_key_level.peak_of(2).unwrap() > 0.05);
+    assert_eq!(telemetry.node_key_level.peak_of(1), Some(0.0));
+}

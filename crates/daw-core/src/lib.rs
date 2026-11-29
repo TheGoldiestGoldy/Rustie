@@ -22,7 +22,7 @@ pub use instruments::{
 pub use model::{
     ArrangementLoop, AudioClip, AutomationLane, AutomationPoint, AutomationTarget, BuiltinEffect,
     BuiltinEffectKind, ClapLiveInsert, Clip, ClipKind, MidiClip, MidiNote, Project,
-    RecordInputChannels, Track, TrackKind,
+    RecordInputChannels, SidechainConfig, Track, TrackKind,
 };
 pub use plugin_state::{
     FORMAT_CLAP, FORMAT_VST3, MAX_PLUGIN_STATE_BYTES, PLUGIN_STATE_VERSION, PluginStateBlob,

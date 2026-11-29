@@ -173,6 +173,9 @@ pub struct EngineTelemetry {
     /// Per-node deepest compressor gain reduction (positive dB) of the latest
     /// callback block, same packing as `node_peaks`. 0 for nodes without one.
     pub node_gain_reduction: NodePeaks,
+    /// Per-node loudest sidechain key level (linear peak after key gain and
+    /// HPF) of the latest block, same packing. 0 for nodes without a key.
+    pub node_key_level: NodePeaks,
 }
 
 pub struct Controller {
@@ -717,6 +720,7 @@ impl RenderEngine {
         self.graph.publish_node_peaks(
             &self.telemetry.node_peaks,
             &self.telemetry.node_gain_reduction,
+            &self.telemetry.node_key_level,
         );
         self.telemetry
             .rendered_frames

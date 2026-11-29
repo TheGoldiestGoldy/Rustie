@@ -6,6 +6,25 @@ use daw_core::model::{BuiltinEffect, BuiltinEffectKind};
 use crate::graph::StereoFrame;
 use crate::live_plugin::{LiveMidiMessage, LivePluginEffect};
 
+/// Most built-in inserts a rack holds; also the number of key slots.
+pub const KEY_SLOTS: usize = 8;
+
+/// Sidechain key signals arriving at one graph node for this frame.
+/// Slot `i` feeds the compressor at position `i` of the track's effect list;
+/// bit `i` of `connected` says the graph routes a key there at all.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct KeyInputs {
+    pub frames: [StereoFrame; KEY_SLOTS],
+    pub connected: u8,
+}
+
+impl KeyInputs {
+    #[inline]
+    pub fn is_connected(&self, slot: usize) -> bool {
+        slot < KEY_SLOTS && self.connected & (1 << slot) != 0
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct EffectRack {
     units: Vec<EffectUnit>,
@@ -15,16 +34,22 @@ impl EffectRack {
     pub fn prepare(specs: &[BuiltinEffect], sample_rate: u32) -> Self {
         let units = specs
             .iter()
-            .take(8)
-            .filter(|spec| spec.enabled)
-            .map(|spec| match spec.kind {
+            .take(KEY_SLOTS)
+            .enumerate()
+            .filter(|(_, spec)| spec.enabled)
+            .map(|(slot, spec)| match spec.kind {
                 BuiltinEffectKind::Eq3 => EffectUnit::Eq3(Eq3::new(spec, sample_rate)),
                 BuiltinEffectKind::Eq8 => EffectUnit::Eq8(Eq8::new(spec, sample_rate)),
                 BuiltinEffectKind::VocalReverb | BuiltinEffectKind::GuitarReverb => {
                     EffectUnit::Reverb(Reverb::new(spec, sample_rate))
                 }
                 BuiltinEffectKind::Compressor => {
-                    EffectUnit::Compressor(Compressor::new(spec, sample_rate))
+                    let mut comp = Compressor::new(spec, sample_rate);
+                    comp.key = spec
+                        .sidechain
+                        .as_ref()
+                        .map(|config| KeyPath::new(slot, config, sample_rate));
+                    EffectUnit::Compressor(Box::new(comp))
                 }
             })
             .collect();
@@ -42,6 +67,41 @@ impl EffectRack {
         self.units
             .iter_mut()
             .fold(input, |frame, unit| unit.process(frame))
+    }
+
+    /// Like [`Self::process`], but a compressor with a sidechain config whose
+    /// slot is connected detects from that key instead of its own input.
+    /// Compressors without a key, or whose source is missing, self-key.
+    #[inline]
+    pub fn process_keyed(&mut self, input: StereoFrame, keys: &KeyInputs) -> StereoFrame {
+        self.units.iter_mut().fold(input, |frame, unit| match unit {
+            EffectUnit::Compressor(comp) => comp.process_keyed(frame, keys),
+            other => other.process(frame),
+        })
+    }
+
+    /// Effect-list positions of compressors that want an external key.
+    /// The graph compiler routes a key into each of these slots.
+    pub fn key_slots(&self) -> impl Iterator<Item = usize> + '_ {
+        self.units.iter().filter_map(|unit| match unit {
+            EffectUnit::Compressor(comp) => comp.key.as_ref().map(|key| key.slot),
+            _ => None,
+        })
+    }
+
+    /// Loudest key level (linear peak, after key gain and HPF) reaching a
+    /// keyed compressor since the last call, then restart. Realtime-safe.
+    pub fn take_key_level(&mut self) -> f32 {
+        let mut loudest = 0.0_f32;
+        for unit in &mut self.units {
+            if let EffectUnit::Compressor(comp) = unit
+                && let Some(key) = comp.key.as_mut()
+            {
+                loudest = loudest.max(key.peak);
+                key.peak = 0.0;
+            }
+        }
+        loudest
     }
 
     pub fn note_on(&mut self, note: u8, velocity: u8) {
@@ -96,7 +156,7 @@ enum EffectUnit {
     Eq3(Eq3),
     Eq8(Eq8),
     Reverb(Reverb),
-    Compressor(Compressor),
+    Compressor(Box<Compressor>),
     Live(Box<LivePluginEffect>),
 }
 
@@ -199,6 +259,23 @@ impl Biquad {
             z2: [0.0; 2],
         }
     }
+    /// RBJ second-order high-pass (Butterworth Q) for the sidechain key.
+    fn highpass(freq: f32, rate: u32) -> Self {
+        let w = std::f32::consts::TAU * freq.min(rate as f32 * 0.45) / rate.max(1) as f32;
+        let alpha = w.sin() / (2.0 * std::f32::consts::FRAC_1_SQRT_2);
+        let cos = w.cos();
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: (1.0 + cos) / 2.0 / a0,
+            b1: -(1.0 + cos) / a0,
+            b2: (1.0 + cos) / 2.0 / a0,
+            a1: (-2.0 * cos) / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: [0.0; 2],
+            z2: [0.0; 2],
+        }
+    }
+
     #[inline]
     fn run(&mut self, input: f32, channel: usize) -> f32 {
         let output = self.b0 * input + self.z1[channel];
@@ -401,6 +478,87 @@ struct Compressor {
     reduction_db: f32,
     /// Deepest reduction since the meter last read it.
     peak_reduction_db: f32,
+    /// External key path; `None` keeps the original self-keyed behaviour.
+    key: Option<KeyPath>,
+}
+
+/// Peak hold long enough to bridge the gap between half-cycles of a ~33 Hz
+/// kick fundamental, so the detector does not ripple on low keys.
+const KEY_HOLD_MS: f32 = 15.0;
+/// Fall of the held key level once the hold expires (time constant).
+const KEY_FALL_MS: f32 = 30.0;
+
+/// Sidechain key conditioning and level detection for one compressor:
+/// key gain -> optional 12 dB/oct high-pass -> stereo-linked rectifier ->
+/// peak hold with a branching one-pole fall. The compressor's own
+/// attack/release ballistics then smooth the gain, as on the self key.
+#[derive(Debug)]
+struct KeyPath {
+    slot: usize,
+    gain: f32,
+    hpf: Option<Biquad>,
+    listen: bool,
+    hold_samples: u32,
+    hold_left: u32,
+    fall: f32,
+    held: f32,
+    /// Loudest conditioned key since the meter last read it.
+    peak: f32,
+}
+
+impl KeyPath {
+    fn new(slot: usize, config: &daw_core::SidechainConfig, rate: u32) -> Self {
+        let rate_f = rate.max(1) as f32;
+        let hpf_hz = finite_or(config.hpf_hz, 0.0);
+        Self {
+            slot,
+            gain: 10_f32.powf(finite_or(config.key_gain_db, 0.0).clamp(-24.0, 24.0) / 20.0),
+            hpf: (hpf_hz >= 1.0).then(|| Biquad::highpass(hpf_hz.clamp(30.0, 500.0), rate)),
+            listen: config.listen,
+            hold_samples: (KEY_HOLD_MS * 0.001 * rate_f).round() as u32,
+            hold_left: 0,
+            fall: (-1.0 / (KEY_FALL_MS * 0.001 * rate_f)).exp(),
+            held: 0.0,
+            peak: 0.0,
+        }
+    }
+
+    /// Condition one key frame; returns it (for LISTEN) and its detector level.
+    #[inline]
+    fn condition(&mut self, key: StereoFrame) -> (StereoFrame, f32) {
+        let mut key = key.scaled(self.gain);
+        if let Some(hpf) = self.hpf.as_mut() {
+            key = StereoFrame {
+                left: hpf.run(key.left, 0),
+                right: hpf.run(key.right, 1),
+            };
+        }
+        let level = key.left.abs().max(key.right.abs());
+        let level = if level.is_finite() { level } else { 0.0 };
+        self.peak = self.peak.max(level);
+        if level >= self.held {
+            self.held = level;
+            self.hold_left = self.hold_samples;
+        } else if self.hold_left > 0 {
+            self.hold_left -= 1;
+        } else {
+            // Branching follower (rise instantly, fall exponentially).
+            self.held = level + (self.held - level) * self.fall;
+            if self.held < 1e-9 {
+                self.held = 0.0;
+            }
+        }
+        (key, self.held)
+    }
+
+    fn reset(&mut self) {
+        if let Some(hpf) = self.hpf.as_mut() {
+            hpf.reset();
+        }
+        self.hold_left = 0;
+        self.held = 0.0;
+        self.peak = 0.0;
+    }
 }
 
 impl Compressor {
@@ -419,11 +577,34 @@ impl Compressor {
             makeup: 10_f32.powf(makeup_db / 20.0),
             reduction_db: 0.0,
             peak_reduction_db: 0.0,
+            key: None,
         }
     }
 
+    #[inline]
     fn process(&mut self, frame: StereoFrame) -> StereoFrame {
         let level = frame.left.abs().max(frame.right.abs());
+        self.apply(frame, level)
+    }
+
+    #[inline]
+    fn process_keyed(&mut self, frame: StereoFrame, keys: &KeyInputs) -> StereoFrame {
+        let Some(key) = self.key.as_mut() else {
+            return self.process(frame);
+        };
+        if !keys.is_connected(key.slot) {
+            // Source track missing or not routable: behave as a plain COMP.
+            return self.process(frame);
+        }
+        let (conditioned, level) = key.condition(keys.frames[key.slot]);
+        let listen = key.listen;
+        let out = self.apply(frame, level);
+        if listen { conditioned } else { out }
+    }
+
+    /// Gain computer and ballistics for one detector level (linear peak).
+    #[inline]
+    fn apply(&mut self, frame: StereoFrame, level: f32) -> StereoFrame {
         let input_db = if level > 1e-6 {
             20.0 * level.log10()
         } else {
@@ -451,6 +632,9 @@ impl Compressor {
     fn reset(&mut self) {
         self.reduction_db = 0.0;
         self.peak_reduction_db = 0.0;
+        if let Some(key) = self.key.as_mut() {
+            key.reset();
+        }
     }
 }
 
@@ -573,6 +757,219 @@ mod tests {
                 .is_finite()
             );
         }
+    }
+
+    fn keyed_comp(config: daw_core::SidechainConfig) -> BuiltinEffect {
+        let mut comp = spec(BuiltinEffectKind::Compressor);
+        comp.threshold_db = -30.0;
+        comp.ratio = 8.0;
+        comp.attack_ms = 1.0;
+        comp.release_ms = 80.0;
+        comp.sidechain = Some(config);
+        comp
+    }
+
+    fn sine(freq: f32, i: usize, amp: f32) -> f32 {
+        (std::f32::consts::TAU * freq * i as f32 / 48_000.0).sin() * amp
+    }
+
+    fn connected(frame: StereoFrame) -> KeyInputs {
+        let mut keys = KeyInputs::default();
+        keys.frames[0] = frame;
+        keys.connected = 1;
+        keys
+    }
+
+    #[test]
+    fn external_key_ducks_a_quiet_pad_that_would_not_self_compress() {
+        let config = daw_core::SidechainConfig::new(7);
+        let mut rack = EffectRack::prepare(&[keyed_comp(config)], 48_000);
+        assert_eq!(rack.key_slots().collect::<Vec<_>>(), vec![0]);
+        let mut ducked = 0.0;
+        let mut dry = 0.0;
+        for i in 0..24_000 {
+            let pad = sine(330.0, i, 0.02);
+            let key = sine(55.0, i, 0.9);
+            let out = rack.process_keyed(
+                StereoFrame {
+                    left: pad,
+                    right: pad,
+                },
+                &connected(StereoFrame {
+                    left: key,
+                    right: key,
+                }),
+            );
+            if i > 12_000 {
+                ducked += out.left * out.left;
+                dry += pad * pad;
+            }
+        }
+        let reduction_db = 10.0 * (dry / ducked).log10();
+        assert!(reduction_db > 20.0, "pad ducked by only {reduction_db} dB");
+        assert!(rack.take_key_level() > 0.8);
+        assert!(rack.take_gain_reduction_db() > 20.0);
+        assert_eq!(rack.take_key_level(), 0.0, "key meter restarts");
+    }
+
+    #[test]
+    fn unkeyed_and_disconnected_compressors_are_bit_identical_to_the_self_key() {
+        let mut plain = spec(BuiltinEffectKind::Compressor);
+        plain.threshold_db = -24.0;
+        let mut keyed = plain.clone();
+        keyed.sidechain = Some(daw_core::SidechainConfig {
+            source_track: 3,
+            hpf_hz: 200.0,
+            listen: true,
+            key_gain_db: 12.0,
+        });
+        let mut reference = EffectRack::prepare(&[plain.clone()], 48_000);
+        let mut via_keyed_path = EffectRack::prepare(&[plain], 48_000);
+        let mut missing_source = EffectRack::prepare(&[keyed], 48_000);
+        let loud_key = StereoFrame {
+            left: 1.0,
+            right: 1.0,
+        };
+        let mut disconnected = connected(loud_key);
+        disconnected.connected = 0;
+        for i in 0..20_000 {
+            let x = sine(110.0, i, 0.8);
+            let frame = StereoFrame {
+                left: x,
+                right: -x * 0.5,
+            };
+            let expected = reference.process(frame);
+            // A COMP without a key config ignores whatever key arrives.
+            assert_eq!(
+                via_keyed_path.process_keyed(frame, &connected(loud_key)),
+                expected
+            );
+            // A key config whose source is missing falls back to the self key.
+            assert_eq!(missing_source.process_keyed(frame, &disconnected), expected);
+        }
+    }
+
+    #[test]
+    fn listen_monitors_the_filtered_key_and_hpf_removes_low_key_energy() {
+        let mut config = daw_core::SidechainConfig::new(1);
+        config.listen = true;
+        let mut rack = EffectRack::prepare(&[keyed_comp(config.clone())], 48_000);
+        let out = rack.process_keyed(
+            StereoFrame {
+                left: 0.1,
+                right: 0.1,
+            },
+            &connected(StereoFrame {
+                left: 0.4,
+                right: -0.3,
+            }),
+        );
+        assert_eq!(
+            out,
+            StereoFrame {
+                left: 0.4,
+                right: -0.3
+            }
+        );
+
+        // A 40 Hz key through a 500 Hz high-pass barely reaches the detector.
+        let ducking = |hpf_hz: f32| {
+            let mut config = daw_core::SidechainConfig::new(1);
+            config.hpf_hz = hpf_hz;
+            let mut rack = EffectRack::prepare(&[keyed_comp(config)], 48_000);
+            for i in 0..24_000 {
+                let key = sine(40.0, i, 0.5);
+                rack.process_keyed(
+                    StereoFrame {
+                        left: 0.01,
+                        right: 0.01,
+                    },
+                    &connected(StereoFrame {
+                        left: key,
+                        right: key,
+                    }),
+                );
+            }
+            rack.take_gain_reduction_db()
+        };
+        let open = ducking(0.0);
+        let filtered = ducking(500.0);
+        assert!(open > 15.0, "open key {open}");
+        assert!(filtered < open - 12.0, "HPF left {filtered} dB of {open}");
+
+        // Key gain lifts a quiet key over the threshold.
+        let mut quiet = daw_core::SidechainConfig::new(1);
+        quiet.key_gain_db = 0.0;
+        let mut boosted = quiet.clone();
+        boosted.key_gain_db = 18.0;
+        let reduction = |config: daw_core::SidechainConfig| {
+            let mut rack = EffectRack::prepare(&[keyed_comp(config)], 48_000);
+            for _ in 0..4_800 {
+                rack.process_keyed(
+                    StereoFrame::ZERO,
+                    &connected(StereoFrame {
+                        left: 0.03,
+                        right: 0.03,
+                    }),
+                );
+            }
+            rack.take_gain_reduction_db()
+        };
+        assert!(reduction(boosted) > reduction(quiet) + 10.0);
+    }
+
+    #[test]
+    fn low_frequency_key_gives_smooth_gain_without_ripple() {
+        // A steady 45 Hz kick-like key: once settled, gain reduction must hold
+        // still between half-cycles instead of pumping at the key frequency.
+        let mut rack =
+            EffectRack::prepare(&[keyed_comp(daw_core::SidechainConfig::new(1))], 48_000);
+        let mut gains = Vec::new();
+        for i in 0..48_000 {
+            let key = sine(45.0, i, 0.8);
+            let out = rack.process_keyed(
+                StereoFrame {
+                    left: 0.01,
+                    right: 0.01,
+                },
+                &connected(StereoFrame {
+                    left: key,
+                    right: key,
+                }),
+            );
+            if i > 24_000 {
+                gains.push(20.0 * (out.left / 0.01).log10());
+            }
+        }
+        let max = gains.iter().copied().fold(f32::MIN, f32::max);
+        let min = gains.iter().copied().fold(f32::MAX, f32::min);
+        assert!(max < -15.0, "should be ducking, gain {max} dB");
+        assert!(max - min < 0.05, "gain ripple {} dB", max - min);
+
+        // When the key stops, gain recovers monotonically (no steps or bounce).
+        let mut previous = f32::MIN;
+        for _ in 0..48_000 {
+            let out = rack.process_keyed(
+                StereoFrame {
+                    left: 0.01,
+                    right: 0.01,
+                },
+                &connected(StereoFrame::ZERO),
+            );
+            assert!(
+                out.left >= previous - 1e-7,
+                "gain fell back while releasing"
+            );
+            assert!(
+                out.left - previous.max(0.0) < 0.0005 || previous == f32::MIN,
+                "step in release"
+            );
+            previous = out.left;
+        }
+        assert!(
+            (previous - 0.01).abs() < 1e-4,
+            "fully released to {previous}"
+        );
     }
 
     #[test]

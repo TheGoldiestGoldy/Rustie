@@ -360,6 +360,12 @@ impl Studio {
         let mut operation: Option<(usize, &'static str)> = None;
         let sample_rate = self.sample_rate;
         let gain_reduction = self.track_gain_reduction_db(id);
+        let key_level = self.track_key_level(id);
+        // KEY selector entries per COMP slot, computed before the chain is
+        // borrowed mutably.
+        let key_choices: Vec<Vec<KeyChoice>> = (0..count)
+            .map(|slot| sidechain_choices(&self.project, id, slot))
+            .collect();
         let editing = self.recorder.is_none() && self.midi_take.is_none();
         if !editing {
             ui.weak("Finish the take to edit this chain.");
@@ -493,6 +499,9 @@ impl Studio {
                                     &mut effect.makeup_db, 0.0..=24.0, defaults.makeup_db,
                                     |v| format!("+{v:.1} dB"), "Gain added after compression. Double-click resets.");
                             });
+                            changed |= Studio::draw_comp_key_row(ui,
+                                key_choices.get(index).map_or(&[][..], Vec::as_slice), id, index,
+                                &mut effect.sidechain, key_level, effect.enabled);
                         }
                         BuiltinEffectKind::VocalReverb | BuiltinEffectKind::GuitarReverb => {
                             let defaults = daw_core::BuiltinEffect::new(effect.kind);
