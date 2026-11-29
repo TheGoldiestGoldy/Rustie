@@ -181,7 +181,7 @@ mod history_tests {
             kind: ClipKind::Midi(MidiClip { notes: vec![MidiNote {
                 pitch: 60, velocity: 100, muted: false,
                 start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ),
-            }]}),
+            }], ..Default::default()}),
             scale_override: None,
             groove: None,
         });

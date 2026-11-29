@@ -35,6 +35,9 @@ const MAX_LOOP_XFADE: f64 = 512.0;
 const MIN_ATTACK_S: f32 = 0.001;
 const MIN_RELEASE_S: f32 = 0.004;
 const SILENT: f32 = 1.0e-4;
+/// Mod-wheel vibrato: rate and depth at full wheel (semitones, peak).
+const VIBRATO_HZ: f32 = 5.5;
+const VIBRATO_ST: f32 = 0.5;
 
 /// Playback settings as the audio thread uses them.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -244,6 +247,14 @@ pub struct SamplerInstrument {
     clock: u64,
     bend_st: f32,
     bend_target: f32,
+    /// Pitch-wheel range in semitones, set through RPN 0.
+    bend_range: f32,
+    rpn: (u8, u8),
+    /// Mod wheel (CC1) and channel pressure both deepen a vibrato.
+    mod_wheel: f32,
+    pressure: f32,
+    vibrato_depth: f32,
+    vibrato_phase: f32,
     sustain_pedal: bool,
     volume: f32,
     volume_target: f32,
@@ -284,6 +295,12 @@ impl SamplerInstrument {
             clock: 0,
             bend_st: 0.0,
             bend_target: 0.0,
+            bend_range: BEND_RANGE_ST,
+            rpn: (127, 127),
+            mod_wheel: 0.0,
+            pressure: 0.0,
+            vibrato_depth: 0.0,
+            vibrato_phase: 0.0,
             sustain_pedal: false,
             volume: 1.0,
             volume_target: 1.0,
@@ -498,6 +515,18 @@ impl Instrument for SamplerInstrument {
             if bend_moving {
                 self.bend_st += (self.bend_target - self.bend_st) * smooth;
             }
+            let depth_target = self.mod_wheel.max(self.pressure);
+            self.vibrato_depth += (depth_target - self.vibrato_depth) * smooth;
+            let vibrato = if self.vibrato_depth > 1.0e-4 {
+                self.vibrato_phase += VIBRATO_HZ * std::f32::consts::TAU / self.sample_rate;
+                if self.vibrato_phase >= std::f32::consts::TAU {
+                    self.vibrato_phase -= std::f32::consts::TAU;
+                }
+                let semitones = self.vibrato_phase.sin() * self.vibrato_depth * VIBRATO_ST;
+                2.0_f64.powf(f64::from(semitones) / 12.0)
+            } else {
+                1.0
+            };
             let mut l = 0.0_f32;
             let mut r = 0.0_f32;
             for voice in &mut self.voices {
@@ -551,7 +580,7 @@ impl Instrument for SamplerInstrument {
                 if voice.fading() {
                     voice.fade -= voice.fade_step;
                 }
-                voice.pos += voice.step;
+                voice.pos += voice.step * vibrato;
                 if d.looping && voice.pos >= d.loop_end {
                     voice.pos -= d.loop_end - d.loop_start;
                 }
@@ -656,12 +685,20 @@ impl Instrument for SamplerInstrument {
     }
 
     fn pitch_bend(&mut self, value: u16) {
-        self.bend_target = (f32::from(value.min(16_383)) - 8192.0) / 8192.0 * BEND_RANGE_ST;
+        self.bend_target = (f32::from(value.min(16_383)) - 8192.0) / 8192.0 * self.bend_range;
+    }
+
+    fn channel_pressure(&mut self, value: u8) {
+        self.pressure = f32::from(value.min(127)) / 127.0;
     }
 
     fn control_change(&mut self, controller: u8, value: u8) {
         let normal = f32::from(value.min(127)) / 127.0;
         match controller {
+            1 => self.mod_wheel = normal,
+            101 => self.rpn.0 = value,
+            100 => self.rpn.1 = value,
+            6 if self.rpn == (0, 0) => self.bend_range = f32::from(value.min(48)),
             7 => self.volume_target = normal * normal,
             10 => self.pan_target = (f32::from(value.min(127)) - 64.0) / 63.0,
             11 => self.expression_target = normal * normal,
@@ -681,6 +718,8 @@ impl Instrument for SamplerInstrument {
                 self.expression_target = 1.0;
                 self.pan_target = 0.0;
                 self.bend_target = 0.0;
+                self.mod_wheel = 0.0;
+                self.pressure = 0.0;
             }
             120 | 123 => self.all_notes_off(),
             _ => {}
@@ -711,6 +750,10 @@ impl Instrument for SamplerInstrument {
         self.sustain_pedal = false;
         self.bend_st = 0.0;
         self.bend_target = 0.0;
+        self.mod_wheel = 0.0;
+        self.pressure = 0.0;
+        self.vibrato_depth = 0.0;
+        self.vibrato_phase = 0.0;
         self.volume = 1.0;
         self.volume_target = 1.0;
         self.expression = 1.0;
@@ -764,6 +807,55 @@ mod tests {
             .windows(2)
             .fold(0.0_f32, |p, w| p.max((w[1] - w[0]).abs()));
         (peak, max_step)
+    }
+
+    #[test]
+    fn rpn_bend_range_full_wheel_bends_an_octave_and_mod_wheel_adds_vibrato() {
+        let mut s = sampler(daw_core::SamplerState::default(), RATE as usize);
+        for (cc, value) in daw_core::pitch_bend_range_rpn(12) {
+            s.control_change(cc, value);
+        }
+        s.note_on(60, 127);
+        s.pitch_bend(16_383);
+        render(&mut s, 4_800); // let the 5 ms bend smoother settle
+        let before = newest_pos(&s);
+        render(&mut s, 1_000);
+        let rate = newest_pos(&s) - before;
+        assert!(
+            (rate - 2_000.0).abs() < 2.0,
+            "full bend at ±12 st doubles the rate: {rate}"
+        );
+        // Centre again, then the mod wheel: the playback rate now wobbles.
+        s.pitch_bend(8192);
+        render(&mut s, 4_800);
+        let mut steady = Vec::new();
+        for _ in 0..40 {
+            let p = newest_pos(&s);
+            render(&mut s, 240);
+            steady.push(newest_pos(&s) - p);
+        }
+        assert!(
+            steady.iter().all(|d| (d - 240.0).abs() < 0.01),
+            "no vibrato at rest"
+        );
+        s.control_change(1, 127);
+        render(&mut s, 4_800);
+        let mut moving = Vec::new();
+        for _ in 0..40 {
+            let p = newest_pos(&s);
+            render(&mut s, 240);
+            moving.push(newest_pos(&s) - p);
+        }
+        let spread = moving.iter().cloned().fold(f64::MIN, f64::max)
+            - moving.iter().cloned().fold(f64::MAX, f64::min);
+        assert!(spread > 5.0, "mod wheel vibrato moves the pitch: {spread}");
+        // Aftertouch deepens the same vibrato.
+        s.control_change(1, 0);
+        s.channel_pressure(127);
+        render(&mut s, 4_800);
+        let p = newest_pos(&s);
+        render(&mut s, 2_400);
+        assert!(newest_pos(&s) > p);
     }
 
     #[test]

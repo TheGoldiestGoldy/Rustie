@@ -1,7 +1,11 @@
 //! Session intentions cross the control boundary as one fixed-size ring item.
 //! The render thread chooses the grid line when it observes that item.
-use crate::graph::{NodeSpec, Source};
-use daw_core::{Clip, ClipKind, GroovePlan, PPQ, TempoMap, groove_clip_notes};
+use crate::graph::{NodeSpec, Source, deliver_live_midi};
+use crate::live_plugin::LiveMidiMessage;
+use daw_core::{
+    Clip, ClipKind, ControllerTarget, GroovePlan, PPQ, TempoMap, clip_controller_events,
+    groove_clip_notes,
+};
 use std::sync::{
     Arc,
     atomic::{AtomicU8, AtomicU64, Ordering},
@@ -114,12 +118,38 @@ impl SlotMeter {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum VoiceMessage {
+    NoteOn(u8, u8),
+    NoteOff(u8),
+    /// Controller lane data (CC, pitch bend, pressure).
+    Midi(LiveMidiMessage),
+}
+
 #[derive(Debug)]
 struct NoteEvent {
     tick: i64,
-    pitch: u8,
-    velocity: u8,
-    on: bool,
+    message: VoiceMessage,
+}
+
+impl NoteEvent {
+    /// Note-offs first, then controllers, then note-ons on a shared tick.
+    fn order(&self) -> u8 {
+        match self.message {
+            VoiceMessage::NoteOff(_) => 0,
+            VoiceMessage::Midi(_) => 1,
+            VoiceMessage::NoteOn(..) => 2,
+        }
+    }
+}
+
+/// The live MIDI message that carries one densified controller value.
+pub fn controller_message(target: ControllerTarget, raw: u16) -> LiveMidiMessage {
+    match target {
+        ControllerTarget::PitchBend => LiveMidiMessage::PitchBend(raw.min(16_383)),
+        ControllerTarget::ChannelPressure => LiveMidiMessage::ChannelPressure(raw.min(127) as u8),
+        ControllerTarget::Cc(cc) => LiveMidiMessage::ControlChange(cc & 0x7F, raw.min(127) as u8),
+    }
 }
 
 #[derive(Debug)]
@@ -132,6 +162,8 @@ pub struct SessionVoice {
     pending: Option<(u64, i64, bool)>,
     meter: Arc<SlotMeter>,
     events: Vec<NoteEvent>,
+    /// Rest values for the controllers this clip moves, sent when it stops.
+    resets: Vec<LiveMidiMessage>,
     duration: i64,
     cycle_tick: i64,
     cycle_end: u64,
@@ -158,22 +190,33 @@ impl SessionVoice {
     ) -> Self {
         let duration = clip.duration.ticks().max(1);
         let mut events = Vec::new();
+        let mut resets = Vec::new();
         if let ClipKind::Midi(midi) = &clip.kind {
             for note in groove_clip_notes(&midi.notes, duration, 0, groove, tempo) {
                 events.push(NoteEvent {
                     tick: note.start,
-                    pitch: note.pitch,
-                    velocity: note.velocity,
-                    on: true,
+                    message: VoiceMessage::NoteOn(note.pitch, note.velocity),
                 });
                 events.push(NoteEvent {
                     tick: note.end,
-                    pitch: note.pitch,
-                    velocity: 0,
-                    on: false,
+                    message: VoiceMessage::NoteOff(note.pitch),
                 });
             }
-            events.sort_by_key(|e| (e.tick, e.on));
+            // Controller lanes are not swung. Each pass restarts from the
+            // lane's value at tick 0, so a loop wrap restores the start.
+            for event in clip_controller_events(&midi.controllers, duration, false) {
+                events.push(NoteEvent {
+                    tick: event.tick,
+                    message: VoiceMessage::Midi(controller_message(event.target, event.raw)),
+                });
+            }
+            for lane in &midi.controllers {
+                if lane.target.resets_after_clip() && !lane.points.is_empty() {
+                    let rest = lane.target.to_raw(lane.target.default_value());
+                    resets.push(controller_message(lane.target, rest));
+                }
+            }
+            events.sort_by_key(|e| (e.tick, e.order()));
         }
         let meter = Arc::new(SlotMeter::default());
         let active = origin.is_some();
@@ -188,6 +231,7 @@ impl SessionVoice {
             pending: None,
             meter,
             events,
+            resets,
             duration,
             cycle_tick,
             cycle_end: 0,
@@ -263,13 +307,18 @@ impl SessionVoice {
         effects: &mut crate::effects::EffectRack,
     ) {
         while self.next_event < self.events.len() && self.next_frame <= frame {
-            let e = &self.events[self.next_event];
-            if e.on {
-                source.note_on(e.pitch, e.velocity, rate);
-                effects.note_on(e.pitch, e.velocity);
-            } else {
-                source.note_off(e.pitch);
-                effects.note_off(e.pitch);
+            match self.events[self.next_event].message {
+                VoiceMessage::NoteOn(pitch, velocity) => {
+                    source.note_on(pitch, velocity, rate);
+                    effects.note_on(pitch, velocity);
+                }
+                VoiceMessage::NoteOff(pitch) => {
+                    source.note_off(pitch);
+                    effects.note_off(pitch);
+                }
+                VoiceMessage::Midi(message) => {
+                    deliver_live_midi(source, effects, 0, message, rate);
+                }
             }
             self.next_event += 1;
             self.update_next_event();
@@ -295,6 +344,9 @@ impl SessionVoice {
             } else {
                 source.all_notes_off();
                 effects.all_notes_off();
+                for &message in &self.resets {
+                    deliver_live_midi(source, effects, 0, message, rate);
+                }
             }
             self.publish();
         }
@@ -374,7 +426,7 @@ mod tests {
             id: 1,
             start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(4 * PPQ),
-            kind: ClipKind::Midi(MidiClip { notes }),
+            kind: ClipKind::Midi(MidiClip::new(notes)),
             scale_override: None,
             groove: None,
         };
@@ -383,7 +435,7 @@ mod tests {
         let ons: Vec<i64> = voice
             .events
             .iter()
-            .filter(|e| e.on)
+            .filter(|e| matches!(e.message, VoiceMessage::NoteOn(..)))
             .map(|e| e.tick)
             .collect();
         assert_eq!(ons.len(), 16);
@@ -399,9 +451,60 @@ mod tests {
         // Legato hats shortened so each NoteOff precedes the next NoteOn.
         let mut held = false;
         for e in &voice.events {
-            assert_ne!(e.on, held, "no double trigger, no orphan off");
-            held = e.on;
+            let on = matches!(e.message, VoiceMessage::NoteOn(..));
+            assert_ne!(on, held, "no double trigger, no orphan off");
+            held = on;
         }
         assert!(voice.events.iter().all(|e| (0..=4 * PPQ).contains(&e.tick)));
+    }
+
+    #[test]
+    fn session_controllers_are_not_swung_and_reset_when_the_clip_stops() {
+        use daw_core::{GrooveGrid, MidiClip, MidiNote};
+        let map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
+        let clock = Arc::new(SessionClock::new(&map, 48_000).unwrap());
+        let mut midi = MidiClip::new(vec![MidiNote {
+            pitch: 60,
+            start: MusicalTime::from_ticks(PPQ / 4),
+            duration: MusicalTime::from_ticks(PPQ / 4),
+            velocity: 90,
+            muted: false,
+        }]);
+        // A step at the swung 1/16 position: it must stay put.
+        midi.controller_mut(ControllerTarget::Cc(64))
+            .set_point(0, 0.0, true);
+        midi.controller_mut(ControllerTarget::Cc(64))
+            .set_point(PPQ / 4, 1.0, true);
+        midi.controller_mut(ControllerTarget::PitchBend)
+            .set_point(0, 0.75, false);
+        let clip = Clip {
+            id: 3,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(PPQ),
+            kind: ClipKind::Midi(midi),
+            scale_override: None,
+            groove: None,
+        };
+        let plan = GroovePlan::swing(66.0, GrooveGrid::Sixteenth).unwrap();
+        let voice = SessionVoice::new_grooved(clock, 0, &clip, Some(0), Some(&plan), &map);
+        let note_on = voice
+            .events
+            .iter()
+            .find(|e| matches!(e.message, VoiceMessage::NoteOn(..)))
+            .unwrap()
+            .tick;
+        assert!(note_on > PPQ / 4, "the note swings");
+        let pedal = voice
+            .events
+            .iter()
+            .find(|e| e.message == VoiceMessage::Midi(LiveMidiMessage::ControlChange(64, 127)))
+            .unwrap();
+        assert_eq!(pedal.tick, PPQ / 4, "controller data is not swung");
+        assert!(voice.resets.contains(&LiveMidiMessage::PitchBend(8192)));
+        assert!(
+            voice
+                .resets
+                .contains(&LiveMidiMessage::ControlChange(64, 0))
+        );
     }
 }

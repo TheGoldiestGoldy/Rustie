@@ -402,6 +402,29 @@ impl Studio {
             return ArrangementSchedule::default();
         }
         ArrangementSchedule::new(self.compiled_midi_events(), self.compiled_automation_curves())
+            .with_setup(self.pitch_bend_range_setup())
+    }
+
+    /// RPN 0 for every MIDI track whose bend range is not the MIDI default,
+    /// repeated at each play start so SoundFont preset swaps keep it.
+    fn pitch_bend_range_setup(&self) -> Vec<EngineCommand> {
+        let mut out = Vec::new();
+        for track in &self.project.tracks {
+            if track.kind != TrackKind::Midi
+                || track.pitch_bend_range == daw_core::DEFAULT_PITCH_BEND_RANGE
+            {
+                continue;
+            }
+            let Ok(node) = Self::track_midi_node(track.id) else { continue };
+            for (controller, value) in daw_core::pitch_bend_range_rpn(track.pitch_bend_range) {
+                out.push(EngineCommand::LiveMidi {
+                    node,
+                    channel: 0,
+                    message: LiveMidiMessage::ControlChange(controller, value),
+                });
+            }
+        }
+        out
     }
 
     /// Graph nodes that carry a track's fader gain and pan in Arrangement.

@@ -24,7 +24,8 @@ pub struct LiveMidiEvent {
     pub velocity: u8,
     pub channel: u8,
     /// 0=note off, 1=note on, 2=global panic, 3=sustain, 4=pitch bend,
-    /// 5=channel panic. The two data fields carry MIDI 7-bit values.
+    /// 5=channel panic, 6=control change (note = controller), 7=channel
+    /// pressure. The two data fields carry MIDI 7-bit values.
     pub kind: u8,
 }
 impl LiveMidiEvent {
@@ -52,7 +53,7 @@ impl LiveMidiEvent {
             .map(|event| {
                 let [offset, note, velocity, status] = [event[0], event[1], event[2], event[3]];
                 let kind = status & 15;
-                if usize::from(offset) >= LIVE_BLOCK || note > 127 || velocity > 127 || kind > 5 {
+                if usize::from(offset) >= LIVE_BLOCK || note > 127 || velocity > 127 || kind > 7 {
                     return Err("Invalid live MIDI event");
                 }
                 Ok(Self {
@@ -73,6 +74,8 @@ impl LiveMidiEvent {
             3 => LiveMidiMessage::Sustain(self.velocity),
             4 => LiveMidiMessage::PitchBend(u16::from(self.note) | u16::from(self.velocity) << 7),
             5 => LiveMidiMessage::ChannelPanic,
+            6 => LiveMidiMessage::ControlChange(self.note, self.velocity),
+            7 => LiveMidiMessage::ChannelPressure(self.velocity),
             _ => unreachable!("invalid live MIDI message kind"),
         }
     }
@@ -86,6 +89,10 @@ pub enum LiveMidiMessage {
     PitchBend(u16),
     ChannelPanic,
     Panic,
+    /// Any control change: (controller, value).
+    ControlChange(u8, u8),
+    /// Channel aftertouch.
+    ChannelPressure(u8),
 }
 
 pub const LIVE_DELAY: usize = LIVE_BLOCK * 4;
@@ -223,6 +230,11 @@ impl LivePluginEffect {
                 (4, (value & 127) as u8, (value >> 7) as u8)
             }
             LiveMidiMessage::ChannelPanic => (5, 0, 0),
+            LiveMidiMessage::ControlChange(64, value) => (3, 64, value.min(127)),
+            LiveMidiMessage::ControlChange(controller, value) if controller < 128 => {
+                (6, controller, value.min(127))
+            }
+            LiveMidiMessage::ChannelPressure(value) => (7, 0, value.min(127)),
             _ => return,
         };
         let event = LiveMidiEvent {

@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -8,9 +8,10 @@ use std::{
 };
 
 use daw_core::{
-    AudioClip, BuiltinEffect, BuiltinEffectKind, BuiltinInstrument, Clip, ClipKind, DEFAULT_PRESET,
-    DRUM_PADS, DRUM_RACK_BANK, DrumPad, DrumRackState, InstrumentCategory, InstrumentPreset,
-    MidiClip, MidiNote, MusicalTime, PPQ, PRESETS, PitchClass, Project, SAMPLER_BANK, SampleRef,
+    AudioClip, BuiltinEffect, BuiltinEffectKind, BuiltinInstrument, COMMON_CONTROLLERS, Clip,
+    ClipKind, ControllerLane, ControllerPoint, ControllerTarget, DEFAULT_PRESET, DRUM_PADS,
+    DRUM_RACK_BANK, DrumPad, DrumRackState, InstrumentCategory, InstrumentPreset, MidiClip,
+    MidiNote, MusicalTime, PPQ, PRESETS, PitchClass, Project, SAMPLER_BANK, SampleRef,
     SamplerState, ScaleDefinition, ScaleMode, Tempo, TimeSignature, Track, TrackKind,
     resolve_preset,
 };
@@ -217,8 +218,22 @@ pub struct Studio {
     piano_selected: Option<usize>,
     piano_scroll_clip: Option<u64>,
     piano_resize_note: Option<usize>,
-    piano_velocity_drag: Option<usize>,
-    piano_velocity_drag_value: Option<u8>,
+    /// Notes selected in the piano roll (indices into the clip's notes);
+    /// `piano_selected` is the focused one.
+    piano_selection: BTreeSet<usize>,
+    piano_selection_clip: Option<u64>,
+    /// Rubber-band selection start on the note grid.
+    piano_rubber: Option<Pos2>,
+    /// Lane area under the grid: which lane, its height, the pencil toggle,
+    /// the gesture in progress (clip id + gesture) and the velocity tools.
+    piano_lane: PianoLane,
+    piano_lane_height: f32,
+    piano_lane_draw: bool,
+    piano_lane_gesture: Option<(u64, LaneGesture)>,
+    piano_cc_custom: u8,
+    piano_vel_set: u8,
+    piano_vel_random: (u8, u8),
+    piano_vel_seed: u64,
     browser_section: BrowserSection,
     browser_ready: bool,
     browser_width: f32,
@@ -226,6 +241,8 @@ pub struct Studio {
     detail_height: f32,
     sample_roots: Vec<PathBuf>,
     sample_paths: Vec<PathBuf>,
+    /// .mid / .midi files found in the Library folders.
+    midi_paths: Vec<PathBuf>,
     plugin_paths: Vec<PathBuf>,
     plugin_selected: Option<PathBuf>,
     plugin_classes: Vec<PluginClass>,
@@ -453,7 +470,7 @@ impl Studio {
             id: 2,
             start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(8 * PPQ),
-            kind: ClipKind::Midi(MidiClip { notes }),
+            kind: ClipKind::Midi(MidiClip::new(notes)),
             scale_override: None,
             groove: None,
         });
@@ -478,7 +495,7 @@ impl Studio {
             id: 4,
             start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(8 * PPQ),
-            kind: ClipKind::Midi(MidiClip { notes: bass_notes }),
+            kind: ClipKind::Midi(MidiClip::new(bass_notes)),
             scale_override: None,
             groove: None,
         });
@@ -507,7 +524,7 @@ impl Studio {
             id: 6,
             start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(8 * PPQ),
-            kind: ClipKind::Midi(MidiClip { notes: chord_notes }),
+            kind: ClipKind::Midi(MidiClip::new(chord_notes)),
             scale_override: None,
             groove: None,
         });
@@ -613,8 +630,17 @@ impl Studio {
             piano_selected: None,
             piano_scroll_clip: None,
             piano_resize_note: None,
-            piano_velocity_drag: None,
-            piano_velocity_drag_value: None,
+            piano_selection: BTreeSet::new(),
+            piano_selection_clip: None,
+            piano_rubber: None,
+            piano_lane: PianoLane::Velocity,
+            piano_lane_height: LANE_HEIGHT_DEFAULT,
+            piano_lane_draw: false,
+            piano_lane_gesture: None,
+            piano_cc_custom: 74,
+            piano_vel_set: 100,
+            piano_vel_random: (60, 120),
+            piano_vel_seed: 1,
             browser_section: BrowserSection::Instruments,
             browser_ready: false,
             browser_width: 252.0,
@@ -625,6 +651,7 @@ impl Studio {
                 home.join("Downloads"),
             ],
             sample_paths: Vec::new(),
+            midi_paths: Vec::new(),
             plugin_paths: Vec::new(),
             plugin_selected: None,
             plugin_classes: Vec::new(),
@@ -1134,6 +1161,9 @@ impl Studio {
                         {
                             spec.source = source;
                         }
+                        if track.pitch_bend_range != daw_core::DEFAULT_PITCH_BEND_RANGE {
+                            spec.apply_pitch_bend_range(track.pitch_bend_range);
+                        }
                         builder.add_node(spec);
                         key_nodes.entry(track.id).or_default().push(id);
                         routes.push((id, destination));
@@ -1297,10 +1327,35 @@ impl Studio {
             let Ok(node) = Self::track_midi_node(track.id) else {
                 continue;
             };
-            for clip in &track.clips {
+            // Time order, so a clip's controller reset at its end lands before
+            // the next clip's first value on a shared frame.
+            let mut clips: Vec<&Clip> = track.clips.iter().collect();
+            clips.sort_by_key(|clip| clip.start.ticks());
+            for clip in clips {
                 let ClipKind::Midi(midi) = &clip.kind else {
                     continue;
                 };
+                // Controller lanes play as they are drawn: never swung.
+                for event in
+                    daw_core::clip_controller_events(&midi.controllers, clip.duration.ticks(), true)
+                {
+                    if let Ok(frame) = self.project.tempo_map.sample_frame_at(
+                        MusicalTime::from_ticks(clip.start.ticks().saturating_add(event.tick)),
+                        self.sample_rate,
+                    ) {
+                        events.push((
+                            frame,
+                            EngineCommand::LiveMidi {
+                                node,
+                                channel: 0,
+                                message: daw_engine::session::controller_message(
+                                    event.target,
+                                    event.raw,
+                                ),
+                            },
+                        ));
+                    }
+                }
                 // Groove is applied here, non-destructively, on the song grid.
                 let groove = self.clip_groove_plan(clip);
                 let notes = daw_core::groove_clip_notes(
@@ -1340,14 +1395,15 @@ impl Studio {
                 }
             }
         }
-        // NoteOff before NoteOn when sharing the same tick avoids stuck/retriggered notes.
+        // NoteOff, then controllers, then NoteOn on a shared frame: a bend
+        // or pedal lands before the note it shapes, never stuck/retriggered.
         events.sort_by_key(|(frame, command)| {
             (
                 *frame,
-                if matches!(command, EngineCommand::NoteOff { .. }) {
-                    0
-                } else {
-                    1
+                match command {
+                    EngineCommand::NoteOff { .. } => 0,
+                    EngineCommand::NoteOn { .. } => 2,
+                    _ => 1,
                 },
             )
         });
@@ -2272,7 +2328,9 @@ impl eframe::App for Studio {
                 .collect::<Vec<_>>()
         });
         for path in dropped {
-            if !self.take_sampler_file_drop(ctx, &path) {
+            if is_midi_path(&path) {
+                self.import_midi_file(&path, None);
+            } else if !self.take_sampler_file_drop(ctx, &path) {
                 self.import_audio(path);
             }
         }
@@ -2487,8 +2545,8 @@ impl eframe::App for Studio {
             self.clip_drag_origin_x = None;
             self.clip_resize_preview = None;
             self.clip_resize_drag = None;
-            self.piano_velocity_drag = None;
-            self.piano_velocity_drag_value = None;
+            self.piano_lane_gesture = None;
+            self.piano_rubber = None;
         }
     }
 }
@@ -2557,6 +2615,8 @@ include!("studio_persistence.rs");
 include!("studio_views.rs");
 include!("studio_browser.rs");
 include!("studio_piano.rs");
+include!("studio_midi_lanes.rs");
+include!("studio_midi_files.rs");
 include!("studio_session.rs");
 include!("studio_help.rs");
 include!("studio_hover_help.rs");

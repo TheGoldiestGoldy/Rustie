@@ -288,6 +288,7 @@ fn session_scene_queue_saturation_replacement_cancel_and_midi_without_ui_callbac
                     velocity: 96,
                     muted: false,
                 }],
+                ..Default::default()
             }),
         };
         let voice = SessionVoice::new(clock.clone(), track, &clip, None);
@@ -762,7 +763,7 @@ fn swung_session_midi_loops_without_allocating() {
         id: 5,
         start: MusicalTime::ZERO,
         duration: MusicalTime::from_ticks(2 * PPQ),
-        kind: ClipKind::Midi(MidiClip { notes }),
+        kind: ClipKind::Midi(MidiClip::new(notes)),
         scale_override: None,
         groove: None,
     };
@@ -792,4 +793,92 @@ fn swung_session_midi_loops_without_allocating() {
         heard |= block.iter().any(|x| x.abs() > 0.001);
     }
     assert!(heard);
+}
+
+#[test]
+fn controller_lanes_bend_and_mod_render_and_reset_without_allocating() {
+    use daw_core::{
+        Clip, ClipKind, ControllerTarget, MidiClip, MidiNote, MusicalTime, PPQ, TempoMap,
+    };
+    use daw_engine::live_plugin::LiveMidiMessage;
+    use daw_engine::session::{SessionClock, SessionVoice};
+    use std::sync::Arc;
+
+    let rate = 48_000;
+    let map = TempoMap::default();
+    let clock = Arc::new(SessionClock::new(&map, rate).unwrap());
+    let mut midi = MidiClip::new(vec![MidiNote {
+        pitch: 60,
+        start: MusicalTime::ZERO,
+        duration: MusicalTime::from_ticks(PPQ),
+        velocity: 100,
+        muted: false,
+    }]);
+    let bend = midi.controller_mut(ControllerTarget::PitchBend);
+    bend.set_point(0, 0.5, false);
+    bend.set_point(PPQ, 1.0, false);
+    midi.controller_mut(ControllerTarget::Cc(1))
+        .set_point(0, 1.0, false);
+    let clip = Clip {
+        id: 7,
+        start: MusicalTime::ZERO,
+        duration: MusicalTime::from_ticks(2 * PPQ),
+        kind: ClipKind::Midi(midi),
+        scale_override: None,
+        groove: None,
+    };
+    let tone: Arc<[StereoFrame]> = (0..48_000)
+        .map(|i| {
+            let v = (i as f32 * 0.03).sin() * 0.4;
+            StereoFrame { left: v, right: v }
+        })
+        .collect::<Vec<_>>()
+        .into();
+    let mut node = NodeSpec::midi(7);
+    node.source = Source::SoundFont {
+        instrument: Box::new(SamplerInstrument::new(
+            rate,
+            Some(tone),
+            SamplerShared::new(SamplerParams {
+                loop_on: true,
+                ..SamplerParams::default()
+            }),
+        )),
+    };
+    node.apply_pitch_bend_range(12);
+    node.session = Some(SessionVoice::new(clock, 0, &clip, Some(0)));
+    let mut builder = GraphBuilder::new(rate);
+    builder
+        .add_node(node)
+        .add_node(NodeSpec::midi(8))
+        .add_node(NodeSpec::master(99))
+        .route(7, 99, 1.0)
+        .route(8, 99, 1.0);
+    let (mut ui, mut engine) = create_engine(builder.build().unwrap());
+    ui.immediate(EngineCommand::Play).unwrap();
+    for (frame, message) in [
+        (64, LiveMidiMessage::PitchBend(12_000)),
+        (128, LiveMidiMessage::ControlChange(1, 90)),
+        (192, LiveMidiMessage::ChannelPressure(70)),
+        (256, LiveMidiMessage::ControlChange(64, 127)),
+    ] {
+        ui.schedule(ScheduledCommand {
+            at_engine_frame: frame,
+            command: EngineCommand::LiveMidi {
+                node: 8,
+                channel: 0,
+                message,
+            },
+        })
+        .unwrap();
+    }
+    ui.schedule(ScheduledCommand {
+        at_engine_frame: 40_000,
+        command: EngineCommand::Stop,
+    })
+    .unwrap();
+    let mut block = vec![0.0; 2 * 512];
+    for _ in 0..200 {
+        assert_no_alloc(|| engine.process_interleaved(&mut block, 2));
+    }
 }

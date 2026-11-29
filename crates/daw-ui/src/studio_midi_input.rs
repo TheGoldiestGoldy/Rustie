@@ -13,6 +13,7 @@ enum MidiInputEvent {
     PitchBend { channel: u8, value: u16 },
     ControlChange { channel: u8, controller: u8, value: u8 },
     ProgramChange { channel: u8, program: u8 },
+    ChannelPressure { channel: u8, value: u8 },
 }
 
 fn decode_midi_message(bytes: &[u8]) -> Option<MidiInputEvent> {
@@ -39,6 +40,7 @@ fn decode_midi_message(bytes: &[u8]) -> Option<MidiInputEvent> {
         0xb0 if bytes.len() >= 3 && note < 128 && bytes[2] < 128 =>
             Some(MidiInputEvent::ControlChange { channel, controller: note, value: bytes[2] }),
         0xc0 if note < 128 => Some(MidiInputEvent::ProgramChange { channel, program: note }),
+        0xd0 if note < 128 => Some(MidiInputEvent::ChannelPressure { channel, value: note }),
         0xe0 if bytes.len() >= 3 && note < 128 && bytes[2] < 128 =>
             Some(MidiInputEvent::PitchBend {
                 channel,
@@ -236,19 +238,33 @@ impl Studio {
                         let sent = self.midi_send(node, channel, LiveMidiMessage::Sustain(value));
                         self.midi_sustain_node[index] = (sent && value >= 64).then_some(node);
                     }
+                    if let Some(take) = self.midi_take.as_mut() {
+                        take.controller(ControllerTarget::Cc(64), u16::from(value), frame);
+                    }
                 }
                 MidiInputEvent::PitchBend { channel, value } => {
                     if let Some(node) = self.midi_selected_node() {
                         self.midi_send(node, channel, LiveMidiMessage::PitchBend(value));
                     }
+                    if let Some(take) = self.midi_take.as_mut() {
+                        take.controller(ControllerTarget::PitchBend, value, frame);
+                    }
+                }
+                MidiInputEvent::ChannelPressure { channel, value } => {
+                    if let Some(node) = self.midi_selected_node() {
+                        self.midi_send(node, channel, LiveMidiMessage::ChannelPressure(value));
+                    }
+                    if let Some(take) = self.midi_take.as_mut() {
+                        take.controller(ControllerTarget::ChannelPressure, u16::from(value), frame);
+                    }
                 }
                 MidiInputEvent::ControlChange { channel, controller, value } => {
-                    if let (Some(node), Some(driver)) =
-                        (self.midi_selected_node(), self.driver.as_mut())
-                    {
-                        let _ = driver.controller().immediate(EngineCommand::ControlChange {
-                            node, channel, controller, value,
-                        });
+                    if let Some(node) = self.midi_selected_node() {
+                        self.midi_send(node, channel,
+                            LiveMidiMessage::ControlChange(controller, value));
+                    }
+                    if let Some(take) = self.midi_take.as_mut() {
+                        take.controller(ControllerTarget::Cc(controller), u16::from(value), frame);
                     }
                 }
                 MidiInputEvent::ProgramChange { channel, program } => {

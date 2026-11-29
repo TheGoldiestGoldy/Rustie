@@ -2,6 +2,14 @@
 
 These are captures of compiled native Rusty windows. No generated concept art is presented as working UI. Images demonstrate appearance and visible state, not audio quality, measured latency or interaction correctness.
 
+## 29 November: velocity editor and controller lanes
+
+Debug build under Xvfb (1600x1000 screen) with no audio device. One 19-note clip with a crescendo and a chord at bar 3. The bottom editor and the lane were made taller by dragging their grips. The first capture shows VELOCITY stems with ember heads; the chord's stems spread apart so each one can be grabbed. The second shows the PITCH BEND lane after DRAW was turned on and a wave was painted with the mouse. The dashed line is the centre (0), the RANGE key reads ±2 st, and the readout shows the raw bend value under the pointer.
+
+![VELOCITY lane under the piano roll with stems, lane keys and velocity tools](screenshots/ember-grid-velocity-lane.png)
+
+![PITCH BEND lane with a hand-drawn wave, DRAW on and the RANGE key](screenshots/ember-grid-pitch-bend-lane.png)
+
 ## 29 November: Groove and swing
 
 Debug build under Xvfb at 1540x940 with no audio device. A two-track fixture project at 96 BPM with the project SWING at 60% on the 1/16 grid (second row of the top bar). The HATS clip is open in the piano roll; ember ghost outlines mark where each off-beat hat plays, to the right of its stored position. The GROOVE picker reads PROJECT and shows the swing it follows, with COMMIT GROOVE next to it.

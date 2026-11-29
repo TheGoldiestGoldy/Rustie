@@ -1,5 +1,15 @@
 # Changelog
 
+## 29 November 2026: Velocity editor, controller lanes and MIDI files
+
+- New VELOCITY lane under the piano roll, with a resizable height. Drag a stem to set one note, or drag through the stems with DRAW on to paint. Shift-drag draws a ramp, and Alt-drag on a note in the grid sets its velocity with a VEL readout. Notes in a chord spread apart so each stem can be grabbed.
+- Note selection: Ctrl- or Shift-click, a rubber band on empty grid, Ctrl+A, and Delete. The velocity tools act on the selection, or the whole clip when nothing is selected: SET, -10%/+10%, RAND within a range (repeatable), RAMP, COMP and EXP. Each gesture is one undo step. Note brightness follows velocity.
+- Controller lanes in the same area with one selector: PITCH BEND, MOD CC1, EXPR CC11, SUSTAIN CC64, AFTERTOUCH and any CC. Draw freehand, add, move or delete points, and Shift-drag for lines. Pitch bend has a per-track RANGE (default ±2 semitones), sent as RPN 0.
+- Controller lanes play in the Arrangement (also after a seek), in Session clips and in WAV export, and are never swung. Bend, mod and pedal return to rest at the clip end and on Stop. SAMPLER and SoundFont instruments respond to bend and mod wheel (the sampler adds vibrato), DRUM RACK responds to bend, and live plug-ins get CC, bend and aftertouch.
+- MIDI recording now also captures pitch bend, mod wheel, sustain, aftertouch and CC into lanes.
+- Standard MIDI files: import from File > Import MIDI file…, by dropping a .mid, or from the Library's midi files group. Drum and piano files open on new tracks with the file's tempo and meter, and channel 10 goes to a DRUM RACK. Export the selected clip or all MIDI tracks from the File menu. Uses `midly` (Unlicense).
+- Old projects load unchanged.
+
 ## 29 November 2026: Groove and swing
 
 - SWING in the top bar: a knob and readout from 50% (straight) to 75%, where 66% is a triplet feel, and a 1/16 or 1/8 grid key. It swings every MIDI clip: drum rack, sampler, LNF-1, SoundFonts and live plug-in instruments, because it moves note times, not sounds.

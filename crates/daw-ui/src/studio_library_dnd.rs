@@ -13,6 +13,8 @@ enum LibraryItem {
     Effect(BuiltinEffectKind),
     Plugin(PathBuf),
     Sample(PathBuf),
+    /// A Standard MIDI File.
+    Midi(PathBuf),
 }
 
 impl LibraryItem {
@@ -26,7 +28,7 @@ impl LibraryItem {
             Self::Native(bank) => daw_core::native_device(bank)
                 .map_or_else(|| (*bank).to_string(), |device| device.name.to_string()),
             Self::Effect(kind) => kind.label().to_string(),
-            Self::Plugin(path) | Self::Sample(path) => file(path),
+            Self::Plugin(path) | Self::Sample(path) | Self::Midi(path) => file(path),
         }
     }
 }
@@ -45,6 +47,8 @@ fn library_item_accepts(item: &LibraryItem, kind: Option<TrackKind>) -> bool {
         (LibraryItem::Effect(_) | LibraryItem::Plugin(_), None) => false,
         (LibraryItem::Sample(_), Some(TrackKind::Audio) | None) => true,
         (LibraryItem::Sample(_), _) => false,
+        (LibraryItem::Midi(_), Some(TrackKind::Midi) | None) => true,
+        (LibraryItem::Midi(_), _) => false,
     }
 }
 
@@ -100,6 +104,7 @@ impl Studio {
                     "Instruments go on MIDI tracks".into()
                 }
                 LibraryItem::Sample(_) => "Audio files go on Audio tracks".into(),
+                LibraryItem::Midi(_) => "MIDI files go on MIDI tracks or empty space".into(),
                 _ => "Drop effects onto a track, the FX chain or a mixer strip".into(),
             };
             return;
@@ -138,6 +143,7 @@ impl Studio {
                 }
                 self.import_audio(path);
             }
+            LibraryItem::Midi(path) => self.import_midi_file(&path, target),
         }
     }
 }
@@ -161,6 +167,10 @@ mod library_dnd_tests {
         assert!(library_item_accepts(&rack, Some(TrackKind::Midi)));
         assert!(library_item_accepts(&rack, None), "new MIDI track");
         assert!(!library_item_accepts(&rack, Some(TrackKind::Audio)));
+        let song = LibraryItem::Midi("song.mid".into());
+        assert!(library_item_accepts(&song, Some(TrackKind::Midi)));
+        assert!(library_item_accepts(&song, None), "new tracks");
+        assert!(!library_item_accepts(&song, Some(TrackKind::Audio)));
         let wav = LibraryItem::Sample("kick.wav".into());
         assert!(library_item_accepts(&wav, Some(TrackKind::Audio)));
         assert!(!library_item_accepts(&wav, Some(TrackKind::Midi)));

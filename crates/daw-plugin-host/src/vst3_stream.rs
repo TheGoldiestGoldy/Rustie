@@ -396,6 +396,19 @@ fn deliver_midi(
             }
         }
         LiveMidiMessage::PitchBend(value) => MidiEvent::PitchBend { channel, value },
+        LiveMidiMessage::ControlChange(controller, value) => {
+            if controller == 64 {
+                sustained[index] = value >= 64;
+            }
+            MidiEvent::ControlChange {
+                channel,
+                controller,
+                value,
+            }
+        }
+        LiveMidiMessage::ChannelPressure(pressure) => {
+            MidiEvent::ChannelAftertouch { channel, pressure }
+        }
         panic @ (LiveMidiMessage::Panic | LiveMidiMessage::ChannelPanic) => {
             for (i, notes) in held.iter_mut().enumerate() {
                 if panic == LiveMidiMessage::ChannelPanic && i != index {

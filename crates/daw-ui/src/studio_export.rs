@@ -24,6 +24,11 @@ fn render_mix_to_wav(
                 EngineCommand::NoteOn { node, note, velocity } => graph.note_on(node, note, velocity),
                 EngineCommand::NoteOff { node, note } => graph.note_off(node, note),
                 EngineCommand::AllNotesOff { node } => graph.all_notes_off(node),
+                // Controller lanes (CC, pitch bend, aftertouch) render as they play.
+                EngineCommand::LiveMidi { node, channel, message } =>
+                    graph.live_midi(node, channel, message),
+                EngineCommand::ControlChange { node, channel, controller, value } =>
+                    graph.control_change(node, channel, controller, value),
                 _ => {}
             }
             next += 1;

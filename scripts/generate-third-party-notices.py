@@ -34,7 +34,7 @@ LICENSE_NAME = re.compile(r"^(LICEN[CS]E|COPYING|NOTICE|UNLICENSE|COPYRIGHT|OFL|
 NESTED_NAME = re.compile(r"(LICEN[CS]E|COPYING|NOTICE|OFL|UFL)", re.I)
 # Fonts compiled into egui's default font set ship inside the binary.
 EXTRA_FILES = {"epaint_default_fonts": ["fonts/Hack-Regular.txt"]}
-SPDX_TEXTS = {"MIT", "Apache-2.0", "MPL-2.0", "CC0-1.0"}
+SPDX_TEXTS = {"MIT", "Apache-2.0", "MPL-2.0", "CC0-1.0", "Unlicense"}
 EMBEDDED_ASSETS = [
     ("Archivo Medium, Archivo Expanded ExtraBold", "OFL-1.1", "assets/fonts/OFL-Archivo.txt"),
     ("IBM Plex Mono Regular and Medium", "OFL-1.1", "assets/fonts/OFL-IBMPlexMono.txt"),

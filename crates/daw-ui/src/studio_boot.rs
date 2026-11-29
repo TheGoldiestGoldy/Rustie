@@ -260,7 +260,7 @@ struct Boot {
     /// Sample rate chosen by the audio stage, once known.
     rate: Option<u32>,
     audio_rx: Option<mpsc::Receiver<AudioBootMessage>>,
-    library_rx: Option<mpsc::Receiver<Vec<PathBuf>>>,
+    library_rx: Option<mpsc::Receiver<(Vec<PathBuf>, Vec<PathBuf>)>>,
     plugin_rx: Option<mpsc::Receiver<Vec<PathBuf>>>,
     soundfont_rx: Option<mpsc::Receiver<Vec<PathBuf>>>,
     soundfont_requested: Option<Vec<String>>,
@@ -486,9 +486,10 @@ impl Boot {
             return;
         }
         match poll_boot_worker(&mut self.library_rx) {
-            Ok(Some(paths)) => {
+            Ok(Some((paths, midi))) => {
                 self.detail(stage, format!("{} SAMPLES", paths.len()));
                 self.studio.sample_paths = paths;
+                self.studio.midi_paths = midi;
                 self.seq.finish(stage);
                 self.mark_browser_ready();
             }
