@@ -495,7 +495,14 @@ fn eg_key(
         eg_led(&painter, Pos2::new(body.right() - 7.0, body.top() + 7.0), on, led_color);
     }
     let text_color = if style == EgKeyStyle::Record { EG_REC } else if on && style == EgKeyStyle::Toggle { EG_EMBER } else { text };
-    painter.text(body.center(), egui::Align2::CENTER_CENTER, label, eg_mono(11.0), text_color);
+    if label == "●" {
+        // Archivo has no black circle; paint it so the key never shows tofu.
+        painter.circle_filled(body.center(), 6.5, text_color);
+        return response;
+    }
+    let glyph = label.chars().count() <= 2;
+    painter.text(body.center(), egui::Align2::CENTER_CENTER, label,
+        if glyph { eg_ui(16.0) } else { eg_mono(11.0) }, text_color);
     response
 }
 
@@ -557,6 +564,7 @@ fn eg_knob(ui: &mut egui::Ui, value: &mut f32, diameter: f32, light: bool) -> eg
 /// Polyline oscilloscope with glow, from the newest samples of a ring.
 fn eg_scope(painter: &egui::Painter, rect: Rect, samples: &[f32]) {
     painter.rect_filled(rect, 3.0, Color32::from_rgb(3, 3, 3));
+    painter.rect_stroke(rect, 3.0, Stroke::new(1.0_f32, EG_LINE2), egui::StrokeKind::Inside);
     painter.line_segment(
         [Pos2::new(rect.left(), rect.center().y), Pos2::new(rect.right(), rect.center().y)],
         Stroke::new(1.0_f32, EG_LINE),
@@ -586,6 +594,92 @@ fn eg_label(painter: &egui::Painter, pos: Pos2, align: egui::Align2, text: &str,
         .flat_map(|ch| [ch, '\u{2009}'])
         .collect();
     painter.text(pos, align, spaced.trim_end(), eg_mono(9.5), color)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EgGlyph {
+    Square,
+    Circle,
+    Wave,
+}
+
+/// Group header band inside a list: spaced mono label on carbon, optional count.
+fn eg_group_row(ui: &mut egui::Ui, label: &str, count: Option<usize>) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, EG_CARBON);
+    eg_label(&painter, rect.left_center() + Vec2::new(8.0, 0.0), egui::Align2::LEFT_CENTER, label, EG_ASH);
+    if let Some(count) = count {
+        painter.text(rect.right_center() - Vec2::new(8.0, 0.0), egui::Align2::RIGHT_CENTER,
+            count.to_string(), eg_mono(9.5), EG_SMOKE);
+    }
+}
+
+/// 28 px library row: glyph, name (truncated), mono tag on the right.
+fn eg_list_row(
+    ui: &mut egui::Ui,
+    glyph: EgGlyph,
+    name: &str,
+    tag: &str,
+    selected: bool,
+    enabled: bool,
+) -> egui::Response {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), sense);
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let painter = ui.painter_at(rect);
+    if selected {
+        painter.rect_filled(rect, 0.0, EG_GRAPHITE);
+        painter.rect_filled(Rect::from_min_size(rect.min, Vec2::new(2.0, rect.height())), 0.0, EG_EMBER);
+    } else if response.hovered() && enabled {
+        painter.rect_filled(rect, 0.0, EG_CARBON);
+    }
+    painter.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0_f32, Color32::from_rgb(15, 15, 16)));
+    let ink = if !enabled { EG_SMOKE } else if selected { EG_EMBER } else { EG_ASH };
+    let icon = Rect::from_center_size(rect.left_center() + Vec2::new(14.0, 0.0), Vec2::splat(11.0));
+    match glyph {
+        EgGlyph::Square => {
+            painter.rect_stroke(icon, 2.0, Stroke::new(1.2_f32, ink), egui::StrokeKind::Inside);
+        }
+        EgGlyph::Circle => {
+            painter.circle_stroke(icon.center(), 5.5, Stroke::new(1.2_f32, ink));
+        }
+        EgGlyph::Wave => {
+            let points = (0..=10)
+                .map(|step| {
+                    let x = icon.left() + step as f32 * icon.width() / 10.0;
+                    let y = icon.center().y + (step as f32 * 1.7).sin() * 4.0 * (1.0 - step as f32 / 12.0);
+                    Pos2::new(x, y)
+                })
+                .collect();
+            painter.add(egui::Shape::line(points, Stroke::new(1.2_f32, ink)));
+        }
+    }
+    let tag_rect = painter.text(rect.right_center() - Vec2::new(8.0, 0.0), egui::Align2::RIGHT_CENTER,
+        tag, eg_mono(9.5), EG_SMOKE);
+    let name_left = rect.left() + 28.0;
+    let max_width = (tag_rect.left() - 8.0 - name_left).max(10.0);
+    let galley = ui.painter().layout(
+        name.to_string(),
+        eg_ui(12.0),
+        if enabled { EG_BONE } else { EG_SMOKE },
+        f32::INFINITY,
+    );
+    let text = if galley.size().x > max_width {
+        // Truncate with an ellipsis to the space left of the tag.
+        let mut cut = name.to_string();
+        while !cut.is_empty() && ui.painter().layout_no_wrap(format!("{cut}…"), eg_ui(12.0), EG_BONE).size().x > max_width {
+            cut.pop();
+        }
+        format!("{cut}…")
+    } else {
+        name.to_string()
+    };
+    painter.text(Pos2::new(name_left, rect.center().y), egui::Align2::LEFT_CENTER, text,
+        eg_ui(12.0), if enabled { EG_BONE } else { EG_SMOKE });
+    response
 }
 
 /// Panel surface: black with a hairline, no grey fill soup.

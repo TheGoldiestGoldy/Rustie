@@ -102,6 +102,8 @@ pub struct Studio {
     media: HashMap<PathBuf, PreparedAudio>,
     driver: Option<AudioDriver>,
     parked_driver: Option<ParkedDriver>,
+    master_meter: EgMeter,
+    scope_history: std::collections::VecDeque<f32>,
     output_warm_attempted: bool,
     backend: Backend,
     show_devices: bool,
@@ -464,6 +466,8 @@ impl Studio {
             media: HashMap::new(),
             driver: None,
             parked_driver: None,
+            master_meter: EgMeter::default(),
+            scope_history: std::collections::VecDeque::with_capacity(128),
             output_warm_attempted: false,
             // Desktop PulseAudio usually owns the physical audio interface;
             // direct ALSA often opens a discovered but busy device.
