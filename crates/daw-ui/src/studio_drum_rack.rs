@@ -583,6 +583,14 @@ impl Studio {
             ui.weak("Native instruments live on MIDI tracks. Select or add a MIDI track.");
             return;
         }
+        if self.native_device_of(track_id).is_some() {
+            // PNO-1, EPN-1, SYN-1 or FM-1 (studio_native_devices.rs).
+            egui::ScrollArea::both()
+                .id_salt(("builtin_device_scroll", track_id))
+                .auto_shrink([false, false])
+                .show(ui, |ui| self.draw_native_device(ui));
+            return;
+        }
         egui::ScrollArea::both()
             .id_salt(("native_device_scroll", track_id))
             .auto_shrink([false, false])
