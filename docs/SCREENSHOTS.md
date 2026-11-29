@@ -2,6 +2,32 @@
 
 These are captures of compiled native Rusty windows. No generated concept art is presented as working UI. Images demonstrate appearance and visible state, not audio quality, measured latency or interaction correctness.
 
+## 29 November: Ember/Grid redesign
+
+These are debug builds of branch `claude/project-thread-3mmu64`, captured under Xvfb at 1600x1000. They play the built-in demo through a PulseAudio null sink, so no speakers were involved. The meters show real engine peaks. Nothing in them is mocked.
+
+### Arrangement, stopped
+
+The first clip is selected, and the quick-start guide is open.
+
+![Ember/Grid arrangement with dot-grid lanes, header-band clips and crop-mark selection](screenshots/ember-grid-arrangement.png)
+
+### Arrangement, playing
+
+The playhead wake and the per-track meters are visible.
+
+![Ember/Grid arrangement while playing, with the playhead wake](screenshots/ember-grid-arrangement-playing.png)
+
+### Mixer, playing
+
+The channel meters follow the faders (100%, 34% and 22%).
+
+![Ember/Grid mixer with live per-channel segment meters](screenshots/ember-grid-mixer-playing.png)
+
+### Session
+
+![Ember/Grid session grid with header-band clip slots and launch keys](screenshots/ember-grid-session.png)
+
 ## 22 November: microphone workflow candidate
 
 The mic agent captured these in a native GUI acceptance run against base `bf52dee0003b` plus its working-tree mic changes. The title's base SHA alone does **not** reproduce that candidate. These captures predate the final combined mic/seek snapshot and are labeled accordingly. The QA media itself is not published.

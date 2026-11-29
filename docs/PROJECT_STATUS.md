@@ -2,6 +2,15 @@
 
 **Development preview. Beta 1 remains NO-GO. Both requested agent updates are not fully accepted.**
 
+## 23 November experimental instrument work
+
+These foundations are on main (from draft PR #2):
+
+- **sf-16:** a 16-channel SoundFont engine with per-part program, controller, tuning, sustain, pitch-bend and mute/solo state. The engine and MIDI plumbing are implemented, but a dedicated 16-part editor is not.
+- **LNF-1:** an original 32-voice piano-style instrument and native Devices panel. Its 20 parameters persist per track and update active sources through atomics. It is not sample-parity with the referenced GPL plug-in, and it includes no third-party samples.
+
+This is code-level evidence only. Manual LNF-1 GUI acceptance, physical MIDI, speaker or headphone listening, and hardware latency were not tested. General host automation and undo, and LNF-1 telemetry, remain unfinished.
+
 ## Latest workstreams
 
 | Workstream | Implementation | Verification and remaining work |

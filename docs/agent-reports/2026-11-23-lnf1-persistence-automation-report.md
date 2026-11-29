@@ -1,7 +1,7 @@
 # Rustie Agent Report: 2026-11-23 / LNF-1 persistence and live parameters
 
 > **Status:** Implemented for state persistence and lock-free live parameter updates. Sample parity, general DAW automation and manual GUI/audio acceptance remain outside this pass.
-> **Workspace:** `/home/johnny/Rusty/rustie-publication-2026-11-22`
+> **Workspace:** isolated local publication worktree (absolute path omitted)
 
 ## 1. What I implemented
 
