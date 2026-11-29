@@ -842,6 +842,13 @@ impl Studio {
                     track.record_input_channels = channels;
                     self.dirty = true;
                 }
+                if started_transport {
+                    // The engine applies the queued Seek and Play on its next
+                    // callback. Until then its reported frame is wherever the
+                    // previous playback stopped, which would place the take
+                    // that far from the beat.
+                    self.wait_for_engine_transport();
+                }
                 let arm_frame = self.midi_transport_frame();
                 let armed_ns = arm_capture(&parts.clock);
                 let output_delay_frames = self.driver.as_ref().map_or(0, |driver| {
@@ -890,6 +897,23 @@ impl Studio {
                 }
                 self.error = Some(error);
             }
+        }
+    }
+
+    /// Block (briefly) until the output callback has run at least once after
+    /// the commands queued so far, so `midi_transport_frame` reports the new
+    /// transport position rather than the stale one from before Play.
+    fn wait_for_engine_transport(&self) {
+        let Some(driver) = self.driver.as_ref() else { return };
+        let telemetry = driver.telemetry();
+        let queued_at = telemetry.callbacks.load(Ordering::Acquire);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        // The callback in progress when Play was queued may have drained its
+        // inbox already, so wait for one full callback after it.
+        while telemetry.callbacks.load(Ordering::Acquire) < queued_at.saturating_add(2)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_micros(500));
         }
     }
 

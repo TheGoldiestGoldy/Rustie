@@ -165,6 +165,21 @@ fn trim_midi_left(notes: &[MidiNote], delta_ticks: i64) -> Vec<MidiNote> {
     kept
 }
 
+/// Crops MIDI notes to a clip of `clip_ticks`: notes starting at or after
+/// the end are dropped and notes crossing it are shortened to end there.
+fn trim_midi_right(notes: &[MidiNote], clip_ticks: i64) -> Vec<MidiNote> {
+    notes
+        .iter()
+        .filter(|note| note.start.ticks() < clip_ticks)
+        .map(|note| {
+            let mut kept = *note;
+            let end = note.start.ticks().saturating_add(note.duration.ticks()).min(clip_ticks);
+            kept.duration = MusicalTime::from_ticks(end.saturating_sub(note.start.ticks()).max(1));
+            kept
+        })
+        .collect()
+}
+
 /// Split note data at a relative clip tick. Crossing notes are divided; no
 /// note extends outside its resulting clip's timeline.
 fn split_midi_notes(notes: &[MidiNote], at_tick: i64) -> (Vec<MidiNote>, Vec<MidiNote>) {
@@ -351,9 +366,13 @@ impl Studio {
                         }),
                         ClipKind::Midi(_) => i64::MAX,
                     };
-                    clip.duration = MusicalTime::from_ticks(clamped_right_duration(
-                        tick_delta, duration, max_ticks,
-                    ));
+                    let new_duration = clamped_right_duration(tick_delta, duration, max_ticks);
+                    clip.duration = MusicalTime::from_ticks(new_duration);
+                    // Like a left trim or a split, a right trim removes the cut
+                    // notes, so nothing is left behind past the new end.
+                    if let ClipKind::Midi(midi) = &mut clip.kind {
+                        midi.notes = trim_midi_right(&midi.notes, new_duration);
+                    }
                 }
                 ClipTrimEdge::Left => {
                     let mut applied = clamped_left_trim(tick_delta, start, duration);
@@ -1109,6 +1128,16 @@ mod clip_edit_tests {
         let crossing = trim_midi_left(&[note(240, 480)], 300);
         assert_eq!(crossing[0].start.ticks(), 0);
         assert_eq!(crossing[0].duration.ticks(), 420);
+    }
+
+    #[test]
+    fn midi_right_trim_drops_cut_notes_and_shortens_crossing_ones() {
+        let notes = [note(0, 480), note(720, 480), note(960, 480), note(1500, 10)];
+        let trimmed = trim_midi_right(&notes, 960);
+        assert_eq!(trimmed.len(), 2, "notes at or past the new end are gone");
+        assert_eq!(trimmed[0].duration.ticks(), 480);
+        assert_eq!(trimmed[1].start.ticks(), 720);
+        assert_eq!(trimmed[1].duration.ticks(), 240, "crossing note ends at the edge");
     }
 
     #[test]
