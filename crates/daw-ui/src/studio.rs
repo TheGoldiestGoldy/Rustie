@@ -147,6 +147,9 @@ pub struct Studio {
     /// capture at project save. The audio callback never touches this map.
     live_clap_controls: HashMap<u64, LivePluginControl>,
     show_tutorial: bool,
+    hover_help: HoverHelp,
+    top_bar_left_end: f32,
+    top_bar_scope_rect: Rect,
     recorder: Option<ActiveRecording>,
     input_monitor_enabled: bool,
     /// Monitor ring allocated before a take starts so enabling direct
@@ -526,6 +529,9 @@ impl Studio {
             live_plugin_runtimes: HashMap::new(),
             live_clap_controls: HashMap::new(),
             show_tutorial: !Self::tutorial_marker().exists(),
+            hover_help: HoverHelp::default(),
+            top_bar_left_end: 0.0,
+            top_bar_scope_rect: Rect::NOTHING,
             recorder: None,
             input_monitor_enabled: false,
             pending_monitor: None,
@@ -1870,11 +1876,16 @@ impl Studio {
             .exact_height(self.detail_height)
             .show(ctx, |ui| {
                 self.detail_rect = ui.max_rect();
+                help_region(ui, ui.max_rect(), match self.detail {
+                    Detail::Clip => "EDITOR",
+                    Detail::Fx => "DEVICE",
+                    Detail::Mixer => "MIXER",
+                });
                 let (grip, grip_response) = ui.allocate_exact_size(
                     Vec2::new(ui.available_width(), 7.0), Sense::click_and_drag());
                 let grip_response = grip_response
                     .on_hover_cursor(egui::CursorIcon::ResizeVertical)
-                    .on_hover_text("Drag to resize the editor. Double-click resets.");
+                    .help("EDITOR SIZE", "Drag to resize the panel. Double-click resets.");
                 ui.painter().hline(
                     (grip.center().x - 18.0)..=(grip.center().x + 18.0), grip.center().y,
                     Stroke::new(2.0_f32, if grip_response.hovered() || grip_response.dragged() {
@@ -1889,16 +1900,18 @@ impl Studio {
                 }
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("EDITOR").strong().size(11.0).color(ACCENT));
-                    ui.selectable_value(&mut self.detail, Detail::Clip, "PIANO ROLL / CLIP");
+                    ui.selectable_value(&mut self.detail, Detail::Clip, "PIANO ROLL / CLIP")
+                        .help("CLIP EDITOR", "Edit the selected clip's notes or audio.");
                     ui.selectable_value(&mut self.detail, Detail::Fx, "FX CHAIN")
-                        .on_hover_text("Effects and plug-in inserts on the selected track");
-                    ui.selectable_value(&mut self.detail, Detail::Mixer, "MIXER");
+                        .help("FX CHAIN", "Effects and plug-in inserts on the selected track.");
+                    ui.selectable_value(&mut self.detail, Detail::Mixer, "MIXER")
+                        .help("MIXER", "Faders, pan, mute and solo for every track.");
 
                     ui.separator();
                     if self.detail == Detail::Fx {
                         ui.weak("Track");
                     } else if let Some((track, _)) = self.selected_clip_pair() {
-                        ui.label(&track.name);
+                        ui.label(&track.name).help("CLIP TRACK", "The track that holds the clip being edited.");
                     } else {
                         ui.weak("Select a clip");
                     }
@@ -1964,13 +1977,14 @@ impl Studio {
                                 ui.label("Choose this track's input, then record or import audio.");
                                 if ui
                                     .button(input_button)
-                                    .on_hover_text("Open Audio / MIDI devices for this Audio track")
+                                    .help("INPUT", "Open Audio / MIDI devices to choose this track's input.")
                                     .clicked()
                                 {
                                     self.device_tab = DeviceTab::Hardware;
                                     self.show_devices = true;
                                 }
-                                if ui.button("＋ Import WAV / FLAC / MP3…").clicked()
+                                if ui.button("＋ Import WAV / FLAC / MP3…")
+                                    .help("IMPORT", "Add an audio file to this track.").clicked()
                                     && let Some(path) = Self::pick_path(false, true) {
                                     self.session_append_audio(id, path);
                                 }
@@ -1978,7 +1992,7 @@ impl Studio {
                                     "■ Stop recording and keep take"
                                 } else {
                                     "● Arm and record this track"
-                                }).clicked() {
+                                }).help("RECORD", "Arm this track and record. Click again to stop.").clicked() {
                                     if self.recorder.is_none()
                                         && !self.project.track_mut(id).is_some_and(|t| t.armed) {
                                         toggle_track_arm(&mut self.project.tracks, id);
@@ -2026,7 +2040,7 @@ impl Studio {
                 }
                 ui.separator();
                 ui.small("F3 Devices · Tab switches view · Help opens the guide")
-                    .on_hover_text("Space plays or stops. Shift+Tab switches the editor. Ctrl+C/V copies and pastes clips. S splits and Delete removes the selected clip. Q toggles snap; right-click the timeline for grid spacing. Arrow keys move the selected clip on the grid (Shift: a bar; Up/Down: next track), or seek by bar with nothing selected. Ctrl+Z/Y undoes or redoes an edit.");
+                    .help("SHORTCUTS", "Space plays or stops. Shift+Tab switches the editor. Ctrl+C/V copies and pastes clips. S splits and Delete removes the selected clip. Q toggles snap; right-click the timeline for grid spacing. Arrow keys move the selected clip on the grid (Shift: a bar; Up/Down: next track), or seek by bar with nothing selected. Ctrl+Z/Y undoes or redoes an edit.");
             });
         });
     }
@@ -2344,6 +2358,7 @@ impl eframe::App for Studio {
             ctx.request_repaint_after(Duration::from_millis(32));
         }
 
+        self.begin_hover_help(ctx);
         self.studio_transport(ctx);
         self.footer(ctx);
         // Side panel first, so the browser spans both the arrangement and
@@ -2355,6 +2370,15 @@ impl eframe::App for Studio {
         self.draw_delete_window(ctx);
         self.draw_clip_delete_window(ctx);
         egui::CentralPanel::default().show(ctx, |ui| {
+            help_region(
+                ui,
+                ui.max_rect(),
+                if self.view == View::Arrangement {
+                    "ARRANGEMENT"
+                } else {
+                    "SESSION"
+                },
+            );
             ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new(if self.view == View::Arrangement {
@@ -2388,7 +2412,10 @@ impl eframe::App for Studio {
                 .default_width(720.0)
                 .default_height(450.0)
                 .open(&mut open)
-                .show(ctx, |ui| self.device_editor(ui));
+                .show(ctx, |ui| {
+                    help_region(ui, ui.max_rect(), "DEVICES");
+                    self.device_editor(ui);
+                });
             if !open {
                 self.show_devices = false;
             }
@@ -2401,6 +2428,7 @@ impl eframe::App for Studio {
         if self.show_tutorial {
             self.tutorial_window(ctx);
         }
+        self.finish_hover_help(ctx);
         if self.view != View::Arrangement
             || self.arrangement_selection.last().copied() != self.selected_clip
         {
@@ -2489,6 +2517,7 @@ include!("studio_browser.rs");
 include!("studio_piano.rs");
 include!("studio_session.rs");
 include!("studio_help.rs");
+include!("studio_hover_help.rs");
 include!("studio_recording.rs");
 include!("studio_midi_input.rs");
 include!("studio_midi_recording.rs");

@@ -1,5 +1,13 @@
 # Changelog
 
+## Wave 1, lane B: hover-help readout — 29 November 2026
+
+- New LCD readout in the top bar, just left of the output scope, at the scope's height. It describes whatever the pointer is over in two short mono lines: an ember UPPERCASE title and a plain sentence. Knobs show their live value while you turn them. With nothing under the pointer it reads "Point at anything for help."
+- Generic source: `Response::help(TITLE, body)` for titled copy; any plain `.on_hover_text` tooltip is read back automatically (titled by the panel: TOP BAR, LIBRARY, ARRANGEMENT, SESSION, EDITOR, DEVICE, MIXER, DEVICES); buttons with no tooltip show their own label. The most specific widget wins.
+- Copy written for the transport and top bar, track headers, clips, lanes, ruler, loop bracket, automation lanes, Session grid, mixer strips, Library rows, editor tabs and piano-roll tools, and every device knob (COMP incl. the sidechain row, EQ3, EQ8, reverbs, LNF-1).
+- View menu (or right-click the readout): Readout, Tooltips or Readout and tooltips. In readout mode floating tooltips appear only when the text does not fit or the readout is hidden. Saved in `~/.config/rustie/hover-help`.
+- Top bar fits narrower windows: the time signature is now set by clicking the 4/4 on the tempo LCD (the two drop-downs are gone), and below about 1480 px keys, LCDs and the scope shrink. The readout gives way first and hides below 168 px; nothing overlaps at 1280 px.
+
 ## Wave 1, lane B: small loading window — 29 November 2026
 
 - Rusty now opens as a small 420 x 140 loading window (black, dot-matrix RUSTY wordmark, version and commit, one segmented ember progress bar, stage label and detail). It grows into the main window (saved size or 1540 x 940, decorations on, centred where the platform allows) only when every stage has finished: FONTS, AUDIO ENGINE (output stream open and delivering buffers), LIBRARY, PLUG-IN SCAN, PROJECT (`--project` parsed and its audio decoded), SOUNDFONTS (project banks and the default bank parsed), READY.

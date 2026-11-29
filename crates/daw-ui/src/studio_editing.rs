@@ -120,7 +120,7 @@ fn grid_menu(ui: &mut egui::Ui, current: ArrangeGrid, snap: bool, choice: &mut O
             }
         }
         ui.separator();
-        if ui.radio(!snap, "Snap off").on_hover_text("Q toggles snapping").clicked() {
+        if ui.radio(!snap, "Snap off").help("SNAP OFF", "Turn snapping off. Key Q toggles it.").clicked() {
             *choice = Some(GridChoice::SnapOff);
             ui.close();
         }

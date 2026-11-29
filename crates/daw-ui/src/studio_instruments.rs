@@ -449,11 +449,11 @@ impl Studio {
     fn draw_mini_keyboard(&mut self, ui: &mut egui::Ui) {
         ui.label(egui::RichText::new("MINI KEYBOARD").size(10.0).color(STUDIO_DIM));
         ui.horizontal(|ui| {
-            if ui.small_button("Octave -").on_hover_text("Shift the keyboard down one octave").clicked() {
+            if ui.small_button("Octave -").help("OCTAVE DOWN", "Move the computer keyboard down one octave.").clicked() {
                 self.keyboard_octave = (self.keyboard_octave - 1).clamp(-2, 3);
             }
             ui.label(format!("C{}", 4 + self.keyboard_octave));
-            if ui.small_button("Octave +").on_hover_text("Shift the keyboard up one octave").clicked() {
+            if ui.small_button("Octave +").help("OCTAVE UP", "Move the computer keyboard up one octave.").clicked() {
                 self.keyboard_octave = (self.keyboard_octave + 1).clamp(-2, 3);
             }
             ui.weak("Hold a key to play. Computer keys: Z X C V B N M , . / (white) · A D G H J L ; (black) · [ ] octave.");
@@ -639,7 +639,7 @@ impl Studio {
         if self.soundfont_banks.is_empty() {
             ui.colored_label(SUNSET, "No SoundFont bank installed.");
             ui.weak("Drop a .sf2 into assets/soundfonts/ (see its README) and rescan.");
-            if ui.button("Rescan SoundFonts").clicked() {
+            if ui.button("Rescan SoundFonts").help("RESCAN", "Look again for SoundFont banks.").clicked() {
                 *rescan = true;
             }
             return;
@@ -659,7 +659,7 @@ impl Studio {
             if presets.is_empty() {
                 continue;
             }
-            egui::CollapsingHeader::new(category.label())
+            let shown = egui::CollapsingHeader::new(category.label())
                 .id_salt(("sf_category", category as usize))
                 .default_open(category == InstrumentCategory::PianosKeys)
                 .show(ui, |ui| {
@@ -672,7 +672,7 @@ impl Studio {
                         let button = ui
                             .add(egui::Button::new(egui::RichText::new(label).size(11.5))
                                 .sense(Sense::click_and_drag()))
-                            .on_hover_text(format!(
+                            .help(preset.name, format!(
                                 "Assign {} (GM program {}) to a MIDI track. Drag onto a MIDI track, or onto empty space for a new one.",
                                 preset.name, preset.program
                             ));
@@ -682,6 +682,7 @@ impl Studio {
                         }
                     }
                 });
+            shown.header_response.help("INSTRUMENTS", format!("{}. Click to open or close the list.", category.label()));
         }
     }
 }

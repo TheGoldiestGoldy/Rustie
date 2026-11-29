@@ -60,6 +60,16 @@ The main window after the loading window finished, at 1540 x 940 and centred.
 
 ![Main window opened after loading, project with audio track](screenshots/loading-then-main-window.png)
 
+### Hover-help readout (29 November, wave 1 lane B)
+
+Debug build under Xvfb at 1600x1000, demo project with COMP and EQ3 on Sine Bassline. The readout sits in the top bar just left of the output scope. At 1540 px the pointer rests on the COMP RATIO knob; the readout shows the live value.
+
+![Hover-help readout at 1540 px describing the COMP RATIO knob](screenshots/hover-help-readout-1540.png)
+
+At 1280 px the keys and LCDs are trimmed and the readout narrows; here the pointer is on a track's mute key.
+
+![Hover-help readout at 1280 px describing a track mute key](screenshots/hover-help-readout-1280.png)
+
 ## 22 November: microphone workflow candidate
 
 The mic agent captured these in a native GUI acceptance run against base `bf52dee0003b` plus its working-tree mic changes. The title's base SHA alone does **not** reproduce that candidate. These captures predate the final combined mic/seek snapshot and are labeled accordingly. The QA media itself is not published.

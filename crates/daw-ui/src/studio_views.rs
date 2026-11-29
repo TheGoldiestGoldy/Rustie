@@ -11,6 +11,50 @@ const SUNSET: Color32 = ACCENT_BRIGHT;
 const RECORDING_RED: Color32 = Color32::from_rgb(255, 132, 121);
 const RECORDING_FILL: Color32 = Color32::from_rgb(74, 28, 31);
 
+/// Row-1 sizes of the top bar. Below `TOP_BAR_COMPACT_BELOW` points of row
+/// width the keys, LCDs and scope shrink so nothing overlaps at 1280 px.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TopBarMetrics {
+    mode_key: f32,
+    transport_key: f32,
+    play_key: f32,
+    click_key: f32,
+    position_lcd: f32,
+    position_pitch: f32,
+    clock_x: f32,
+    clock_pitch: f32,
+    tempo_lcd: f32,
+    tempo_pitch: f32,
+    signature_x: f32,
+    signature_pitch: f32,
+    scope: f32,
+    meter: f32,
+    spacing: f32,
+    group_gap: f32,
+}
+
+const TOP_BAR_COMPACT_BELOW: f32 = 1460.0;
+
+impl TopBarMetrics {
+    fn for_width(row_width: f32) -> Self {
+        if row_width >= TOP_BAR_COMPACT_BELOW {
+            Self {
+                mode_key: 44.0, transport_key: 40.0, play_key: 48.0, click_key: 52.0,
+                position_lcd: 268.0, position_pitch: 3.2, clock_x: 158.0, clock_pitch: 2.2,
+                tempo_lcd: 150.0, tempo_pitch: 3.0, signature_x: 112.0, signature_pitch: 1.9,
+                scope: 120.0, meter: 112.0, spacing: 5.0, group_gap: EG_GRID,
+            }
+        } else {
+            Self {
+                mode_key: 38.0, transport_key: 34.0, play_key: 42.0, click_key: 46.0,
+                position_lcd: 216.0, position_pitch: 2.6, clock_x: 127.0, clock_pitch: 1.75,
+                tempo_lcd: 128.0, tempo_pitch: 2.6, signature_x: 96.0, signature_pitch: 1.7,
+                scope: 96.0, meter: 96.0, spacing: 3.0, group_gap: 5.0,
+            }
+        }
+    }
+}
+
 fn arrangement_track_height(track: &Track) -> f32 {
     if track.kind == TrackKind::Audio { AUDIO_TRACK_ROW_H } else { TRACK_ROW_H }
 }
@@ -60,8 +104,12 @@ fn paint_input_meter(
         painter.rect_filled(Rect::from_min_size(bar.min, Vec2::new(bar.width() * fill, bar.height())),
             2.0, if peak >= 1.0 { RECORDING_RED } else { ACCENT_BRIGHT });
     }
-    ui.interact(rect, egui::Id::new(("track_input_meter", ui.id(), track_id)), Sense::hover())
-        .on_hover_text_at_pointer(meter.and_then(|meter| meter.error.as_deref())
+    let response = ui.interact(rect, egui::Id::new(("track_input_meter", ui.id(), track_id)), Sense::hover());
+    if response.hovered() {
+        hover_help_record(ui.ctx(), "INPUT METER", meter.and_then(|meter| meter.error.as_deref())
+            .unwrap_or("Input level, -60 to 0 dBFS."), rect);
+    }
+    response.on_hover_text_at_pointer(meter.and_then(|meter| meter.error.as_deref())
             .unwrap_or("Physical input peak (−60 to 0 dBFS), independent of software monitoring"));
 }
 
@@ -162,11 +210,16 @@ impl Studio {
                 .stroke(Stroke::new(1.0_f32, EG_LINE))
                 .inner_margin(egui::Margin::symmetric(12, 6)))
             .show(ctx, |ui| {
+                help_region(ui, ui.max_rect(), "TOP BAR");
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                 ui.spacing_mut().button_padding = Vec2::new(8.0, 3.0);
                 let recording = self.recorder.is_some() || self.midi_take.is_some();
                 // ---- Row 1: brand · mode keys · transport keys · LCDs · meters
                 ui.horizontal(|ui| {
+                    // Narrow windows trim keys, LCDs and the scope; the hover
+                    // readout gives way first, then hides (top_bar_metrics).
+                    let metrics = TopBarMetrics::for_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.x = metrics.spacing;
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.horizontal(|ui| {
@@ -177,57 +230,62 @@ impl Studio {
                         ui.label(egui::RichText::new(format!("{} · {}",
                             crate::RUSTY_DISPLAY_VERSION, crate::RUSTY_BUILD_SHA).to_uppercase())
                             .font(eg_mono(9.0)).color(EG_SMOKE))
-                            .on_hover_text("Exact compiled version and source commit of this Rusty build");
+                            .help("BUILD", "The exact version and source commit of this Rusty build.");
                     });
-                    ui.add_space(EG_GRID);
-                    let key = Vec2::new(46.0, 40.0);
+                    ui.add_space(metrics.group_gap);
+                    let key = Vec2::new(metrics.mode_key, 40.0);
                     if eg_key(ui, "mode_arr", key, "ARR", self.view == View::Arrangement, EgKeyStyle::Toggle)
-                        .on_hover_text("Edit the song timeline · Tab switches views").clicked() {
+                        .help("ARRANGEMENT", "Edit the song on the timeline. Tab switches views.").clicked() {
                         self.change_view(View::Arrangement);
                     }
                     if eg_key(ui, "mode_ses", key, "SES", self.view == View::Session, EgKeyStyle::Toggle)
-                        .on_hover_text("Launch clips and scenes · Tab switches views").clicked() {
+                        .help("SESSION", "Launch clips and scenes live. Tab switches views.").clicked() {
                         self.change_view(View::Session);
                     }
                     if eg_key(ui, "mode_mix", key, "MIX", self.detail == Detail::Mixer, EgKeyStyle::Toggle)
-                        .on_hover_text("Show the mixer in the lower panel").clicked() {
+                        .help("MIXER", "Show or hide the mixer in the lower panel.").clicked() {
                         self.detail = if self.detail == Detail::Mixer { Detail::Clip } else { Detail::Mixer };
                     }
-                    ui.add_space(EG_GRID);
-                    let transport = Vec2::new(40.0, 40.0);
+                    ui.add_space(metrics.group_gap);
+                    let transport = Vec2::new(metrics.transport_key, 40.0);
                     if eg_key(ui, "home", transport, "|◀", false, EgKeyStyle::Toggle)
-                        .on_hover_text("Return to the beginning (Home)").clicked() {
+                        .help("RETURN", "Back to the start of the song. Key: Home.").clicked() {
                         self.playhead_frame = 0;
                         action = Some("refresh");
                     }
                     if eg_key(ui, "stop", transport, "■", false, EgKeyStyle::Toggle)
-                        .on_hover_text("Stop").clicked() { action = Some("stop"); }
+                        .help("STOP", "Stop playback and recording.").clicked() { action = Some("stop"); }
                     let is_playing = self.playing;
-                    if eg_key(ui, "play", Vec2::new(48.0, 40.0), if is_playing { "II" } else { "▶" },
+                    if eg_key(ui, "play", Vec2::new(metrics.play_key, 40.0), if is_playing { "II" } else { "▶" },
                         is_playing, EgKeyStyle::Primary)
-                        .on_hover_text(if is_playing { "Pause playback" } else { "Play (Space)" }).clicked() {
+                        .help(if is_playing { "PAUSE" } else { "PLAY" }, if is_playing {
+                            "Pause here. Key: Space."
+                        } else {
+                            "Play from the playhead. Key: Space."
+                        }).clicked() {
                         action = Some(if is_playing { "pause" } else { "play" });
                     }
                     let midi_track_selected = self.selected_track.is_some_and(|id| self.project.tracks.iter()
                         .any(|track| track.id == id && track.kind == TrackKind::Midi));
                     if eg_key(ui, "record", transport, if recording { "■" } else { "●" }, recording, EgKeyStyle::Record)
-                        .on_hover_text(if self.midi_take.is_some() {
-                            "Finish MIDI take and add an editable clip to the selected MIDI track"
+                        .help("RECORD", if self.midi_take.is_some() {
+                            "Finish the MIDI take as a new clip."
                         } else if self.recorder.is_some() {
-                            "Stop and save recording as WAV on the selected audio track"
+                            "Stop and keep the take as a WAV clip."
                         } else if midi_track_selected {
-                            "Record keyboard notes into a new MIDI clip (connect MIDI in Devices)"
+                            "Record your MIDI keyboard into a new clip."
                         } else {
-                            "Record microphone into selected audio track; creates a track if needed"
+                            "Record the mic into the selected audio track."
                         }).clicked() { action = Some("record"); }
                     let looping = self.project.arrangement_loop.is_some_and(|r| r.active());
                     if eg_key(ui, "loop", transport, "⟲", looping, EgKeyStyle::Toggle)
-                        .on_hover_text("Loop the Arrangement bracket (L)").clicked() {
+                        .help("LOOP", "Repeat the bracket in the ruler. Key: L.").clicked() {
                         self.toggle_arrangement_loop();
                     }
                     let click_on = self.project.metronome_enabled;
-                    let click = eg_key(ui, "click", Vec2::new(52.0, 40.0), "CLICK", click_on, EgKeyStyle::Toggle)
-                        .on_hover_text("Toggle the audible metronome. Beat one is accented; scroll on the key to set its volume.");
+                    let click = eg_key(ui, "click", Vec2::new(metrics.click_key, 40.0), "CLICK", click_on, EgKeyStyle::Toggle)
+                        .help("METRONOME", format!("Click track at {:.0}%. Scroll on the key for volume.",
+                            self.project.metronome_volume * 100.0));
                     if click.clicked() {
                         self.project.metronome_enabled = !click_on;
                         self.dirty = true;
@@ -239,7 +297,7 @@ impl Studio {
                         self.dirty = true;
                         self.ramp_metronome();
                     }
-                    ui.add_space(EG_GRID);
+                    ui.add_space(metrics.group_gap);
                     // Position LCD: bars.beats.sixteenths + clock.
                     let beats = self.tick_at_frame(self.playhead_frame) as f64 / PPQ as f64;
                     let per_bar = self.beats_per_bar();
@@ -250,34 +308,45 @@ impl Studio {
                     let sixteenth = ((in_bar % beat_len) / beat_len * 4.0).floor() as u64 + 1;
                     let secs = self.playhead_frame as f64 / self.sample_rate as f64;
                     let clock = format!("{:02}:{:05.2}", (secs / 60.0).floor() as u64, secs % 60.0);
-                    let (lcd, lcd_response) = ui.allocate_exact_size(Vec2::new(300.0, 46.0), Sense::hover());
+                    let (lcd, lcd_response) = ui.allocate_exact_size(Vec2::new(metrics.position_lcd, 46.0), Sense::hover());
                     let painter = ui.painter_at(lcd);
                     eg_lcd_backdrop(&painter, lcd);
                     eg_label(&painter, lcd.left_top() + Vec2::new(8.0, 3.0), egui::Align2::LEFT_TOP,
                         "position · time", EG_EMBER.gamma_multiply(0.45));
                     eg_dot_matrix(&painter, lcd.left_top() + Vec2::new(10.0, 16.0),
-                        &format!("{bars:03}.{beat}.{sixteenth}"), 3.4, EG_EMBER, true);
-                    eg_dot_matrix(&painter, lcd.left_top() + Vec2::new(172.0, 22.0),
-                        &clock, 2.2, EG_EMBER_HI, true);
+                        &format!("{bars:03}.{beat}.{sixteenth}"), metrics.position_pitch, EG_EMBER, true);
+                    eg_dot_matrix(&painter, lcd.left_top() + Vec2::new(metrics.clock_x, 30.0 - metrics.clock_pitch * 3.5),
+                        &clock, metrics.clock_pitch, EG_EMBER_HI, true);
                     eg_scanlines(&painter, lcd);
-                    lcd_response.on_hover_text("Bar . beat . sixteenth, then minutes:seconds");
-                    // Tempo LCD: drag up/down to change BPM.
+                    lcd_response.help("POSITION", "Playhead position in bars and in time.");
+                    // Tempo LCD: drag the BPM up/down; click the meter to change it.
                     let bpm = self.project.tempo_map.tempo_at(MusicalTime::ZERO)
                         .map_or(120.0, |tempo| tempo.bpm());
-                    let (tempo_rect, tempo_response) = ui.allocate_exact_size(Vec2::new(150.0, 46.0),
-                        if recording { Sense::hover() } else { Sense::click_and_drag() });
+                    let (tempo_rect, _) = ui.allocate_exact_size(Vec2::new(metrics.tempo_lcd, 46.0), Sense::hover());
+                    let signature_x = tempo_rect.left() + metrics.signature_x;
+                    let bpm_rect = Rect::from_min_max(tempo_rect.min, Pos2::new(signature_x - 4.0, tempo_rect.bottom()));
+                    let signature_rect = Rect::from_min_max(Pos2::new(signature_x - 4.0, tempo_rect.top()), tempo_rect.max);
                     let painter = ui.painter_at(tempo_rect);
                     eg_lcd_backdrop(&painter, tempo_rect);
                     eg_label(&painter, tempo_rect.left_top() + Vec2::new(8.0, 3.0), egui::Align2::LEFT_TOP,
                         "tempo · meter", EG_EMBER.gamma_multiply(0.45));
                     eg_dot_matrix(&painter, tempo_rect.left_top() + Vec2::new(10.0, 17.0),
-                        &format!("{bpm:5.1}").replace(' ', "0"), 3.0, EG_EMBER, true);
-                    eg_dot_matrix(&painter, tempo_rect.left_top() + Vec2::new(112.0, 23.0),
+                        &format!("{bpm:5.1}").replace(' ', "0"), metrics.tempo_pitch, EG_EMBER, true);
+                    let signature_response = ui.interact(signature_rect, egui::Id::new("tempo_lcd_signature"),
+                        if recording { Sense::hover() } else { Sense::click() });
+                    let signature_open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&signature_response));
+                    if signature_response.hovered() || signature_open {
+                        painter.rect_stroke(signature_rect.shrink(3.0), 3.0, Stroke::new(1.0_f32, EG_EMBER.gamma_multiply(0.35)),
+                            egui::StrokeKind::Inside);
+                    }
+                    eg_dot_matrix(&painter, Pos2::new(signature_x, tempo_rect.top() + 23.0),
                         &format!("{}/{}", self.project.time_signature.numerator, self.project.time_signature.denominator),
-                        1.9, EG_EMBER_HI, true);
+                        metrics.signature_pitch, EG_EMBER_HI, true);
                     eg_scanlines(&painter, tempo_rect);
-                    let tempo_response = tempo_response.on_hover_cursor(egui::CursorIcon::ResizeVertical)
-                        .on_hover_text("Drag up or down to change tempo (Shift for fine steps)");
+                    let tempo_response = ui.interact(bpm_rect, egui::Id::new("tempo_lcd_bpm"),
+                        if recording { Sense::hover() } else { Sense::click_and_drag() })
+                        .on_hover_cursor(egui::CursorIcon::ResizeVertical)
+                        .help("TEMPO", "Drag up or down for BPM. Shift: fine steps.");
                     if tempo_response.dragged() {
                         let fine = ui.input(|i| i.modifiers.shift);
                         let next = (bpm - f64::from(tempo_response.drag_delta().y) * if fine { 0.05 } else { 0.25 })
@@ -288,27 +357,32 @@ impl Studio {
                         }
                     }
                     if tempo_response.drag_stopped() { action = Some("refresh"); }
+                    let signature_response = signature_response
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .help("TIME SIGNATURE", "Click to change beats per bar and beat value.");
                     let mut numerator = self.project.time_signature.numerator;
                     let mut denominator = self.project.time_signature.denominator;
-                    ui.add_enabled_ui(!recording, |ui| {
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            egui::ComboBox::from_id_salt("sig_numerator")
-                                .selected_text(format!("{numerator}"))
-                                .width(34.0).show_ui(ui, |ui| {
-                                    for value in 1..=16 {
-                                        ui.selectable_value(&mut numerator, value, format!("{value}"));
-                                    }
-                                }).response.on_hover_text("Time signature: beats per bar");
-                            egui::ComboBox::from_id_salt("sig_denominator")
-                                .selected_text(format!("{denominator}"))
-                                .width(34.0).show_ui(ui, |ui| {
-                                    for value in [1, 2, 4, 8, 16] {
-                                        ui.selectable_value(&mut denominator, value, format!("{value}"));
-                                    }
-                                }).response.on_hover_text("Time signature: note value of each beat");
+                    egui::Popup::from_toggle_button_response(&signature_response)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| {
+                            ui.set_max_width(236.0);
+                            ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
+                            ui.label(egui::RichText::new("BEATS PER BAR").font(eg_mono(9.5)).color(EG_ASH));
+                            ui.horizontal_wrapped(|ui| {
+                                for value in 1..=16 {
+                                    ui.selectable_value(&mut numerator, value, format!("{value:>2}"))
+                                        .help("BEATS PER BAR", format!("{value} beats in every bar."));
+                                }
+                            });
+                            ui.add_space(4.0);
+                            ui.label(egui::RichText::new("BEAT VALUE").font(eg_mono(9.5)).color(EG_ASH));
+                            ui.horizontal(|ui| {
+                                for value in [1, 2, 4, 8, 16] {
+                                    ui.selectable_value(&mut denominator, value, format!("1/{value}"))
+                                        .help("BEAT VALUE", format!("Each beat is a 1/{value} note."));
+                                }
+                            });
                         });
-                    });
                     if let Ok(sig) = TimeSignature::new(numerator, denominator)
                         && sig != self.project.time_signature {
                         self.project.time_signature = sig;
@@ -319,13 +393,15 @@ impl Studio {
                         let dropped = take.dropped.load(Ordering::Relaxed);
                         ui.label(egui::RichText::new(recording_elapsed(take.progress_frames, self.sample_rate))
                             .font(eg_mono(12.0)).color(EG_REC))
-                            .on_hover_text("Actual captured microphone frames, not transport time");
+                            .help("TAKE TIME", "Length of the microphone audio captured so far.");
                         if dropped != 0 {
                             ui.colored_label(EG_REC, format!("{dropped} LOST"))
-                                .on_hover_text("Input ring buffer overrun: check disk load and recording source");
+                                .help("LOST FRAMES", "Input overflowed. Check disk load and the source.");
                         }
                     }
-                    // Right side: output scope + peak meter, real engine values.
+                    self.top_bar_left_end = ui.cursor().left();
+                    // Right side: output meter, scope, then the hover readout,
+                    // which takes whatever width is left.
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let peak = self.driver.as_ref().map_or(0.0, |d| f32::from_bits(
                             d.telemetry().current_peak_bits.load(Ordering::Relaxed)
@@ -339,14 +415,21 @@ impl Studio {
                         if !self.master_meter.is_idle() {
                             ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
                         }
-                        let (meter_rect, meter_response) = ui.allocate_exact_size(Vec2::new(132.0, 40.0), Sense::hover());
+                        if ui.available_width() < metrics.meter {
+                            return;
+                        }
+                        let (meter_rect, meter_response) = ui.allocate_exact_size(Vec2::new(metrics.meter, 40.0), Sense::hover());
                         let painter = ui.painter_at(meter_rect.expand(2.0));
                         eg_label(&painter, meter_rect.left_top(), egui::Align2::LEFT_TOP, "out · peak", EG_ASH);
                         eg_segment_meter(&painter, Rect::from_min_size(meter_rect.left_top() + Vec2::new(0.0, 18.0),
-                            Vec2::new(132.0, 10.0)), self.master_meter, 30, false);
-                        meter_response.on_hover_text(format!("Master output peak: {}",
+                            Vec2::new(metrics.meter, 10.0)), self.master_meter, 30, false);
+                        meter_response.help("OUTPUT PEAK", format!("Master output peak: {}.",
                             if peak > 0.0 { format!("{:.1} dBFS", 20.0 * peak.log10()) } else { "silent".into() }));
-                        let (scope_rect, scope_response) = ui.allocate_exact_size(Vec2::new(132.0, 40.0), Sense::hover());
+                        if ui.available_width() < metrics.scope + ui.spacing().item_spacing.x {
+                            return;
+                        }
+                        let (scope_rect, scope_response) = ui.allocate_exact_size(Vec2::new(metrics.scope, 40.0), Sense::hover());
+                        self.top_bar_scope_rect = scope_rect;
                         let painter = ui.painter_at(scope_rect.expand(2.0));
                         // Mirrored peak envelope of the master output, newest on the right.
                         let samples = self.scope_history.iter().enumerate()
@@ -354,7 +437,8 @@ impl Studio {
                             .collect::<Vec<_>>();
                         eg_scope(&painter, scope_rect, &samples);
                         eg_scanlines(&painter, scope_rect);
-                        scope_response.on_hover_text("Master output envelope (block peaks)");
+                        scope_response.help("SCOPE", "Envelope of the master output over the last moments.");
+                        self.hover_help_slot(ui);
                     });
                 });
                 ui.add_space(4.0);
@@ -362,97 +446,101 @@ impl Studio {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     ui.menu_button("File", |ui| {
-                        if ui.button("Open project…    Ctrl+O").clicked() {
+                        if ui.button("Open project…    Ctrl+O").help("OPEN", "Open a saved Rusty project.").clicked() {
                             action = Some("open"); ui.close();
                         }
-                        if ui.button("Save project      Ctrl+S").clicked() {
+                        if ui.button("Save project      Ctrl+S").help("SAVE", "Save the project to its file.").clicked() {
                             action = Some("save"); ui.close();
                         }
-                        if ui.button("Save as…").clicked() {
+                        if ui.button("Save as…").help("SAVE AS", "Save the project under a new name or folder.").clicked() {
                             action = Some("save_as"); ui.close();
                         }
                         if ui.button("Recover this project's autosave…")
-                            .on_hover_text("Recover the most recent automatic backup for this project. Use Save As afterwards.")
+                            .help("RECOVER", "Open the latest autosave, then use Save As.")
                             .clicked() { action = Some("recover"); ui.close(); }
                         if ui.button("Export Arrangement to WAV…")
-                            .on_hover_text("Exports Arrangement clips and built-in effects. Live plug-ins must be bypassed or printed to audio first.").clicked() {
+                            .help("EXPORT", "Exports Arrangement clips and built-in effects. Live plug-ins must be bypassed or printed to audio first.").clicked() {
                             action = Some("export"); ui.close();
                         }
                         ui.separator();
-                        if ui.button("Import audio…").clicked() {
+                        if ui.button("Import audio…").help("IMPORT", "Add a WAV, FLAC, MP3 or OGG file.").clicked() {
                             action = Some("audio"); ui.close();
                         }
-                        if ui.button("New MIDI track").clicked() {
+                        if ui.button("New MIDI track").help("NEW MIDI TRACK", "Add a MIDI instrument track.").clicked() {
                             action = Some("midi"); ui.close();
                         }
-                        if ui.button("New group bus").clicked() {
+                        if ui.button("New group bus").help("NEW GROUP", "Add an empty group bus that tracks can feed.").clicked() {
                             action = Some("group"); ui.close();
                         }
-                    });
+                    }).response.help("FILE", "Open, save, recover, import and export.");
                     ui.menu_button("Edit", |ui| {
                         if ui.add_enabled(self.history.can_undo(),
                             egui::Button::new("Undo project edit    Ctrl+Z"))
-                            .on_hover_text("Undo the last project change, including notes, clips and track settings")
+                            .help("UNDO", "Undo the last change to notes, clips or tracks.")
                             .clicked() { action = Some("undo"); ui.close(); }
                         if ui.add_enabled(self.history.can_redo(),
                             egui::Button::new("Redo project edit    Ctrl+Shift+Z"))
-                            .on_hover_text("Reapply an undone project change")
+                            .help("REDO", "Redo the change you just undid.")
                             .clicked() { action = Some("redo"); ui.close(); }
                         ui.separator();
                         if ui.add_enabled(self.selected_clip.is_some(),
                             egui::Button::new("Copy selection    Ctrl+C"))
-                            .on_hover_text("Shift-click clips to select several. Copy preserves their spacing and tracks.")
+                            .help("COPY", "Copy the selected clips.")
                             .clicked() { action = Some("copy_clip"); ui.close(); }
                         if ui.add_enabled(!self.clip_clipboard.is_empty(),
                             egui::Button::new("Paste    Ctrl+V"))
-                            .on_hover_text("Paste at the playhead. A multi-clip selection returns to its original tracks.")
+                            .help("PASTE", "Paste the copied clips at the playhead.")
                             .clicked() { action = Some("paste_clip"); ui.close(); }
                         if ui.add_enabled(self.selected_clip.is_some(),
                             egui::Button::new("Duplicate selection    Ctrl+D"))
+                            .help("DUPLICATE", "Place a copy of the selected clips right after them.")
                             .clicked() { action = Some("duplicate_clip"); ui.close(); }
                         if ui.add_enabled(self.view == View::Arrangement && self.selected_clip.is_some(),
                             egui::Button::new("Split at playhead    S"))
+                            .help("SPLIT", "Cut the selected clip in two at the playhead.")
                             .clicked() { action = Some("split_clip"); ui.close(); }
                         if ui.add_enabled(self.selected_clip.is_some(),
                             egui::Button::new("Delete selection    Del"))
-                            .on_hover_text("Delete selected clips. Ctrl+Z restores them.")
+                            .help("DELETE", "Delete the selected clips. Ctrl+Z brings them back.")
                             .clicked() { action = Some("delete_clip"); ui.close(); }
                         ui.separator();
-                        if ui.button("Import audio").clicked() {
+                        if ui.button("Import audio").help("IMPORT", "Add an audio file to the selected audio track.").clicked() {
                             action = Some("audio"); ui.close();
                         }
-                        if ui.button("Create MIDI track").clicked() {
+                        if ui.button("Create MIDI track").help("NEW MIDI TRACK", "Add a MIDI instrument track.").clicked() {
                             action = Some("midi"); ui.close();
                         }
-                    });
+                    }).response.help("EDIT", "Undo, copy, paste, split and delete.");
+                    ui.menu_button("View", |ui| {
+                        self.hover_help_mode_menu(ui);
+                    }).response.help("VIEW", "Hover help: readout, tooltips or both.");
                     let devices = ui.selectable_label(self.show_devices, "Devices")
-                        .on_hover_text("F3 opens Devices. Right-click to go directly to a section.");
+                        .help("DEVICES", "Audio, MIDI, instruments and plug-ins. Key: F3.");
                     if devices.clicked() || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F3)) {
                         self.show_devices = !self.show_devices;
                     }
                     devices.context_menu(|ui| {
-                        if ui.button("FX chain (bottom panel)").clicked() {
+                        if ui.button("FX chain (bottom panel)").help("FX CHAIN", "Show the selected track's effects in the lower panel.").clicked() {
                             self.detail = Detail::Fx;
                             ui.close();
                         }
-                        if ui.button("Audio / MIDI").clicked() {
+                        if ui.button("Audio / MIDI").help("AUDIO / MIDI", "Open the audio and MIDI device setup.").clicked() {
                             self.device_tab = DeviceTab::Hardware;
                             self.show_devices = true;
                             ui.close();
                         }
                     });
-                    if ui.button("Help").on_hover_text(
-                        "Open the short, skippable Rusty tutorial").clicked() {
+                    if ui.button("Help").help("GUIDE", "Open the short quick-start guide.").clicked() {
                         self.show_tutorial = true;
                     }
                     ui.separator();
-                    if ui.small_button("+ AUDIO").on_hover_text("Import audio into selected audio track (or create a new track)").clicked() {
+                    if ui.small_button("+ AUDIO").help("ADD AUDIO", "Import audio onto the selected audio track.").clicked() {
                         action = Some("audio");
                     }
-                    if ui.small_button("+ MIDI").on_hover_text("New MIDI instrument track").clicked() {
+                    if ui.small_button("+ MIDI").help("ADD MIDI", "Add a MIDI instrument track.").clicked() {
                         action = Some("midi");
                     }
-                    if ui.small_button("+ GROUP").on_hover_text("Create an empty audio group bus").clicked() {
+                    if ui.small_button("+ GROUP").help("ADD GROUP", "Add an empty group bus.").clicked() {
                         action = Some("group");
                     }
                     ui.separator();
@@ -462,19 +550,20 @@ impl Studio {
                     ui.spacing_mut().slider_width = 180.0;
                     let response = ui.add(egui::Slider::new(&mut position, 0.0..=end)
                         .show_value(false).trailing_fill(true))
-                        .on_hover_text("Click or drag to seek; audio resumes after release");
+                        .help("SEEK", "Click or drag to move the playhead.");
                     if response.changed() {
                         self.seek_preview_frame = Some((position as f64 * self.sample_rate as f64) as u64);
                     }
                     if (response.drag_stopped() || (response.changed() && !response.dragged()))
                         && let Some(target) = self.seek_preview_frame.take() { self.seek_to_frame(target); }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("SAVE").on_hover_text("Save project (Ctrl+S)").clicked() { action = Some("save"); }
+                        if ui.small_button("SAVE").help("SAVE", "Save the project. Key: Ctrl+S.").clicked() { action = Some("save"); }
                         ui.add(egui::TextEdit::singleline(&mut self.project.name)
-                            .desired_width(150.0).hint_text("Project")).on_hover_text("Project name");
+                            .desired_width(150.0).hint_text("Project")).help("PROJECT NAME", "Name of this project. Click to rename it.");
                         if self.dirty {
                             let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                             eg_led(ui.painter(), dot.center(), true, EG_EMBER);
+                            help_at(ui, dot, "UNSAVED", "The project has changes that are not saved yet.");
                         }
                         let previous = self.backend;
                         ui.add_enabled_ui(!recording, |ui| {
@@ -492,7 +581,7 @@ impl Studio {
                                         "PulseAudio · Buffered");
                                     ui.selectable_value(&mut self.backend, Backend::Jack,
                                         "PipeWire / JACK");
-                                }).response.on_hover_text("Select the output audio backend");
+                                }).response.help("OUTPUT", "Audio system for playback: ALSA, PulseAudio or JACK.");
                         });
                         if self.backend != previous { action = Some("refresh"); }
                         ui.label(egui::RichText::new("OUTPUT").font(eg_mono(9.5)).color(EG_ASH));
@@ -532,13 +621,14 @@ impl Studio {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(format!(
                 "{:02} TRK · {:02} CLP", self.project.tracks.len(), self.clip_count()
-            )).font(eg_mono(10.0)).color(EG_ASH));
+            )).font(eg_mono(10.0)).color(EG_ASH))
+                .help("COUNT", "Number of tracks and clips in the song.");
             ui.add_space(8.0);
             let snap_label = format!("SNAP {}", self.grid.label().to_uppercase());
             let snap_key = eg_key(ui, "arrangement-snap",
                 Vec2::new(22.0 + snap_label.chars().count() as f32 * 7.0, 22.0), &snap_label,
                 self.snap, EgKeyStyle::Toggle)
-                .on_hover_text("Grid snapping (Q). Right-click for grid spacing, 4 bars to 1/32.");
+                .help("SNAP", "Snap to the grid. Key Q. Right-click: grid size.");
             if snap_key.clicked() {
                 self.snap = !self.snap;
             }
@@ -554,7 +644,7 @@ impl Studio {
             let loop_width = 22.0 + loop_text.chars().count() as f32 * 7.0;
             if eg_key(ui, "arrangement-loop", Vec2::new(loop_width, 22.0), &loop_text, looping,
                 EgKeyStyle::Toggle)
-                .on_hover_text("Loop the bracket in the ruler (L). Drag in the top of the ruler to draw or move it.")
+                .help("LOOP", "Repeat the bracket in the ruler. Key: L.")
                 .clicked() {
                 self.toggle_arrangement_loop();
             }
@@ -562,7 +652,7 @@ impl Studio {
             ui.label(egui::RichText::new("ZOOM").font(eg_mono(9.0)).color(EG_ASH));
             ui.add(egui::Slider::new(&mut self.zoom, ARRANGE_ZOOM.0..=ARRANGE_ZOOM.1)
                 .logarithmic(true).show_value(false).trailing_fill(true))
-                .on_hover_text("Timeline zoom. Ctrl+= / Ctrl+- or Ctrl+scroll zooms around the pointer; Ctrl+0 resets.");
+                .help("ZOOM", "Timeline zoom. Ctrl+scroll also zooms; Ctrl+0 resets.");
             ui.add_space(8.0);
             if ui.available_width() > 360.0 { ui.label(egui::RichText::new(
                 "CLICK RULER OR LANE TO SEEK · DRAG TOP OF RULER FOR LOOP · SHIFT-CLICK SELECTS"
@@ -760,6 +850,7 @@ impl Studio {
                     let head_response = ui.interact(head_rect,
                         egui::Id::new(("arrangement_track_head", track.id)), Sense::click_and_drag())
                         .on_hover_cursor(egui::CursorIcon::Grab);
+                    help_at(ui, head_rect, "TRACK", "Click selects, Shift adds, drag reorders.");
                     if head_response.clicked() {
                         header_click = Some((track.id, ui.input(|input|
                             input.modifiers.shift || input.modifiers.command)));
@@ -792,6 +883,11 @@ impl Studio {
                     let id = track.id;
                     let kind = track.kind;
                     let parent = track.group_id;
+                    help_at(ui, lane, "LANE", if recording {
+                        "Drag to select clips. No seeking while recording."
+                    } else {
+                        "Click to seek, drag to select. Right-click: actions."
+                    });
                     lane_response.context_menu(|ui| {
                         track_context_menu(ui, id, kind, parent, &groups, &mut track_action);
                         grid_menu(ui, grid_now, snap_now, &mut grid_choice);
@@ -866,6 +962,8 @@ impl Studio {
                                 .sense(Sense::click()).truncate())
                         }).inner
                     });
+                    let title_response = title_response.help("TRACK NAME",
+                        "Click selects. Right-click to rename or group.");
                     if title_response.clicked() {
                         header_click = Some((track.id, ui.input(|input|
                             input.modifiers.shift || input.modifiers.command)));
@@ -890,7 +988,7 @@ impl Studio {
                                         .small().fill(INK_3))
                                 },
                             )
-                            .on_hover_text(format!("{input_name} · {channels}\nChoose recording input and channels"))
+                            .help("INPUT", format!("Records from {input_name}, {channels}. Click to change."))
                             .clicked()
                         {
                             open_recording_for = Some(track.id);
@@ -904,26 +1002,27 @@ impl Studio {
                         if ui.put(rect, |ui: &mut egui::Ui| eg_key(ui, ("arm", key_track),
                             Vec2::splat(22.0), "●", armed,
                             if armed { EgKeyStyle::Record } else { EgKeyStyle::Toggle }))
-                            .on_hover_text(if armed {
+                            .help("ARM", if armed {
                                 "Armed: REC records into this track. Click to disarm."
                             } else {
-                                "Arm this track for recording"
+                                "Arm this track so REC records into it."
                             }).clicked() {
                             arm_toggle = Some(track.id);
                         }
                     }
-                    let mut btn = |label: &str, x: f32, on: bool| {
+                    let mut btn = |label: &str, x: f32, on: bool, title: &str, body: &str| {
                         let rect = Rect::from_min_size(
                             Pos2::new(row_rect.left() + x, row_y + 7.0),
                             Vec2::new(22.0, 22.0));
                         ui.put(rect, |ui: &mut egui::Ui| eg_key(ui, (label, key_track),
-                            Vec2::splat(22.0), label, on, EgKeyStyle::Toggle)).clicked()
+                            Vec2::splat(22.0), label, on, EgKeyStyle::Toggle))
+                            .help(title, body).clicked()
                     };
-                    if btn("M", 163.0, track.muted) {
+                    if btn("M", 163.0, track.muted, "MUTE", "Silence this track. Its clips stay in place.") {
                         track.muted = !track.muted;
                         changed_tracks.push(track.id);
                     }
-                    if btn("S", 189.0, track.solo) {
+                    if btn("S", 189.0, track.solo, "SOLO", "Hear only soloed tracks. Several tracks can be soloed.") {
                         track.solo = !track.solo;
                         changed_tracks.push(track.id);
                     }
@@ -933,7 +1032,9 @@ impl Studio {
                         Pos2::new(row_rect.left() + 41.0, row_y + 35.0),
                         Vec2::new(120.0, 22.0)),
                         egui::Slider::new(&mut track.volume, 0.0..=1.5)
-                            .show_value(false).trailing_fill(true)).changed() {
+                            .show_value(false).trailing_fill(true))
+                        .help("VOLUME", format!("Track level, now {:.0}%. 100% is unity gain.", track.volume * 100.0))
+                        .changed() {
                         changed_tracks.push(track.id);
                     }
                     painter.text(Pos2::new(row_rect.left() + 169.0, row_y + 46.0),
@@ -945,7 +1046,9 @@ impl Studio {
                         Pos2::new(row_rect.left() + 41.0, row_y + 56.0),
                         Vec2::new(120.0, 22.0)),
                         egui::Slider::new(&mut track.pan, -1.0..=1.0)
-                            .show_value(false)).changed() {
+                            .show_value(false))
+                        .help("PAN", "Place the track between the left and right speakers.")
+                        .changed() {
                         changed_tracks.push(track.id);
                     }
                     painter.text(Pos2::new(row_rect.left() + 169.0, row_y + 67.0),
@@ -960,6 +1063,7 @@ impl Studio {
                         Pos2::new(head_rect.right() - 6.0, row_y + row_h - 8.0));
                     eg_segment_meter(&painter, meter_rect,
                         meters.get(&track.id).copied().unwrap_or_default(), 12, true);
+                    help_at(ui, meter_rect.expand2(Vec2::new(3.0, 0.0)), "TRACK METER", "Level of this track after its fader.");
                     let active_take = take.as_ref().filter(|take| take.track_id == track.id);
                     if track.kind == TrackKind::Audio {
                         let meter_rect = Rect::from_min_size(row_rect.min + Vec2::new(12.0, 77.0),
@@ -1070,13 +1174,20 @@ impl Studio {
                         }
                         let response = ui.interact(clip_rect,
                             egui::Id::new(("slate-clip", clip.id)), Sense::click_and_drag())
-                            .on_hover_text(if recording {
-                                "Stop recording before seeking. Shift-click selects; drag moves or trims."
-                            } else {
-                                "Click the body to select and seek. Shift-click selects; drag moves or trims."
-                            });
+                            .help(if matches!(clip.kind, ClipKind::Midi(_)) { "MIDI CLIP" } else { "AUDIO CLIP" },
+                                if recording {
+                                    "Click selects, drag moves. No seeking while recording."
+                                } else {
+                                    "Click selects and seeks. Drag moves. Right-click: actions."
+                                });
                         let pointer = response.interact_pointer_pos();
                         let edge_width = (clip_rect.width() / 3.0).min(12.0);
+                        for edge in [
+                            Rect::from_min_max(clip_rect.min, Pos2::new(clip_rect.left() + edge_width, clip_rect.bottom())),
+                            Rect::from_min_max(Pos2::new(clip_rect.right() - edge_width, clip_rect.top()), clip_rect.max),
+                        ] {
+                            help_at(ui, edge, "CLIP EDGE", "Drag to trim the clip.");
+                        }
                         if response.hover_pos().is_some_and(|pos| {
                             (pos.x - clip_rect.left()).abs().min(
                                 (pos.x - clip_rect.right()).abs()) <= edge_width
@@ -1237,6 +1348,8 @@ impl Studio {
                 // here gets a new track of the right kind.
                 let empty_space = Rect::from_min_max(
                     Pos2::new(canvas.left(), next_row_y), canvas.max);
+                help_at(ui, Rect::from_min_max(Pos2::new(canvas.left() + TRACK_HEADER_W, next_row_y), canvas.max),
+                    "EMPTY SPACE", "Drop an instrument or sample here for a new track.");
                 if empty_space.height() > 4.0
                     && let Some(item) = library_drop_on(ui, empty_space, None) {
                     library_drop = Some((None, item));
@@ -1246,6 +1359,7 @@ impl Studio {
                 let master = Rect::from_min_size(Pos2::new(canvas.left(), master_y),
                     Vec2::new(TRACK_HEADER_W, TRACK_ROW_H));
                 painter.rect_filled(master, 0.0, EG_CARBON);
+                help_at(ui, master, "MASTER", "The stereo mix of all tracks.");
                 painter.line_segment([master.left_top(), master.right_top()],
                     Stroke::new(1.0_f32, EG_LINE2));
                 painter.rect_filled(Rect::from_min_size(master.min,
@@ -1311,8 +1425,8 @@ impl Studio {
                     Vec2::new((canvas.width() - TRACK_HEADER_W).max(1.0), TIMELINE_TOP));
                 let ruler_response = ui.interact(ruler_rect,
                     egui::Id::new("arrangement_seek_ruler"), Sense::click_and_drag())
-                    .on_hover_text(if recording { "Stop recording before seeking" }
-                        else { "Click the time ruler to seek playback" });
+                    .help("RULER", if recording { "Seeking waits until recording stops." }
+                        else { "Click to seek. Drag the top edge to draw the loop." });
                 if ruler_response.clicked() && plain_click
                     && let Some(pos) = ruler_response.interact_pointer_pos() {
                     seek_to = Some(timeline_seek_frame(

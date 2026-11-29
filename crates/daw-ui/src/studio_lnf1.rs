@@ -38,7 +38,8 @@ impl Studio {
                     .color(LNF_INK),
             );
             ui.weak("Original two-mode piano engine. No GPL source or sample data is bundled.");
-            if ui.button("Load LNF-1 on selected MIDI track").clicked() {
+            if ui.button("Load LNF-1 on selected MIDI track")
+                .help("LOAD LNF-1", "Load the piano on the selected MIDI track.").clicked() {
                 if let Some(track) = self.project.track_mut(track_id) {
                     track.instrument = Some(BuiltinInstrument::lnf1(
                         *daw_engine::Lnf1Params::default().values(),
@@ -97,12 +98,14 @@ impl Studio {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     let mut acoustic = !electric;
-                    if ui.selectable_label(acoustic, "A · acoustic").clicked() {
+                    if ui.selectable_label(acoustic, "A · acoustic")
+                        .help("ACOUSTIC", "Play the acoustic piano model.").clicked() {
                         acoustic = true;
                         params.set(daw_engine::Lnf1ParamId::Instrument, 0.0);
                         changed = true;
                     }
-                    if ui.selectable_label(!acoustic, "E · electric").clicked() {
+                    if ui.selectable_label(!acoustic, "E · electric")
+                        .help("ELECTRIC", "Play the electric piano model.").clicked() {
                         params.set(daw_engine::Lnf1ParamId::Instrument, 1.0);
                         changed = true;
                     }
@@ -115,7 +118,9 @@ impl Studio {
                             daw_engine::Lnf1Page::Fx => "4 fx",
                             daw_engine::Lnf1Page::Room => "5 room",
                         };
-                        if ui.selectable_label(self.lnf1_page == page, label).clicked() {
+                        if ui.selectable_label(self.lnf1_page == page, label)
+                            .help("PAGE", format!("Show the {} controls.", &label[2..]))
+                            .clicked() {
                             self.lnf1_page = page;
                         }
                     }
@@ -182,6 +187,7 @@ impl Studio {
         let width = ui.available_width().min(620.0);
         let key_width = width / whites.len() as f32;
         let (area, _) = ui.allocate_exact_size(Vec2::new(width, 56.0), Sense::hover());
+        help_at(ui, area, "KEYBOARD", "Click a key to hear the piano.");
         let painter = ui.painter_at(area);
         let mut target = None;
         for (index, semitone) in whites.iter().enumerate() {
@@ -261,6 +267,7 @@ fn draw_lnf1_display(
 ) {
     let width = ui.available_width().min(448.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 168.0), Sense::hover());
+    help_at(ui, rect, "LNF-1 DISPLAY", "The current page. The encoders below change it.");
     let painter = ui.painter_at(rect);
     eg_lcd_backdrop(&painter, rect);
     let title = match page {
@@ -405,8 +412,14 @@ fn draw_lnf1_encoder(
     let before = normal;
     let response = ui
         .push_id(("lnf1-encoder", slot), |ui| eg_knob(ui, &mut normal, 52.0, true))
-        .inner
-        .on_hover_text("Drag up or down. Shift drags finely. Double-click resets.");
+        .inner;
+    let response = if response.hovered() || response.dragged() {
+        response.help(&label.to_uppercase(), format!(
+            "{:.2} ({} to {}). Shift: fine. Double-click resets.",
+            *value, spec.min, spec.max))
+    } else {
+        response.on_hover_text("Drag up or down. Shift drags finely. Double-click resets.")
+    };
     let mut changed = false;
     if response.double_clicked() {
         *value = spec.default;

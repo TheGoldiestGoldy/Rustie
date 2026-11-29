@@ -15,12 +15,12 @@ const BUILTIN_EFFECTS: [BuiltinEffectKind; 5] = [
 
 fn effect_description(kind: BuiltinEffectKind) -> &'static str {
     match kind {
-        BuiltinEffectKind::Eq3 => "Three-band equalizer with low, mid and high gain",
-        BuiltinEffectKind::Eq8 => "Eight fixed-frequency bell filters with draggable gains",
-        BuiltinEffectKind::VocalReverb => "Vocal ambience with mix, decay and damping",
-        BuiltinEffectKind::GuitarReverb => "Guitar ambience with mix, decay and damping",
+        BuiltinEffectKind::Eq3 => "Three-band EQ: low, mid and high gain.",
+        BuiltinEffectKind::Eq8 => "Eight bell filters at fixed frequencies with draggable gains.",
+        BuiltinEffectKind::VocalReverb => "Room for vocals with mix, decay and damping.",
+        BuiltinEffectKind::GuitarReverb => "Room for guitar with mix, decay and damping.",
         BuiltinEffectKind::Compressor => {
-            "Peak compressor with threshold, ratio, attack, release, makeup and a gain-reduction needle"
+            "Evens out levels. Can be keyed from another track."
         }
     }
 }
@@ -56,13 +56,13 @@ impl Studio {
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.device_tab, DeviceTab::Instrument, "Instrument")
-                .on_hover_text(
-                    "Built-in SoundFont instrument rack: bank, preset, tone and keyboard",
+                .help("INSTRUMENT", 
+                    "SoundFont rack: bank, preset, tone, keyboard.",
                 );
             ui.selectable_value(&mut self.device_tab, DeviceTab::Lnf1, "LNF-1")
-                .on_hover_text("Native two-mode piano device; original engine, no bundled samples");
+                .help("LNF-1", "Native two-mode piano. Original engine, no bundled samples.");
             ui.selectable_value(&mut self.device_tab, DeviceTab::Hardware, "Audio / MIDI")
-                .on_hover_text("Microphone and MIDI interface selection");
+                .help("AUDIO / MIDI", "Choose the microphone and the MIDI interface.");
         });
         ui.separator();
         if self.device_tab != DeviceTab::Hardware {
@@ -180,7 +180,7 @@ impl Studio {
                         }
                     })
                     .response
-                    .on_hover_text("This input is saved on the selected Audio track");
+                    .help("INPUT", "This input is saved on the selected audio track.");
             });
         });
         let selected_source =
@@ -218,7 +218,7 @@ impl Studio {
                             }
                         })
                         .response
-                        .on_hover_text("Physical channels captured on this audio track");
+                        .help("CHANNELS", "Physical channels recorded on this audio track.");
                 },
             );
         });
@@ -269,7 +269,7 @@ impl Studio {
                 "Monitor input during recording",
             ),
         );
-        monitor.on_hover_text("Listen through Rusty's mixer and effects during a take. The input meter works with monitoring off.");
+        monitor.help("MONITOR", "Hear the input through the mixer while recording.");
         if let Some(recording) = self.recorder.as_ref() {
             ui.colored_label(
                 RECORDING_RED,
@@ -281,7 +281,7 @@ impl Studio {
                 recording.alignment.output_delay_ms(self.sample_rate),
                 recording.start_frame,
                 recording.dropped.load(Ordering::Relaxed),
-            )).on_hover_text(
+            )).help("INPUT", 
                 "Estimated from PulseAudio capture timing and the output stream's reported delay. Not an acoustic round-trip measurement.");
         }
         if let Some(take) = &self.midi_take {
@@ -310,7 +310,7 @@ impl Studio {
                     }
                 })
                 .response
-                .on_hover_text("Choose the track for live inserts and built-in effects");
+                .help("TRACK", "Choose the track whose effects you are editing.");
         });
     }
 
@@ -342,7 +342,7 @@ impl Studio {
             for kind in BUILTIN_EFFECTS {
                 if ui
                     .add_enabled(self.can_add_effect(), egui::Button::new(kind.label()))
-                    .on_hover_text(effect_description(kind))
+                    .help("ADD DEVICE", effect_description(kind))
                     .on_disabled_hover_text(
                         "Select a track with fewer than eight inserts and finish any active take.",
                     )
@@ -392,7 +392,7 @@ impl Studio {
                     ui.horizontal(|ui| {
                         if eg_key(ui, ("fx-power", id, index), Vec2::new(30.0, 22.0),
                             "ON", effect.enabled, EgKeyStyle::Toggle)
-                            .on_hover_text("Bypass or enable this insert")
+                            .help("POWER", "Turn this effect on, or bypass it.")
                             .clicked()
                         {
                             effect.enabled = !effect.enabled;
@@ -415,21 +415,21 @@ impl Studio {
                         ui.add_space(5.0);
                         if ui
                             .add_enabled(index > 0, egui::Button::new("◀"))
-                            .on_hover_text("Move effect earlier in chain")
+                            .help("MOVE LEFT", "Move this effect earlier in the chain.")
                             .clicked()
                         {
                             operation = Some((index, "up"));
                         }
                         if ui
                             .add_enabled(index + 1 < count, egui::Button::new("▶"))
-                            .on_hover_text("Move effect later in chain")
+                            .help("MOVE RIGHT", "Move this effect later in the chain.")
                             .clicked()
                         {
                             operation = Some((index, "down"));
                         }
                         if ui
                             .button("Remove")
-                            .on_hover_text("Remove effect from this track")
+                            .help("REMOVE", "Remove this effect from the track.")
                             .clicked()
                         {
                             operation = Some((index, "remove"));
@@ -443,7 +443,7 @@ impl Studio {
                                     changed |= eg_device_knob(ui, ("eq3", id, index, band), label,
                                         gain, -24.0..=24.0, 0.0,
                                         |v| format!("{v:+.1} dB"),
-                                        "Gain for this EQ band; 0 dB = neutral. Double-click resets.");
+                                        "0 dB is flat. Double-click resets.");
                                 }
                             });
                         }
@@ -467,8 +467,8 @@ impl Studio {
                                                     .fixed_decimals(1)
                                                     .suffix(" dB"),
                                             )
-                                            .on_hover_text(
-                                                "Parametric EQ bell gain for this center frequency",
+                                            .help("EQ BAND", 
+                                                "Gain of the bell at this frequency.",
                                             )
                                             .changed();
                                     });
@@ -485,19 +485,19 @@ impl Studio {
                                 ui.add_space(6.0);
                                 changed |= eg_device_knob(ui, ("comp-thresh", id, index), "THRESH",
                                     &mut effect.threshold_db, -60.0..=0.0, defaults.threshold_db,
-                                    |v| format!("{v:.0} dB"), "Level where compression starts. Double-click resets.");
+                                    |v| format!("{v:.0} dB"), "Compression starts here. Double-click resets.");
                                 changed |= eg_device_knob(ui, ("comp-ratio", id, index), "RATIO",
                                     &mut effect.ratio, 1.0..=20.0, defaults.ratio,
-                                    |v| format!("{v:.1}:1"), "How strongly levels above the threshold are reduced. Double-click resets.");
+                                    |v| format!("{v:.1}:1"), "Squash above the threshold. Double-click resets.");
                                 changed |= eg_device_knob(ui, ("comp-attack", id, index), "ATTACK",
                                     &mut effect.attack_ms, 0.1..=200.0, defaults.attack_ms,
-                                    |v| format!("{v:.1} ms"), "How fast reduction engages. Double-click resets.");
+                                    |v| format!("{v:.1} ms"), "How fast it clamps down. Double-click resets.");
                                 changed |= eg_device_knob(ui, ("comp-release", id, index), "RELEASE",
                                     &mut effect.release_ms, 5.0..=2000.0, defaults.release_ms,
-                                    |v| format!("{v:.0} ms"), "How fast reduction recovers. Double-click resets.");
+                                    |v| format!("{v:.0} ms"), "How fast it lets go. Double-click resets.");
                                 changed |= eg_device_knob(ui, ("comp-makeup", id, index), "MAKEUP",
                                     &mut effect.makeup_db, 0.0..=24.0, defaults.makeup_db,
-                                    |v| format!("+{v:.1} dB"), "Gain added after compression. Double-click resets.");
+                                    |v| format!("+{v:.1} dB"), "Gain after compression. Double-click resets.");
                             });
                             changed |= Studio::draw_comp_key_row(ui,
                                 key_choices.get(index).map_or(&[][..], Vec::as_slice), id, index,
@@ -517,14 +517,14 @@ impl Studio {
                                 ui.add_space(6.0);
                                 changed |= eg_device_knob(ui, ("verb-mix", id, index), "MIX",
                                     &mut effect.wet, 0.0..=1.0, defaults.wet,
-                                    |v| format!("{:.0}%", v * 100.0), "Dry/wet blend. Double-click resets.");
+                                    |v| format!("{:.0}%", v * 100.0), "Dry to wet blend. Double-click resets.");
                                 changed |= eg_device_knob(ui, ("verb-decay", id, index), "DECAY",
                                     &mut effect.decay_s, 0.2..=8.0, defaults.decay_s,
-                                    |v| format!("{v:.1} s"), "Approximate decay time. Double-click resets.");
+                                    |v| format!("{v:.1} s"), "Length of the tail. Double-click resets.");
                                 changed |= eg_device_knob(ui, ("verb-damp", id, index), "DAMP",
                                     &mut effect.tone, 0.0..=1.0, defaults.tone,
                                     |v| format!("{:.0}", v * 100.0),
-                                    "Higher values make the reverb tail darker. Double-click resets.");
+                                    "Higher is a darker tail. Double-click resets.");
                             });
                         }
                     }
@@ -641,8 +641,8 @@ fn draw_eq8_curve(
             gains[band] = gain;
             changed = true;
         }
-        response.on_hover_text(format!(
-            "{hz:.0} Hz   {gain:+.1} dB   Q 1.1 (fixed)\nDrag for gain. Double-click to reset."
+        response.help("EQ BAND", format!(
+            "{hz:.0} Hz at {gain:+.1} dB. Drag for gain, double-click resets."
         ));
     }
     let steps = (plot.width() / 2.0).ceil().max(1.0) as usize;
@@ -802,13 +802,19 @@ fn eg_device_knob(
             egui::Layout::top_down(egui::Align::Center), |ui| {
             ui.set_width(58.0);
             let mut normal = ((*value - min) / span).clamp(0.0, 1.0);
-            let response = eg_knob(ui, &mut normal, 38.0, false).on_hover_text(hover);
+            let response = eg_knob(ui, &mut normal, 38.0, false);
             if response.double_clicked() {
                 *value = default.clamp(min, max);
                 changed = true;
             } else if response.changed() {
                 *value = (min + normal * span).clamp(min, max);
                 changed = true;
+            }
+            // The readout follows the value while the knob turns.
+            if response.hovered() || response.dragged() {
+                response.help(&label.to_uppercase(), format!("{} · {hover}", format(*value)));
+            } else {
+                response.on_hover_text(hover);
             }
             ui.label(egui::RichText::new(format(*value)).font(eg_mono(9.5)).color(EG_BONE));
             ui.label(egui::RichText::new(label).font(eg_mono(8.5)).color(EG_ASH));

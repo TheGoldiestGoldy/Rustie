@@ -114,10 +114,10 @@ fn add_sidechain_routes(
 }
 
 const KEY_HPF_HELP: &str =
-    "High-pass on the key so only the kick's punch triggers ducking. Double-click turns it off.";
-const LISTEN_HELP: &str = "Hear the filtered key instead of this track, to tune the HPF.";
-const KEY_SOURCE_HELP: &str = "Sidechain key source. NONE compresses from this track itself.";
-const KEY_GAIN_HELP: &str = "Level of the key going into the detector. Double-click resets.";
+    "Cuts lows from the key so only punches duck. Double-click: off.";
+const LISTEN_HELP: &str = "Hear the filtered key instead, to tune the HPF.";
+const KEY_SOURCE_HELP: &str = "Track that drives this COMP. NONE uses itself.";
+const KEY_GAIN_HELP: &str = "Key level into the detector. Double-click resets.";
 
 /// One entry of a COMP's KEY selector.
 #[derive(Clone, Debug, PartialEq)]
@@ -195,13 +195,13 @@ impl Studio {
                         .font(eg_mono(9.0))
                         .color(EG_ASH);
                     ui.label(title)
-                        .on_hover_text("Sidechain: which track's signal drives this compressor.");
+                        .help("SIDECHAIN KEY", "Which track's signal drives this compressor.");
                     // Key LED: lit when key signal reaches the detector.
                     let lit = enabled && current.is_some() && key_level > 0.003;
                     let (led, led_response) =
                         ui.allocate_exact_size(Vec2::new(14.0, 14.0), Sense::hover());
                     eg_led(ui.painter(), led.center(), lit, EG_EMBER);
-                    led_response.on_hover_text("Lights while key signal reaches the compressor.");
+                    led_response.help("KEY LED", "Lights while key signal reaches the compressor.");
                 });
                 egui::ComboBox::from_id_salt(("comp-key", track_id, index))
                     .width(132.0)
@@ -213,7 +213,7 @@ impl Studio {
                     .show_ui(ui, |ui| {
                         if ui
                             .selectable_label(current.is_none(), "NONE · SELF")
-                            .on_hover_text("Detect from this track's own signal.")
+                            .help("KEY", "Detect from this track's own signal.")
                             .clicked()
                         {
                             *sidechain = None;
@@ -228,7 +228,7 @@ impl Studio {
                                         choice.name.as_str(),
                                     ),
                                 )
-                                .on_hover_text("Duck this track whenever that track plays.")
+                                .help("KEY SOURCE", "Duck this track whenever that track plays.")
                                 .on_disabled_hover_text(
                                     "Not available: this key would feed back into itself.",
                                 );
@@ -245,7 +245,7 @@ impl Studio {
                         }
                     })
                     .response
-                    .on_hover_text(KEY_SOURCE_HELP);
+                    .help("SIDECHAIN KEY", KEY_SOURCE_HELP);
                 if let Some(key) = sidechain.as_mut() {
                     let listen = eg_key(
                         ui,
@@ -255,7 +255,7 @@ impl Studio {
                         key.listen,
                         EgKeyStyle::Toggle,
                     )
-                    .on_hover_text(LISTEN_HELP);
+                    .help("LISTEN", LISTEN_HELP);
                     if listen.clicked() {
                         key.listen = !key.listen;
                         changed = true;

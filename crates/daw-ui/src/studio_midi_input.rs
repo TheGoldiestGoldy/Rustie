@@ -284,8 +284,8 @@ impl Studio {
                             connect_to = Some(Some(name.clone()));
                         }
                     }
-                }).response.on_hover_text("Choose a physical ALSA MIDI input. No port is opened until selected.");
-            if ui.button("All notes off").on_hover_text("Release all held MIDI keyboard notes").clicked() {
+                }).response.help("MIDI INPUT", "Choose the MIDI keyboard input.");
+            if ui.button("All notes off").help("ALL NOTES OFF", "Release every held MIDI note.").clicked() {
                 self.midi_release_held_notes();
             }
         });
