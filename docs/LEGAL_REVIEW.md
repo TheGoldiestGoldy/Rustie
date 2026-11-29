@@ -6,7 +6,7 @@
 - All UI and loop code written in this pass is original Rust for the existing project and egui API.
 - No code, icons, samples, presets, screenshots, commercial assets, font files, DAW binary or project files were copied from Ableton.
 - No code was copied from Ardour, LMMS or Zrythm. Their GPL/copyleft status means copying implementations into a differently licensed project needs independent compatibility review.
-- The existing Rust workspace declares `MIT OR Apache-2.0` in Cargo metadata; **the repository still needs complete license files and a contributor rights check before public publication**.
+- The existing Rust workspace declares `MIT OR Apache-2.0` in Cargo metadata; licence files and third-party notices ship, and the owner confirmed contributor rights on 29 November 2026 ([record](CONTRIBUTOR_RIGHTS.md)).
 - Audio/plugin discovery is only filesystem inspection. Discovery does not imply redistribution rights to the detected plugins.
 
 ## Verified official references (checked 2026-11-17)

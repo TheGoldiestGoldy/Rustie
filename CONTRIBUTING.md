@@ -13,4 +13,4 @@ cargo build --locked --release -p daw-ui -p daw-plugin-host
 
 Audio callback changes must preserve bounded work and document allocation/timing implications. Test migration and recovery when changing saved data. A compile or nonzero PCM result is not headphone acceptance. Do not upload personal recordings/projects, secrets, installed plug-ins or proprietary sample banks.
 
-The existing license declaration is MIT OR Apache-2.0. Contributor-rights confirmation and complete distribution notices remain release gates; see [asset and license notes](docs/LEGAL_AND_ASSETS.md).
+The existing license declaration is MIT OR Apache-2.0. The owner confirmed contributor rights on 29 November 2026 ([record](docs/CONTRIBUTOR_RIGHTS.md)). By contributing you agree your contribution is licensed the same way; see [asset and license notes](docs/LEGAL_AND_ASSETS.md).

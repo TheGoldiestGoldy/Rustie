@@ -8,7 +8,7 @@ On branch `claude/project-thread-3mmu64` (draft PR #4, release build `08aac89ab2
 2. Hear playback resume at the new position after clicking the ruler or a lane (gate 2).
 3. Check recorded takes on headphones, and check acoustic alignment (gate 3).
 4. Do the owner smoke test, and measure XRUNs and deadlines on the real backend (gate 8).
-5. Confirm the rights to all contributed code (gate 9).
+5. ~~Confirm the rights to all contributed code (gate 9).~~ Owner confirmed on 29 November 2026 ([record](CONTRIBUTOR_RIGHTS.md)).
 
 [QA report for 29 November](agent-reports/2026-11-29-beta1-qa.md). The 21 November baseline below was verified on `028e2b1a8cd530af99fcc5e0910a930b075e1167`.
 
@@ -24,6 +24,6 @@ On branch `claude/project-thread-3mmu64` (draft PR #4, release build `08aac89ab2
 | 6 | Compact Devices and Library, persisted native EQs/reverbs | **PASS** | Native 980×640 Devices saved EQ8 gain, reordered the chain, bypassed EQ3 and kept both reverbs. Native SoundFont mouse and computer-key audition produced PCM on the private sink. |
 | 7 | Persistent independent Session slots and atomic quantized launches | **PASS** | Four slots switched to scene 2 on the Quarter grid. Saved Arrangement and Session counts stayed independent. Tests cover queue saturation, rejection, cancellation, loop phase and Session clipboard behavior. |
 | 8 | Quality gate, 10+ minute synthetic playback/recording, realtime guard and owner smoke | **NOT TESTED in full** | 154 workspace tests, eight realtime allocation checks, format, strict Clippy, release build and Git checks passed. Virtual capture recorded 615.816 seconds with zero dropped frames, survived a cold reopen, and exported to a 616.320-second WAV. Owner smoke and backend XRUN/deadline measurement remain open. |
-| 9 | Reproducible launcher, matched worker, legal notices, checksums, sample project and help | **NOTICES DONE, owner check open** | Both executable checksums passed, and the isolated launcher, sample project and tutorial Skip worked. Complete notices now ship: `THIRD_PARTY_LICENSES.txt` lists all 283 crates in the shipped binaries with their published licence texts, plus the embedded fonts. It is generated from `Cargo.lock`, checked in CI and by the installer, and installed under `SHA256SUMS` ([report](agent-reports/2026-11-29-third-party-notices.md)). The project owner still has to confirm contributor rights. |
+| 9 | Reproducible launcher, matched worker, legal notices, checksums, sample project and help | **NOTICES DONE, rights confirmed** | Both executable checksums passed, and the isolated launcher, sample project and tutorial Skip worked. Complete notices now ship: `THIRD_PARTY_LICENSES.txt` lists all 283 crates in the shipped binaries with their published licence texts, plus the embedded fonts. It is generated from `Cargo.lock`, checked in CI and by the installer, and installed under `SHA256SUMS` ([report](agent-reports/2026-11-29-third-party-notices.md)). The owner confirmed contributor rights on 29 November 2026 ([record](CONTRIBUTOR_RIGHTS.md)). |
 
 The [integration report](agent-reports/2026-11-21-beta-integration-followup-report.md) gives exact commands, measurements, screenshots and merge history. The [follow-up handoff](beta-plan/10-AGENT-DISPATCH.md) lists remaining checks and defect reproductions.

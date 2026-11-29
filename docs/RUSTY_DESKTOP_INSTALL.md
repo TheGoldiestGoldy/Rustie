@@ -2,6 +2,24 @@
 
 **Status:** Development preview. See the [Beta 1 release decision](BETA1_RELEASE_DECISION.md).
 
+## One command, from nothing to the apps menu
+
+On Debian, Ubuntu or Pop!_OS, paste this into a terminal:
+
+```sh
+bash <(curl -fsSL https://raw.githubusercontent.com/TheGoldiestGoldy/Rustie/main/scripts/bootstrap-rusty.sh)
+```
+
+To install a branch that is not merged yet, use that branch in the URL and pass it as the argument, for example:
+
+```sh
+bash <(curl -fsSL https://raw.githubusercontent.com/TheGoldiestGoldy/Rustie/claude/project-thread-8lfkkl/scripts/bootstrap-rusty.sh) claude/project-thread-8lfkkl
+```
+
+`scripts/bootstrap-rusty.sh` installs the build packages from CI (it asks for your password once), installs Rust with rustup if Cargo is missing or older than 1.89, clones or updates a dedicated checkout at `~/Projects/Rustie` (override with `RUSTY_CHECKOUT`), then runs `install-rusty-local.sh` below. It refuses to touch a checkout with uncommitted changes. The first release build takes several minutes. Afterwards, open the apps menu and search for **Rusty**. Re-run the same command to update.
+
+The installer also puts the Rusty icon (`assets/icons/rusty.svg`, original artwork) in `~/.local/share/icons/hicolor`, and the menu entries use `Icon=rusty`.
+
 ## The application you actually click
 
 On the Linux test workstation, the canonical GNOME application is **Rusty** (`rusty.desktop`), running `~/.local/bin/rusty`. The launcher runs the *installed, versioned bundle*, never `~/Projects/rust-daw/target/release/daw-ui` or another stale main-checkout build. The installer creates:
