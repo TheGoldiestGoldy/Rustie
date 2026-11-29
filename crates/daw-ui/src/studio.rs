@@ -14,11 +14,11 @@ use daw_core::{
     resolve_preset,
 };
 use daw_engine::{
-    AudioDriver, DriverConfig, EngineCommand, GraphBuilder, LNF1_INSTRUMENT_BANK, Lnf1Instrument,
-    Lnf1Page, Lnf1ParamHandle, Lnf1ParamStore, NodeSpec, SoundFontBank, SoundFontHandle,
-    SoundFontInstrument, SoundFontTone, Source, StereoFrame, build_synth_with_tone,
-    decode_to_source, driver::Backend, effects::EffectRack, live_plugin::LivePluginControl,
-    load_sound_font, monitor::RecordingMonitor,
+    ArrangementSchedule, AudioDriver, DriverConfig, EngineCommand, GraphBuilder,
+    LNF1_INSTRUMENT_BANK, Lnf1Instrument, Lnf1Page, Lnf1ParamHandle, Lnf1ParamStore, NodeSpec,
+    ScheduleCursor, SoundFontBank, SoundFontHandle, SoundFontInstrument, SoundFontTone, Source,
+    StereoFrame, build_synth_with_tone, decode_to_source, driver::Backend, effects::EffectRack,
+    live_plugin::LivePluginControl, load_sound_font, monitor::RecordingMonitor,
 };
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 
@@ -203,9 +203,15 @@ pub struct Studio {
     clip_resize_drag: Option<ClipTrimEdge>,
     clip_resize_preview: Option<(u64, f32)>,
     clip_clipboard: Vec<(u64, Clip)>,
-    events: Vec<(u64, EngineCommand)>,
-    next_event: usize,
+    /// Arrangement notes and automation for the current playback.
+    schedule: ArrangementSchedule,
+    /// Walks `schedule` from the play position, unrolling the loop bracket.
+    schedule_cursor: Option<ScheduleCursor>,
     play_project_start: u64,
+    /// Loop bracket drag on the ruler: (anchor beat, current beat).
+    loop_drag: Option<LoopDrag>,
+    /// Automation breakpoint being dragged: (track, lane, point index).
+    automation_drag: Option<(u64, usize, usize)>,
     dirty: bool,
 }
 
@@ -324,47 +330,16 @@ impl Studio {
         self.status = format!("Seek: {}", self.time_display());
     }
 
+    /// Restart the arrangement schedule at `frame`. The cursor first emits
+    /// the chase (held notes, automation values) at `frame`, then the
+    /// events after it, repeating the loop bracket when one applies.
     fn prepare_arrangement_midi(&mut self, frame: u64) {
-        self.next_event = self.events.partition_point(|(at, _)| *at < frame);
         self.play_project_start = frame;
-        // Chase notes spanning the destination. Their original NoteOff remains
-        // scheduled, and the seek barrier has already silenced the old voices.
-        let mut active = std::collections::BTreeMap::new();
-        for &(_, command) in &self.events[..self.next_event] {
-            match command {
-                EngineCommand::NoteOn {
-                    node,
-                    note,
-                    velocity,
-                } => {
-                    active.insert((node, note), velocity);
-                }
-                EngineCommand::NoteOff { node, note } => {
-                    active.remove(&(node, note));
-                }
-                _ => {}
-            }
-        }
-        if let Some(driver) = self.driver.as_mut() {
-            for ((node, note), velocity) in active {
-                if driver
-                    .controller()
-                    .schedule_arrangement(
-                        frame,
-                        EngineCommand::NoteOn {
-                            node,
-                            note,
-                            velocity,
-                        },
-                    )
-                    .is_err()
-                {
-                    self.error =
-                        Some("Audio command queue is full while restoring MIDI notes.".into());
-                    break;
-                }
-            }
-        }
+        self.schedule_cursor = Some(ScheduleCursor::new(
+            &self.schedule,
+            frame,
+            self.playback_loop_frames(),
+        ));
     }
 
     pub fn new(cc: &eframe::CreationContext<'_>, initial_project_path: Option<PathBuf>) -> Self {
@@ -577,9 +552,11 @@ impl Studio {
             clip_resize_drag: None,
             clip_resize_preview: None,
             clip_clipboard: Vec::new(),
-            events: Vec::new(),
-            next_event: 0,
+            schedule: ArrangementSchedule::default(),
+            schedule_cursor: None,
             play_project_start: 0,
+            loop_drag: None,
+            automation_drag: None,
             dirty: false,
         };
         if studio.view == View::Session {
@@ -1334,12 +1311,13 @@ impl Studio {
             self.playing = false;
             return;
         };
-        self.events = self.compiled_midi_events();
-        self.next_event = self
-            .events
-            .partition_point(|(frame, _)| *frame < self.playhead_frame);
+        self.schedule = self.compiled_arrangement_schedule();
+        self.schedule_cursor = None;
         self.play_project_start = self.playhead_frame;
         self.pending_arrangement_seek = None;
+        let _ = driver
+            .controller()
+            .immediate(self.arrangement_loop_command());
         if self.playback_view == View::Arrangement {
             self.arrangement_seek_revision = self.arrangement_seek_revision.wrapping_add(1);
             let _ = driver
@@ -1376,8 +1354,8 @@ impl Studio {
         self.park_driver();
         self.midi_reset_routing();
         self.playing = false;
-        self.events.clear();
-        self.next_event = 0;
+        self.schedule = ArrangementSchedule::default();
+        self.schedule_cursor = None;
         self.status = if finishing_audio_take {
             format!("Paused • {}", self.status)
         } else {
@@ -1398,8 +1376,8 @@ impl Studio {
         self.session_active.clear();
         self.session_meters.clear();
         self.playhead_frame = 0;
-        self.events.clear();
-        self.next_event = 0;
+        self.schedule = ArrangementSchedule::default();
+        self.schedule_cursor = None;
         self.status = if finishing_audio_take {
             format!("Stopped • {}", self.status)
         } else {
@@ -1440,30 +1418,33 @@ impl Studio {
             driver
                 .controller()
                 .telemetry()
-                .project_frame
+                .timeline_frame
                 .load(Ordering::Relaxed)
         });
         let horizon = now.saturating_add(self.sample_rate as u64 * 2);
-        while let Some(&(frame, command)) = self.events.get(self.next_event) {
-            if frame > horizon {
-                break;
-            }
-            if frame < self.play_project_start {
-                self.next_event += 1;
-                continue;
-            }
-            if driver
-                .controller()
-                .schedule_arrangement(frame, command)
-                .is_err()
-            {
-                break;
-            }
-            self.next_event += 1;
-        }
+        let Some(cursor) = self.schedule_cursor.as_mut() else {
+            return;
+        };
+        let controller = driver.controller();
+        cursor.drain_until(&self.schedule, horizon, |frame, command| {
+            controller.schedule_arrangement(frame, command).is_ok()
+        });
     }
 
     fn volume_changed(&mut self, _track_id: u64) {
+        let automation: HashMap<(u64, AutomationTarget), f32> = self
+            .project
+            .tracks
+            .iter()
+            .flat_map(|track| {
+                [AutomationTarget::Volume, AutomationTarget::Pan]
+                    .into_iter()
+                    .filter_map(|target| {
+                        self.automation_value_now(track, target)
+                            .map(|value| ((track.id, target), value))
+                    })
+            })
+            .collect();
         if let Some(driver) = self.driver.as_mut() {
             for group in self
                 .project
@@ -1472,22 +1453,41 @@ impl Studio {
                 .filter(|t| t.kind == TrackKind::Group)
             {
                 if let Ok(node) = Self::group_node(group.id) {
+                    // A playing automation lane owns the parameter it drives.
+                    let volume = automation
+                        .get(&(group.id, AutomationTarget::Volume))
+                        .copied()
+                        .unwrap_or(group.volume);
+                    let pan = automation
+                        .get(&(group.id, AutomationTarget::Pan))
+                        .copied()
+                        .unwrap_or(group.pan);
                     let _ = driver.controller().immediate(EngineCommand::RampGain {
                         node,
-                        target_gain: if group.muted { 0.0 } else { group.volume },
+                        target_gain: if group.muted { 0.0 } else { volume },
                         duration_frames: 128,
                     });
-                    let _ = driver.controller().immediate(EngineCommand::SetPan {
-                        node,
-                        pan: group.pan,
-                    });
+                    let _ = driver
+                        .controller()
+                        .immediate(EngineCommand::SetPan { node, pan });
                 }
             }
             for track in &self.project.tracks {
                 if track.kind == TrackKind::Group {
                     continue;
                 }
-                let gain = self.project.source_gain(track);
+                let gain = if self.project.track_audible(track) {
+                    automation
+                        .get(&(track.id, AutomationTarget::Volume))
+                        .copied()
+                        .unwrap_or(track.volume)
+                } else {
+                    0.0
+                };
+                let pan = automation
+                    .get(&(track.id, AutomationTarget::Pan))
+                    .copied()
+                    .unwrap_or(track.pan);
                 let ids = track
                     .playback_clips(self.playback_view == View::Session)
                     .filter_map(|clip| match track.kind {
@@ -1514,10 +1514,9 @@ impl Studio {
                         target_gain: gain,
                         duration_frames: 128,
                     });
-                    let _ = driver.controller().immediate(EngineCommand::SetPan {
-                        node,
-                        pan: track.pan,
-                    });
+                    let _ = driver
+                        .controller()
+                        .immediate(EngineCommand::SetPan { node, pan });
                 }
             }
         }
@@ -1925,6 +1924,7 @@ impl eframe::App for Studio {
                 input.key_pressed(egui::Key::Home),
                 input.key_pressed(egui::Key::ArrowLeft),
                 input.key_pressed(egui::Key::ArrowRight),
+                input.key_pressed(egui::Key::L),
             )
         });
         if !ctx.wants_keyboard_input() {
@@ -1943,6 +1943,7 @@ impl eframe::App for Studio {
                 key_home,
                 key_left,
                 key_right,
+                key_l,
             ) = keys;
             if command {
                 if key_c {
@@ -1979,6 +1980,11 @@ impl eframe::App for Studio {
                 }
                 if key_q {
                     self.snap = !self.snap;
+                }
+                // L is a note while the instrument rack's typing keyboard is live.
+                let typing_keyboard = self.show_devices && self.device_tab == DeviceTab::Instrument;
+                if key_l && self.view == View::Arrangement && !typing_keyboard {
+                    self.toggle_arrangement_loop();
                 }
                 if key_home {
                     self.seek_to_frame(0);
@@ -2104,16 +2110,27 @@ impl eframe::App for Studio {
                     == self.arrangement_seek_revision;
                 if self.playback_view != View::Arrangement || seek_rendered {
                     self.pending_arrangement_seek = None;
-                    self.playhead_frame = Self::displayed_playhead_frame(
-                        telemetry.project_frame.load(Ordering::Relaxed),
-                        delay_us,
-                        self.sample_rate,
-                    )
-                    .max(if self.playback_view == View::Arrangement {
-                        self.play_project_start
+                    if self.playback_view == View::Arrangement {
+                        // Display on the unwrapped clock, then fold it back
+                        // into the loop bracket, so the delay compensation
+                        // never shows the playhead before the loop start.
+                        let timeline = Self::displayed_playhead_frame(
+                            telemetry.timeline_frame.load(Ordering::Relaxed),
+                            delay_us,
+                            self.sample_rate,
+                        )
+                        .max(self.play_project_start);
+                        self.playhead_frame = self
+                            .schedule_cursor
+                            .as_ref()
+                            .map_or(timeline, |cursor| cursor.project_frame_of(timeline));
                     } else {
-                        0
-                    });
+                        self.playhead_frame = Self::displayed_playhead_frame(
+                            telemetry.project_frame.load(Ordering::Relaxed),
+                            delay_us,
+                            self.sample_rate,
+                        );
+                    }
                 }
             }
             if stalled && self.recorder.is_some() {
@@ -2310,6 +2327,7 @@ include!("studio_instruments.rs");
 include!("studio_lnf1.rs");
 include!("studio_output.rs");
 include!("studio_meters.rs");
+include!("studio_automation.rs");
 
 #[cfg(test)]
 mod sample_rate_selection_tests {

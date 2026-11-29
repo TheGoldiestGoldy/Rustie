@@ -7,9 +7,10 @@ enum DeviceTab {
     Hardware,
 }
 
-const BUILTIN_EFFECTS: [BuiltinEffectKind; 4] = [
+const BUILTIN_EFFECTS: [BuiltinEffectKind; 5] = [
     BuiltinEffectKind::Eq3,
     BuiltinEffectKind::Eq8,
+    BuiltinEffectKind::Compressor,
     BuiltinEffectKind::VocalReverb,
     BuiltinEffectKind::GuitarReverb,
 ];
@@ -20,6 +21,9 @@ fn effect_description(kind: BuiltinEffectKind) -> &'static str {
         BuiltinEffectKind::Eq8 => "Eight fixed-frequency bell filters with draggable gains",
         BuiltinEffectKind::VocalReverb => "Vocal ambience with mix, decay and damping",
         BuiltinEffectKind::GuitarReverb => "Guitar ambience with mix, decay and damping",
+        BuiltinEffectKind::Compressor => {
+            "Peak compressor with threshold, ratio, attack, release, makeup and a gain-reduction needle"
+        }
     }
 }
 
@@ -410,6 +414,7 @@ impl Studio {
         let mut changed = false;
         let mut operation: Option<(usize, &'static str)> = None;
         let sample_rate = self.sample_rate;
+        let gain_reduction = self.track_gain_reduction_db(id);
         let editing = self.recorder.is_none() && self.midi_take.is_none();
         if !editing {
             ui.weak("Finish the take to edit this chain.");
@@ -504,6 +509,31 @@ impl Studio {
                                             .changed();
                                     });
                                 }
+                            });
+                        }
+                        BuiltinEffectKind::Compressor => {
+                            let defaults = daw_core::BuiltinEffect::new(effect.kind);
+                            ui.horizontal(|ui| {
+                                let (vu, _) = ui.allocate_exact_size(Vec2::new(216.0, 104.0), Sense::hover());
+                                let shown = if effect.enabled { gain_reduction } else { 0.0 };
+                                let needle = eg_spring_needle(ui.ctx(), egui::Id::new(("comp-needle", id, index)), shown);
+                                eg_gain_reduction_vu(&ui.painter_at(vu), vu, needle, effect.enabled);
+                                ui.add_space(6.0);
+                                changed |= eg_device_knob(ui, ("comp-thresh", id, index), "THRESH",
+                                    &mut effect.threshold_db, -60.0..=0.0, defaults.threshold_db,
+                                    |v| format!("{v:.0} dB"), "Level where compression starts. Double-click resets.");
+                                changed |= eg_device_knob(ui, ("comp-ratio", id, index), "RATIO",
+                                    &mut effect.ratio, 1.0..=20.0, defaults.ratio,
+                                    |v| format!("{v:.1}:1"), "How strongly levels above the threshold are reduced. Double-click resets.");
+                                changed |= eg_device_knob(ui, ("comp-attack", id, index), "ATTACK",
+                                    &mut effect.attack_ms, 0.1..=200.0, defaults.attack_ms,
+                                    |v| format!("{v:.1} ms"), "How fast reduction engages. Double-click resets.");
+                                changed |= eg_device_knob(ui, ("comp-release", id, index), "RELEASE",
+                                    &mut effect.release_ms, 5.0..=2000.0, defaults.release_ms,
+                                    |v| format!("{v:.0} ms"), "How fast reduction recovers. Double-click resets.");
+                                changed |= eg_device_knob(ui, ("comp-makeup", id, index), "MAKEUP",
+                                    &mut effect.makeup_db, 0.0..=24.0, defaults.makeup_db,
+                                    |v| format!("+{v:.1} dB"), "Gain added after compression. Double-click resets.");
                             });
                         }
                         BuiltinEffectKind::VocalReverb | BuiltinEffectKind::GuitarReverb => {
@@ -804,4 +834,117 @@ fn eg_device_knob(
         });
     });
     changed
+}
+
+impl Studio {
+    /// Deepest compressor gain reduction (dB) on any of the track's graph
+    /// nodes in the latest audio block. 0 when nothing is playing.
+    fn track_gain_reduction_db(&self, track_id: u64) -> f32 {
+        let (Some(driver), Some(track)) = (
+            self.driver.as_ref(),
+            self.project.tracks.iter().find(|t| t.id == track_id),
+        ) else {
+            return 0.0;
+        };
+        let telemetry = driver.telemetry();
+        Self::track_meter_nodes(track)
+            .into_iter()
+            .filter_map(|node| telemetry.node_gain_reduction.peak_of(node))
+            .filter(|db| db.is_finite())
+            .fold(0.0_f32, f32::max)
+    }
+}
+
+/// Needle ballistics: rises in about 30 ms, falls in about 300 ms, like the
+/// segment meters. Keeps repainting only while the needle is moving.
+fn eg_spring_needle(ctx: &egui::Context, id: egui::Id, target_db: f32) -> f32 {
+    let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
+    let previous: f32 = ctx.data(|d| d.get_temp(id)).unwrap_or(0.0);
+    let tau = if target_db > previous { 0.03 } else { 0.3 };
+    let next = previous + (target_db - previous) * (1.0 - (-dt / tau).exp());
+    let next = if (next - target_db).abs() < 0.01 { target_db } else { next };
+    ctx.data_mut(|d| d.insert_temp(id, next));
+    if (next - target_db).abs() > 0.0 || target_db > 0.0 {
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    }
+    next
+}
+
+/// Needle position on the VU arc for a gain reduction in dB: 0 at the right
+/// end, 20 dB at the left. Compressed so small reductions stay readable.
+fn eg_vu_fraction(reduction_db: f32) -> f32 {
+    (reduction_db.clamp(0.0, 20.0) / 20.0).powf(0.6)
+}
+
+/// Gain-reduction VU (FX-08): dot-matrix backdrop, scale, glowing needle.
+fn eg_gain_reduction_vu(painter: &egui::Painter, rect: Rect, reduction_db: f32, enabled: bool) {
+    eg_lcd_backdrop(painter, rect);
+    let pivot = Pos2::new(rect.center().x, rect.bottom() - 10.0);
+    let radius = rect.height() - 26.0;
+    // Arc from 150 degrees (left, max reduction) to 30 degrees (right, none).
+    let angle_of = |fraction: f32| (150.0 - 120.0 * (1.0 - fraction)).to_radians();
+    let at = |angle: f32, r: f32| pivot + Vec2::new(angle.cos(), -angle.sin()) * r;
+    let arc: Vec<Pos2> = (0..=40)
+        .map(|i| at(angle_of(i as f32 / 40.0), radius))
+        .collect();
+    painter.add(egui::Shape::line(arc, Stroke::new(1.0_f32, EG_LINE2)));
+    for db in [0.0_f32, 1.0, 3.0, 6.0, 10.0, 20.0] {
+        let angle = angle_of(eg_vu_fraction(db));
+        let major = db == 0.0 || db >= 6.0 || db == 3.0;
+        painter.line_segment([at(angle, radius), at(angle, radius - if major { 7.0 } else { 4.0 })],
+            Stroke::new(1.0_f32, if db >= 10.0 { EG_AMBER } else { EG_ASH }));
+        if major {
+            painter.text(at(angle, radius + 8.0), egui::Align2::CENTER_CENTER,
+                format!("{db:.0}"), eg_mono(8.0), EG_ASH);
+        }
+    }
+    let angle = angle_of(eg_vu_fraction(reduction_db));
+    let color = if enabled { EG_EMBER } else { EG_SMOKE };
+    eg_glow_line(painter, [at(angle, 6.0), at(angle, radius - 2.0)], 1.5, color);
+    painter.circle_filled(pivot, 4.0, EG_GRAPHITE);
+    painter.circle_stroke(pivot, 4.0, Stroke::new(1.0_f32, EG_LINE2));
+    painter.text(rect.left_top() + Vec2::new(8.0, 8.0), egui::Align2::LEFT_TOP, "GR · DB",
+        eg_mono(7.5), Color32::from_rgb(106, 53, 24));
+    painter.text(rect.right_top() + Vec2::new(-8.0, 8.0), egui::Align2::RIGHT_TOP,
+        format!("-{reduction_db:.1}"), eg_mono(10.0), if enabled { EG_EMBER } else { EG_SMOKE });
+    eg_scanlines(painter, rect);
+}
+
+#[cfg(test)]
+mod compressor_device_tests {
+    use super::*;
+
+    #[test]
+    fn vu_scale_is_monotonic_and_bounded() {
+        assert_eq!(eg_vu_fraction(0.0), 0.0);
+        assert_eq!(eg_vu_fraction(20.0), 1.0);
+        assert_eq!(eg_vu_fraction(40.0), 1.0);
+        assert_eq!(eg_vu_fraction(-3.0), 0.0);
+        let mut last = 0.0;
+        for db in 1..=20 {
+            let f = eg_vu_fraction(db as f32);
+            assert!(f > last);
+            last = f;
+        }
+    }
+
+    #[test]
+    fn compressor_is_offered_and_saved_with_its_settings() {
+        assert!(BUILTIN_EFFECTS.contains(&BuiltinEffectKind::Compressor));
+        let mut studio = Studio::with_sample_rate(48_000);
+        let id = studio.project.tracks[0].id;
+        studio.selected_track = Some(id);
+        studio.add_builtin_effect(BuiltinEffectKind::Compressor);
+        let track = studio.project.tracks.iter().find(|t| t.id == id).unwrap();
+        let comp = track.effects.last().unwrap();
+        assert_eq!(comp.kind, BuiltinEffectKind::Compressor);
+        assert_eq!((comp.threshold_db, comp.ratio), (-18.0, 4.0));
+        // No driver: the meter reads zero rather than stale values.
+        assert_eq!(studio.track_gain_reduction_db(id), 0.0);
+        // Effects saved before the compressor existed load with defaults.
+        let json = r#"{"kind":"VocalReverb","enabled":true,"gains_db":[0,0,0,0,0,0,0,0],"wet":0.2,"decay_s":1.5,"tone":0.5}"#;
+        let old: daw_core::BuiltinEffect = serde_json::from_str(json).unwrap();
+        assert_eq!(old.ratio, 4.0);
+        assert_eq!(old.makeup_db, 0.0);
+    }
 }

@@ -220,6 +220,11 @@ impl Studio {
                         } else {
                             "Record microphone into selected audio track; creates a track if needed"
                         }).clicked() { action = Some("record"); }
+                    let looping = self.project.arrangement_loop.is_some_and(|r| r.active());
+                    if eg_key(ui, "loop", transport, "⟲", looping, EgKeyStyle::Toggle)
+                        .on_hover_text("Loop the Arrangement bracket (L)").clicked() {
+                        self.toggle_arrangement_loop();
+                    }
                     let click_on = self.project.metronome_enabled;
                     let click = eg_key(ui, "click", Vec2::new(52.0, 40.0), "CLICK", click_on, EgKeyStyle::Toggle)
                         .on_hover_text("Toggle the audible metronome. Beat one is accented; scroll on the key to set its volume.");
@@ -531,13 +536,23 @@ impl Studio {
                 EgKeyStyle::Toggle).on_hover_text("Sixteenth-note snapping (Q)").clicked() {
                 self.snap = !self.snap;
             }
+            ui.add_space(4.0);
+            let looping = self.project.arrangement_loop.is_some_and(|r| r.active());
+            let loop_text = format!("LOOP {}", self.loop_label());
+            let loop_width = 22.0 + loop_text.chars().count() as f32 * 7.0;
+            if eg_key(ui, "arrangement-loop", Vec2::new(loop_width, 22.0), &loop_text, looping,
+                EgKeyStyle::Toggle)
+                .on_hover_text("Loop the bracket in the ruler (L). Drag in the top of the ruler to draw or move it.")
+                .clicked() {
+                self.toggle_arrangement_loop();
+            }
             ui.add_space(8.0);
             ui.label(egui::RichText::new("ZOOM").font(eg_mono(9.0)).color(EG_ASH));
             ui.add(egui::Slider::new(&mut self.zoom, 28.0..=140.0)
                 .show_value(false).trailing_fill(true)).on_hover_text("Change horizontal timeline scale");
             ui.add_space(8.0);
             if ui.available_width() > 360.0 { ui.label(egui::RichText::new(
-                "CLICK RULER, LANE OR CLIP TO SEEK · SHIFT-CLICK SELECTS · DRAG MOVES OR TRIMS"
+                "CLICK RULER OR LANE TO SEEK · DRAG TOP OF RULER FOR LOOP · SHIFT-CLICK SELECTS"
             ).font(eg_mono(8.5)).color(EG_SMOKE)); }
         });
         ui.add_space(4.0);
@@ -560,7 +575,7 @@ impl Studio {
             .div_euclid(PPQ) as usize + 24).clamp(64, 3000);
         let width = TRACK_HEADER_W + beats as f32 * self.zoom + 12.0;
         let track_count = self.project.tracks.len();
-        let track_height = self.project.tracks.iter().map(arrangement_track_height).sum::<f32>();
+        let track_height = self.project.tracks.iter().map(arrangement_row_total_height).sum::<f32>();
         let height = (TIMELINE_TOP + track_height.max(TRACK_ROW_H) + TRACK_ROW_H)
             .max(ui.available_height() - 4.0);
         let mut clip_click = None;
@@ -590,6 +605,9 @@ impl Studio {
             .filter(|track| track.kind == TrackKind::Group)
             .map(|track| (track.id, track.name.clone())).collect::<Vec<_>>();
         let mut seek_to = None;
+        let mut automation_edit = None;
+        let mut loop_edit = None;
+        let mut loop_finished = false;
         let bar_ticks = self.bar_ticks();
         let frames_per_tick = self.sample_rate as f64 * seconds_per_beat / PPQ as f64;
         let play_tick = self.tick_at_frame(self.playhead_frame);
@@ -648,7 +666,7 @@ impl Studio {
                 for (track_idx, track) in self.project.tracks.iter_mut().enumerate() {
                     let row_y = next_row_y;
                     let row_h = arrangement_track_height(track);
-                    next_row_y += row_h;
+                    next_row_y += row_h + automation_lanes_height(track);
                     let row_rect = Rect::from_min_size(
                         Pos2::new(canvas.left(), row_y),
                         Vec2::new(canvas.width(), row_h),
@@ -1037,6 +1055,41 @@ impl Studio {
                     }
                 }
 
+                // Automation lanes sit under their track's clip row.
+                let mut lane_y = canvas.top() + TIMELINE_TOP;
+                for track in &self.project.tracks {
+                    lane_y += arrangement_track_height(track);
+                    for lane_index in 0..track.automation.len() {
+                        let rect = Rect::from_min_size(Pos2::new(canvas.left(), lane_y),
+                            Vec2::new(canvas.width(), AUTOMATION_LANE_H));
+                        lane_y += AUTOMATION_LANE_H;
+                        if !ui.is_rect_visible(rect) {
+                            continue;
+                        }
+                        if let Some(edit) = automation_lane_ui(ui, &painter, track, lane_index, rect,
+                            canvas.left() + TRACK_HEADER_W, self.zoom, self.snap,
+                            &mut self.automation_drag)
+                        {
+                            automation_edit = Some(edit);
+                        }
+                    }
+                }
+                // Loop region: a faint amber wash over the lanes (FX loop tint).
+                if let Some(range) = self.project.arrangement_loop.filter(|r| r.active()) {
+                    let x0 = canvas.left() + TRACK_HEADER_W
+                        + range.start.ticks() as f32 / PPQ as f32 * self.zoom;
+                    let x1 = canvas.left() + TRACK_HEADER_W
+                        + range.end.ticks() as f32 / PPQ as f32 * self.zoom;
+                    painter.rect_filled(Rect::from_min_max(
+                        Pos2::new(x0, canvas.top() + TIMELINE_TOP), Pos2::new(x1, canvas.bottom())),
+                        0.0, Color32::from_rgba_unmultiplied(255, 176, 31, 7));
+                    for x in [x0, x1] {
+                        painter.line_segment([Pos2::new(x, canvas.top() + TIMELINE_TOP),
+                            Pos2::new(x, canvas.bottom())],
+                            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 176, 31, 40)));
+                    }
+                }
+
                 if track_count == 0 {
                     painter.text(Pos2::new(canvas.left() + TRACK_HEADER_W + 50.0,
                         canvas.top() + TIMELINE_TOP + 42.0),
@@ -1120,7 +1173,21 @@ impl Studio {
                         pos.x, canvas.left(), self.zoom, tempo_map, self.sample_rate,
                     ));
                 }
+                let beat_grid = if self.snap { 1.0 } else { 0.25 };
+                let (next_loop, finished) = loop_bracket_ui(ui, &ruler_painter,
+                    self.project.arrangement_loop, ruler_rect, lanes_left, self.zoom,
+                    beat_grid, &mut self.loop_drag);
+                loop_edit = next_loop;
+                loop_finished = finished;
             });
+        if let Some(range) = loop_edit {
+            self.set_arrangement_loop(range, loop_finished);
+        } else if loop_finished {
+            self.refresh_arrangement_schedule();
+        }
+        if let Some(edit) = automation_edit {
+            self.apply_automation_edit(edit);
+        }
 
         if let Some(id) = selected_track { self.selected_track = Some(id); }
         if let Some((track, clip, toggle)) = clip_click {
@@ -1276,6 +1343,96 @@ mod track_lane_context_tests {
             arrangement_frame(&ctx, &mut studio, vec![pointer_button(target, false, egui::Modifiers::NONE)], egui::Modifiers::NONE);
             assert_eq!(studio.playhead_frame, expected);
         }
+    }
+
+    fn drag(ctx: &egui::Context, studio: &mut Studio, from: Pos2, to: Pos2) {
+        arrangement_frame(ctx, studio, vec![egui::Event::PointerMoved(from),
+            pointer_button(from, true, egui::Modifiers::NONE)], egui::Modifiers::NONE);
+        for step in 1..=4 {
+            let at = from + (to - from) * (step as f32 / 4.0);
+            arrangement_frame(ctx, studio, vec![egui::Event::PointerMoved(at)], egui::Modifiers::NONE);
+        }
+        arrangement_frame(ctx, studio, vec![pointer_button(to, false, egui::Modifiers::NONE)],
+            egui::Modifiers::NONE);
+    }
+
+    #[test]
+    fn dragging_the_top_of_the_ruler_draws_moves_and_resizes_the_loop_without_seeking() {
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.zoom = 40.0;
+        for _ in 0..2 { arrangement_frame(&ctx, &mut studio, vec![], egui::Modifiers::NONE); }
+        let zone = ctx.read_response(egui::Id::new("arrangement_loop_zone")).unwrap().rect;
+        let y = zone.center().y;
+        let zoom = studio.zoom;
+        let beat_x = |beat: f32| zone.left() + beat * zoom;
+        drag(&ctx, &mut studio, Pos2::new(beat_x(4.1), y), Pos2::new(beat_x(11.9), y));
+        let range = studio.project.arrangement_loop.expect("loop drawn");
+        assert!(range.enabled);
+        assert_eq!((range.start.ticks(), range.end.ticks()), (4 * PPQ, 12 * PPQ));
+        assert_eq!(studio.playhead_frame, 0, "loop gestures never seek");
+        // Drag the end edge out by two beats.
+        drag(&ctx, &mut studio, Pos2::new(beat_x(12.0), y), Pos2::new(beat_x(14.0), y));
+        let range = studio.project.arrangement_loop.unwrap();
+        assert_eq!((range.start.ticks(), range.end.ticks()), (4 * PPQ, 14 * PPQ));
+        // Drag the body: length is kept.
+        drag(&ctx, &mut studio, Pos2::new(beat_x(8.0), y), Pos2::new(beat_x(6.0), y));
+        let range = studio.project.arrangement_loop.unwrap();
+        assert_eq!((range.start.ticks(), range.end.ticks()), (2 * PPQ, 12 * PPQ));
+        // Double-click switches it off and on.
+        let at = Pos2::new(beat_x(5.0), y);
+        for _ in 0..2 {
+            for pressed in [true, false] {
+                arrangement_frame(&ctx, &mut studio, vec![egui::Event::PointerMoved(at),
+                    pointer_button(at, pressed, egui::Modifiers::NONE)], egui::Modifiers::NONE);
+            }
+        }
+        assert!(!studio.project.arrangement_loop.unwrap().enabled);
+        assert_eq!(studio.playhead_frame, 0);
+    }
+
+    #[test]
+    fn automation_lane_adds_drags_and_removes_points() {
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.zoom = 40.0;
+        studio.snap = true;
+        let id = studio.project.tracks[0].id;
+        studio.add_automation_lane(id, AutomationTarget::Volume);
+        // The lane starts flat at the fader, at the playhead.
+        assert_eq!(studio.project.tracks[0].automation[0].points.len(), 1);
+        for _ in 0..2 { arrangement_frame(&ctx, &mut studio, vec![], egui::Modifiers::NONE); }
+        let lane = ctx.read_response(egui::Id::new(("automation-lane", id, 0_usize))).unwrap().rect;
+        let zoom = studio.zoom;
+        let beat_x = |beat: f32| lane.left() + beat * zoom;
+        let rows_before = arrangement_track_height(&studio.project.tracks[0]);
+        assert!(lane.top() >= rows_before, "lane sits under the clip row");
+        // Click near the bottom at beat 8: a point close to silence.
+        let click = Pos2::new(beat_x(8.05), lane.bottom() - 7.0);
+        for pressed in [true, false] {
+            arrangement_frame(&ctx, &mut studio, vec![egui::Event::PointerMoved(click),
+                pointer_button(click, pressed, egui::Modifiers::NONE)], egui::Modifiers::NONE);
+        }
+        let points = studio.project.tracks[0].automation[0].points.clone();
+        assert_eq!(points.len(), 2);
+        assert_eq!(points[1].time.ticks(), 8 * PPQ, "snapped to the sixteenth grid");
+        assert!(points[1].value < 0.1);
+        // Drag that point to the top at beat 10.
+        let top = Pos2::new(beat_x(10.0), lane.top() + 6.0);
+        drag(&ctx, &mut studio, click, top);
+        let points = studio.project.tracks[0].automation[0].points.clone();
+        assert_eq!(points.len(), 2);
+        assert_eq!(points[1].time.ticks(), 10 * PPQ);
+        assert!((points[1].value - 2.0).abs() < 0.05, "top of the lane is +6 dB");
+        assert!(studio.automation_drag.is_none());
+        // Right-click removes it.
+        arrangement_frame(&ctx, &mut studio, vec![egui::Event::PointerMoved(top),
+            egui::Event::PointerButton { pos: top, button: egui::PointerButton::Secondary,
+                pressed: true, modifiers: egui::Modifiers::NONE }], egui::Modifiers::NONE);
+        arrangement_frame(&ctx, &mut studio, vec![egui::Event::PointerButton { pos: top,
+            button: egui::PointerButton::Secondary, pressed: false,
+            modifiers: egui::Modifiers::NONE }], egui::Modifiers::NONE);
+        assert_eq!(studio.project.tracks[0].automation[0].points.len(), 1);
     }
 
     #[test]
