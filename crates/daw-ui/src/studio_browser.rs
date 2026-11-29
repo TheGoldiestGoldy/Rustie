@@ -294,8 +294,7 @@ impl Studio {
         if let Some(kind) = add_fx { self.add_builtin_effect(kind); }
         if let Some(path) = select_plugin {
             self.select_plugin_bundle(path);
-            self.device_tab = DeviceTab::Plugins;
-            self.show_devices = true;
+            self.detail = Detail::Fx;
 
         }
         if let Some(path) = import { self.import_audio(path); }

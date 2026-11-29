@@ -118,4 +118,71 @@ mod editing_tests {
         let legacy: Track = serde_json::from_str(&old).unwrap();
         assert!(!legacy.armed);
     }
+
+    #[test]
+    fn detail_height_clamp_keeps_any_in_range_value() {
+        assert_eq!(clamp_detail_height(150.0, 700.0), 150.0);
+        assert_eq!(clamp_detail_height(20.0, 700.0), DETAIL_MIN_HEIGHT);
+        assert_eq!(clamp_detail_height(900.0, 700.0), 700.0);
+        assert_eq!(clamp_detail_height(f32::NAN, 700.0), DETAIL_DEFAULT_HEIGHT);
+        assert!(detail_max_height(940.0) >= 700.0);
+    }
+
+    /// Owner report 2026-11-29: opening an audio clip made the bottom panel
+    /// fight the resize and return to about a third of the window. Drag it
+    /// small, then show every editor tab; the boundary must not move.
+    #[test]
+    fn bottom_panel_keeps_a_small_dragged_height_on_every_tab() {
+        use egui::{Event, PointerButton, RawInput};
+        let ctx = eg_test_context();
+        let creation = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut studio = Studio::new(&creation, None);
+        studio.add_audio_track();
+        let track_id = studio.selected_track.unwrap();
+        let clip_id = 9_000;
+        studio.project.track_mut(track_id).unwrap().clips.push(Clip {
+            id: clip_id,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(4 * PPQ),
+            kind: ClipKind::Audio(AudioClip {
+                source: "missing-take.wav".into(), warped: false, source_offset_frames: 0,
+                gain: 1.0, fade_in_ms: 0, fade_out_ms: 0,
+            }),
+            scale_override: None,
+        });
+        let mut frame = |studio: &mut Studio, events: Vec<Event>| {
+            let mut top = 0.0;
+            let _ = ctx.run(RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1540.0, 940.0))),
+                events,
+                ..Default::default()
+            }, |ctx| {
+                studio.detail_panel(ctx);
+                top = ctx.available_rect().max.y;
+            });
+            top
+        };
+        let original = frame(&mut studio, vec![]);
+        let grip = Pos2::new(700.0, original + 6.0);
+        frame(&mut studio, vec![Event::PointerMoved(grip)]);
+        frame(&mut studio, vec![Event::PointerButton {
+            pos: grip, button: PointerButton::Primary, pressed: true, modifiers: Default::default(),
+        }]);
+        let lower = grip + Vec2::new(0.0, 160.0);
+        frame(&mut studio, vec![Event::PointerMoved(lower)]);
+        frame(&mut studio, vec![Event::PointerButton {
+            pos: lower, button: PointerButton::Primary, pressed: false, modifiers: Default::default(),
+        }]);
+        let dragged = frame(&mut studio, vec![]);
+        assert!(dragged > original + 120.0, "drag did not shrink the panel: {original} -> {dragged}");
+        studio.selected_clip = Some(clip_id);
+        for detail in [Detail::Clip, Detail::Fx, Detail::Mixer, Detail::Clip] {
+            studio.detail = detail;
+            for _ in 0..20 {
+                let top = frame(&mut studio, vec![]);
+                assert!((top - dragged).abs() < 1.0,
+                    "panel snapped back on a tab: dragged={dragged} now={top}");
+            }
+        }
+    }
 }

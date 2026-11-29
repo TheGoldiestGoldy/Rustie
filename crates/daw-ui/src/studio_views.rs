@@ -431,12 +431,14 @@ impl Studio {
                         self.show_devices = !self.show_devices;
                     }
                     devices.context_menu(|ui| {
-                        for (tab, label) in [(DeviceTab::Effects, "FX Chain"), (DeviceTab::Plugins, "Plug-ins"), (DeviceTab::Hardware, "Audio / MIDI")] {
-                            if ui.button(label).clicked() {
-                                self.device_tab = tab;
-                                self.show_devices = true;
-                                ui.close();
-                            }
+                        if ui.button("FX chain (bottom panel)").clicked() {
+                            self.detail = Detail::Fx;
+                            ui.close();
+                        }
+                        if ui.button("Audio / MIDI").clicked() {
+                            self.device_tab = DeviceTab::Hardware;
+                            self.show_devices = true;
+                            ui.close();
                         }
                     });
                     if ui.button("Help").on_hover_text(

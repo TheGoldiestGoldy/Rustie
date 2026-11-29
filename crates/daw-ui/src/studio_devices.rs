@@ -2,8 +2,6 @@
 enum DeviceTab {
     Instrument,
     Lnf1,
-    Effects,
-    Plugins,
     Hardware,
 }
 
@@ -46,8 +44,7 @@ impl Studio {
             track.effects.push(BuiltinEffect::new(kind));
             self.dirty = true;
             self.fx_rebuild_pending = true;
-            self.device_tab = DeviceTab::Effects;
-            self.show_devices = true;
+            self.detail = Detail::Fx;
         }
     }
 
@@ -60,10 +57,6 @@ impl Studio {
                 );
             ui.selectable_value(&mut self.device_tab, DeviceTab::Lnf1, "LNF-1")
                 .on_hover_text("Native two-mode piano device; original engine, no bundled samples");
-            ui.selectable_value(&mut self.device_tab, DeviceTab::Effects, "FX Chain")
-                .on_hover_text("Built-in audio processors assigned to the selected track");
-            ui.selectable_value(&mut self.device_tab, DeviceTab::Plugins, "Plug-ins")
-                .on_hover_text("Assign a live CLAP/VST3 insert or render the selected clip to WAV");
             ui.selectable_value(&mut self.device_tab, DeviceTab::Hardware, "Audio / MIDI")
                 .on_hover_text("Microphone and MIDI interface selection");
         });
@@ -77,8 +70,6 @@ impl Studio {
             .show(ui, |ui| match self.device_tab {
                 DeviceTab::Instrument => self.instrument_device_editor(ui),
                 DeviceTab::Lnf1 => self.draw_lnf1_device(ui),
-                DeviceTab::Effects => self.draw_effect_chain(ui),
-                DeviceTab::Plugins => self.plugin_device_ui(ui),
                 DeviceTab::Hardware => self.draw_hardware_controls(ui),
             });
     }
@@ -370,7 +361,20 @@ impl Studio {
             ui.weak("Finish the take to edit this chain.");
         }
         if let Some(track) = self.project.track_mut(id) {
+            // The chain reads left to right like the signal: one device card
+            // per insert, side by side, scrolling sideways when it overflows.
+            egui::ScrollArea::horizontal()
+                .id_salt(("fx_chain_row", id))
+                .auto_shrink([false, true])
+                .show(ui, |ui| ui.horizontal_top(|ui| {
             for (index, effect) in track.effects.iter_mut().enumerate() {
+                if index > 0 {
+                    ui.label(egui::RichText::new("→").font(eg_mono(14.0)).color(EG_ASH));
+                }
+                let card_width = fx_card_width(effect.kind);
+                ui.allocate_ui_with_layout(Vec2::new(card_width, ui.available_height()),
+                    egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_width(card_width);
                 eg_panel_frame().show(ui, |ui| {
                     if !editing {
                         ui.disable();
@@ -400,14 +404,14 @@ impl Studio {
                         }
                         ui.add_space(5.0);
                         if ui
-                            .add_enabled(index > 0, egui::Button::new("Up"))
+                            .add_enabled(index > 0, egui::Button::new("◀"))
                             .on_hover_text("Move effect earlier in chain")
                             .clicked()
                         {
                             operation = Some((index, "up"));
                         }
                         if ui
-                            .add_enabled(index + 1 < count, egui::Button::new("Down"))
+                            .add_enabled(index + 1 < count, egui::Button::new("▶"))
                             .on_hover_text("Move effect later in chain")
                             .clicked()
                         {
@@ -512,7 +516,9 @@ impl Studio {
                         }
                     }
                 });
+                });
             }
+                }));
             if let Some((index, action)) = operation {
                 match action {
                     "remove" => {
@@ -535,6 +541,15 @@ impl Studio {
         ui.label(egui::RichText::new(
             "Device settings are saved with the project. Playback rebuilds after you release a control.")
             .color(STUDIO_DIM).size(10.0));
+    }
+}
+
+/// Width of one device card in the horizontal FX chain.
+fn fx_card_width(kind: BuiltinEffectKind) -> f32 {
+    match kind {
+        BuiltinEffectKind::Eq8 => 470.0,
+        BuiltinEffectKind::Compressor => 430.0,
+        _ => 300.0,
     }
 }
 

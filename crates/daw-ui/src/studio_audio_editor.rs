@@ -94,7 +94,7 @@ impl Studio {
         match self.media.get(&audio.source) {
             Some(prepared) if !prepared.peaks.is_empty() => {
                 let width = ui.available_width().max(120.0);
-                let height = ui.available_height().clamp(100.0, 310.0);
+                let height = ui.available_height().clamp(36.0, 310.0);
                 let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
                 response.on_hover_text("Real decoded waveform amplitude. Source file is not modified by clip editing.");
                 let painter = ui.painter_at(rect);

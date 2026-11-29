@@ -47,6 +47,7 @@ enum View {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Detail {
     Clip,
+    Fx,
     Mixer,
 }
 
@@ -179,6 +180,8 @@ pub struct Studio {
     browser_section: BrowserSection,
     browser_ready: bool,
     browser_width: f32,
+    /// Bottom editor height chosen by dragging its grip.
+    detail_height: f32,
     sample_roots: Vec<PathBuf>,
     sample_paths: Vec<PathBuf>,
     plugin_paths: Vec<PathBuf>,
@@ -453,7 +456,7 @@ impl Studio {
             // direct ALSA often opens a discovered but busy device.
             backend: Backend::PulseAudio,
             show_devices: false,
-            device_tab: DeviceTab::Effects,
+            device_tab: DeviceTab::Hardware,
             capture_devices: None,
             input_probe: None,
             fx_rebuild_pending: false,
@@ -524,6 +527,7 @@ impl Studio {
             browser_section: BrowserSection::Instruments,
             browser_ready: false,
             browser_width: 252.0,
+            detail_height: DETAIL_DEFAULT_HEIGHT,
             sample_roots: vec![
                 home.join("Music"),
                 home.join("Samples"),
@@ -1754,34 +1758,88 @@ impl Studio {
 
 impl Studio {}
 
+const DETAIL_DEFAULT_HEIGHT: f32 = 300.0;
+const DETAIL_MIN_HEIGHT: f32 = 110.0;
+
+/// Tallest the bottom editor may be while leaving the arrangement usable.
+fn detail_max_height(window_height: f32) -> f32 {
+    (window_height - 180.0).max(DETAIL_MIN_HEIGHT)
+}
+
+/// Keep a user-chosen editor height in range. Any value inside the range is
+/// kept exactly: the panel never snaps back to a content-derived size.
+fn clamp_detail_height(height: f32, max_height: f32) -> f32 {
+    if !height.is_finite() {
+        return DETAIL_DEFAULT_HEIGHT.min(max_height);
+    }
+    height.clamp(DETAIL_MIN_HEIGHT, max_height.max(DETAIL_MIN_HEIGHT))
+}
+
 impl Studio {
     fn detail_panel(&mut self, ctx: &egui::Context) {
-        let height = ctx.available_rect().height();
-        let max_height = (height - 240.0).max(height * 0.45);
+        // The panel height is owned by Rusty, not inferred by egui from the
+        // content. Large editors (the audio waveform, the FX chain) used to
+        // push the panel back to about a third of the window after every
+        // drag; now the content is clipped to the height the user chose.
+        let max_height = detail_max_height(ctx.available_rect().height());
+        self.detail_height = clamp_detail_height(self.detail_height, max_height);
         egui::TopBottomPanel::bottom("detail_editor")
-            .resizable(true)
-            .default_height(390.0)
-            .height_range(150.0..=max_height.max(150.0))
+            .resizable(false)
+            .exact_height(self.detail_height)
             .show(ctx, |ui| {
-                // egui stores the panel's actual content height, not just the
-                // dragged rectangle. Without filling that rectangle, the panel
-                // shrinks back to its content height on the next frame.
-                ui.set_min_height(ui.available_height());
+                let (grip, grip_response) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), 7.0), Sense::click_and_drag());
+                let grip_response = grip_response
+                    .on_hover_cursor(egui::CursorIcon::ResizeVertical)
+                    .on_hover_text("Drag to resize the editor. Double-click resets.");
+                ui.painter().hline(
+                    (grip.center().x - 18.0)..=(grip.center().x + 18.0), grip.center().y,
+                    Stroke::new(2.0_f32, if grip_response.hovered() || grip_response.dragged() {
+                        EG_EMBER
+                    } else { EG_LINE2 }));
+                if grip_response.double_clicked() {
+                    self.detail_height = DETAIL_DEFAULT_HEIGHT.min(max_height);
+                } else if grip_response.dragged() {
+                    self.detail_height = clamp_detail_height(
+                        self.detail_height - grip_response.drag_delta().y, max_height);
+                    ui.ctx().request_repaint();
+                }
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("EDITOR").strong().size(11.0).color(ACCENT));
                     ui.selectable_value(&mut self.detail, Detail::Clip, "▥  Piano roll / Clip");
+                    ui.selectable_value(&mut self.detail, Detail::Fx, "⛓  FX chain")
+                        .on_hover_text("Effects and plug-in inserts on the selected track");
                     ui.selectable_value(&mut self.detail, Detail::Mixer, "☷  Mixer");
 
                     ui.separator();
-                    if let Some((track, _)) = self.selected_clip_pair() {
+                    if self.detail == Detail::Fx {
+                        ui.weak("Track");
+                    } else if let Some((track, _)) = self.selected_clip_pair() {
                         ui.label(&track.name);
                     } else {
                         ui.weak("Select a clip");
+                    }
+                    if self.detail == Detail::Fx {
+                        self.device_track_selector(ui);
                     }
                 });
                 ui.separator();
                 if self.detail == Detail::Mixer {
                     self.mixer_editor(ui);
+                    return;
+                }
+                if self.detail == Detail::Fx {
+                    egui::ScrollArea::vertical()
+                        .id_salt("detail_fx_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.draw_effect_chain(ui);
+                            ui.separator();
+                            egui::CollapsingHeader::new("PLUG-IN INSERT (CLAP / VST3)")
+                                .id_salt("detail_fx_plugins")
+                                .default_open(false)
+                                .show(ui, |ui| self.plugin_device_ui(ui));
+                        });
                     return;
                 }
                 let selection = self.selected_clip_pair().map(|(track, clip)| (
@@ -2018,10 +2076,10 @@ impl eframe::App for Studio {
         }
         if shortcuts.1 && !ctx.wants_keyboard_input() {
             if shortcuts.2 {
-                self.detail = if self.detail == Detail::Clip {
-                    Detail::Mixer
-                } else {
-                    Detail::Clip
+                self.detail = match self.detail {
+                    Detail::Clip => Detail::Fx,
+                    Detail::Fx => Detail::Mixer,
+                    Detail::Mixer => Detail::Clip,
                 };
             } else {
                 let next = if self.view == View::Arrangement {
