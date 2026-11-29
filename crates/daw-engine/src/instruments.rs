@@ -34,6 +34,9 @@ pub trait Instrument: Send + fmt::Debug {
     fn pitch_bend(&mut self, value: u16);
     fn control_change(&mut self, controller: u8, value: u8);
     fn program_change(&mut self, program: u8);
+    /// Channel aftertouch, 0..=127. Instruments without a pressure response
+    /// ignore it.
+    fn channel_pressure(&mut self, _value: u8) {}
     fn all_notes_off(&mut self);
     fn reset(&mut self);
 
@@ -48,6 +51,7 @@ pub trait Instrument: Send + fmt::Debug {
             0x90 => self.note_on(data1, data2),
             0xB0 => self.control_change(data1, data2),
             0xC0 => self.program_change(data1),
+            0xD0 => self.channel_pressure(data1),
             0xE0 => self.pitch_bend(u16::from(data1) | (u16::from(data2) << 7)),
             _ => {}
         }

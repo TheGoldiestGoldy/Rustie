@@ -109,6 +109,11 @@ pub enum Source {
     MidiSine {
         voices: Box<[MidiVoice; MAX_VOICES]>,
         next_voice: usize,
+        /// Pitch-wheel frequency ratio (1.0 = centre).
+        bend: f32,
+        /// Bend range in semitones (RPN 0).
+        bend_range: f32,
+        rpn: (u8, u8),
     },
     /// Built-in SoundFont instrument engine (rustysynth). Owned exclusively by
     /// the render thread; presets swap in through a lock-free ring inside the
@@ -153,6 +158,9 @@ impl Source {
         Self::MidiSine {
             voices: Box::new([MidiVoice(Voice::SILENT); MAX_VOICES]),
             next_voice: 0,
+            bend: 1.0,
+            bend_range: 2.0,
+            rpn: (127, 127),
         }
     }
 
@@ -278,12 +286,12 @@ impl Source {
                 }
                 _ => StereoFrame::ZERO,
             },
-            Self::MidiSine { voices, .. } => {
+            Self::MidiSine { voices, bend, .. } => {
                 let mut amplitude = 0.0;
                 for voice in voices.iter_mut() {
                     if voice.0.active {
                         amplitude += voice.0.phase.sin() * voice.0.velocity * 0.06;
-                        voice.0.phase += voice.0.phase_step;
+                        voice.0.phase += voice.0.phase_step * *bend;
                         if voice.0.phase >= TAU {
                             voice.0.phase -= TAU;
                         }
@@ -315,7 +323,10 @@ impl Source {
             }
             return;
         }
-        if let Self::MidiSine { voices, next_voice } = self {
+        if let Self::MidiSine {
+            voices, next_voice, ..
+        } = self
+        {
             let slot = voices
                 .iter()
                 .position(|voice| !voice.0.active)
@@ -379,6 +390,29 @@ impl Source {
             0x90 if data2 == 0 => self.note_off(data1),
             0x90 => self.note_on(data1, data2, sample_rate),
             0xB0 if data1 == 120 || data1 == 123 => self.all_notes_off(),
+            0xB0 => {
+                if let Self::MidiSine {
+                    rpn, bend_range, ..
+                } = self
+                {
+                    match data1 {
+                        101 => rpn.0 = data2,
+                        100 => rpn.1 = data2,
+                        6 if *rpn == (0, 0) => *bend_range = f32::from(data2.min(48)),
+                        _ => {}
+                    }
+                }
+            }
+            0xE0 => {
+                if let Self::MidiSine {
+                    bend, bend_range, ..
+                } = self
+                {
+                    let value = u16::from(data1 & 0x7F) | (u16::from(data2 & 0x7F) << 7);
+                    let semitones = (f32::from(value) - 8192.0) / 8192.0 * *bend_range;
+                    *bend = 2.0_f32.powf(semitones / 12.0);
+                }
+            }
             _ => {}
         }
     }
@@ -391,6 +425,49 @@ pub enum NodeKind {
     Return,
     Master,
 }
+
+/// Deliver one MIDI message to a node's instrument and its live plug-ins.
+pub(crate) fn deliver_live_midi(
+    source: &mut Source,
+    effects: &mut EffectRack,
+    channel: u8,
+    message: LiveMidiMessage,
+    sample_rate: u32,
+) {
+    match message {
+        LiveMidiMessage::NoteOn(note, velocity) => {
+            source.midi_message(channel, 0x90, note, velocity, sample_rate);
+        }
+        LiveMidiMessage::NoteOff(note) => source.midi_message(channel, 0x80, note, 0, sample_rate),
+        LiveMidiMessage::Sustain(value) => {
+            source.midi_message(channel, 0xB0, 64, value, sample_rate)
+        }
+        LiveMidiMessage::PitchBend(value) => source.midi_message(
+            channel,
+            0xE0,
+            (value & 0x7F) as u8,
+            ((value >> 7) & 0x7F) as u8,
+            sample_rate,
+        ),
+        LiveMidiMessage::ChannelPanic => source.midi_message(channel, 0xB0, 120, 0, sample_rate),
+        LiveMidiMessage::Panic => source.all_notes_off(),
+        LiveMidiMessage::ControlChange(controller, value) => {
+            source.midi_message(channel, 0xB0, controller & 0x7F, value & 0x7F, sample_rate)
+        }
+        LiveMidiMessage::ChannelPressure(value) => {
+            source.midi_message(channel, 0xD0, value & 0x7F, 0, sample_rate)
+        }
+    }
+    effects.live_midi(channel, message);
+}
+
+/// Controller messages that return an instrument to rest.
+const REST_CONTROLLERS: [LiveMidiMessage; 4] = [
+    LiveMidiMessage::PitchBend(8192),
+    LiveMidiMessage::ControlChange(1, 0),
+    LiveMidiMessage::ChannelPressure(0),
+    LiveMidiMessage::Sustain(0),
+];
 
 #[derive(Debug)]
 pub struct NodeSpec {
@@ -417,6 +494,28 @@ impl NodeSpec {
             session: None,
         }
     }
+    /// Deliver one MIDI message to this node's instrument and live plug-ins.
+    pub(crate) fn live_midi(&mut self, channel: u8, message: LiveMidiMessage, sample_rate: u32) {
+        deliver_live_midi(
+            &mut self.source,
+            &mut self.effects,
+            channel,
+            message,
+            sample_rate,
+        );
+    }
+
+    /// Send the pitch-bend range as RPN 0 to this node's instrument and live
+    /// plug-ins. Runs on the control thread before the graph is handed over.
+    pub fn apply_pitch_bend_range(&mut self, semitones: u8) {
+        if self.kind != NodeKind::MidiTrack {
+            return;
+        }
+        for (controller, value) in daw_core::pitch_bend_range_rpn(semitones) {
+            self.live_midi(0, LiveMidiMessage::ControlChange(controller, value), 48_000);
+        }
+    }
+
     pub fn midi(id: u32) -> Self {
         Self {
             id,
@@ -650,49 +749,37 @@ impl AudioGraph {
     }
 
     pub fn live_midi(&mut self, id: u32, channel: u8, message: LiveMidiMessage) {
+        let rate = self.sample_rate;
         if let Some(node) = self
             .nodes
             .iter_mut()
             .find(|n| n.id == id && n.kind == NodeKind::MidiTrack)
         {
-            match message {
-                LiveMidiMessage::NoteOn(note, velocity) => {
-                    node.source
-                        .midi_message(channel, 0x90, note, velocity, self.sample_rate);
-                }
-                LiveMidiMessage::NoteOff(note) => {
-                    node.source
-                        .midi_message(channel, 0x80, note, 0, self.sample_rate)
-                }
-                LiveMidiMessage::Sustain(value) => {
-                    node.source
-                        .midi_message(channel, 0xB0, 64, value, self.sample_rate)
-                }
-                LiveMidiMessage::PitchBend(value) => node.source.midi_message(
-                    channel,
-                    0xE0,
-                    (value & 0x7F) as u8,
-                    ((value >> 7) & 0x7F) as u8,
-                    self.sample_rate,
-                ),
-                LiveMidiMessage::ChannelPanic => {
-                    node.source
-                        .midi_message(channel, 0xB0, 120, 0, self.sample_rate)
-                }
-                LiveMidiMessage::Panic => node.source.all_notes_off(),
-            }
-            node.effects.live_midi(channel, message);
+            node.live_midi(channel, message, rate);
         }
     }
 
     pub fn control_change(&mut self, id: u32, channel: u8, controller: u8, value: u8) {
-        if let Some(node) = self
+        self.live_midi(
+            id,
+            channel,
+            LiveMidiMessage::ControlChange(controller, value),
+        );
+    }
+
+    /// Return pitch bend, mod wheel, pressure and sustain of every MIDI node
+    /// to rest. Called on Stop and Seek so a bent note never leaks into the
+    /// next play; the bend *range* (RPN 0) is left as configured.
+    pub fn reset_controllers(&mut self) {
+        let rate = self.sample_rate;
+        for node in self
             .nodes
             .iter_mut()
-            .find(|n| n.id == id && n.kind == NodeKind::MidiTrack)
+            .filter(|n| n.kind == NodeKind::MidiTrack)
         {
-            node.source
-                .midi_message(channel, 0xB0, controller, value, self.sample_rate);
+            for message in REST_CONTROLLERS {
+                node.live_midi(0, message, rate);
+            }
         }
     }
 
@@ -722,6 +809,7 @@ impl AudioGraph {
             node.source.all_notes_off();
             node.effects.reset();
         }
+        self.reset_controllers();
         for edge in &mut self.edges {
             edge.delay.clear();
         }
@@ -1358,6 +1446,25 @@ mod soundfont_graph_routing_tests {
         fn reset(&mut self) {
             self.level = 0.0;
         }
+    }
+
+    #[test]
+    fn reset_returns_pitch_bend_to_centre_and_sine_voice_bends() {
+        let mut builder = GraphBuilder::new(48_000);
+        builder
+            .add_node(NodeSpec::midi(3))
+            .add_node(NodeSpec::master(99));
+        builder.route(3, 99, 1.0);
+        let mut graph = builder.build().unwrap();
+        graph.live_midi(3, 0, LiveMidiMessage::PitchBend(16_383));
+        let bend_of = |graph: &AudioGraph| match &graph.nodes[0].source {
+            Source::MidiSine { bend, .. } => *bend,
+            _ => panic!("sine node"),
+        };
+        assert!((bend_of(&graph) - 2.0_f32.powf(2.0 / 12.0)).abs() < 1e-3);
+        // Stop / Seek reset: the wheel is centred, the range stays.
+        graph.reset();
+        assert_eq!(bend_of(&graph), 1.0);
     }
 
     #[test]

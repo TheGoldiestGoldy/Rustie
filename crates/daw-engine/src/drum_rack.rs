@@ -277,6 +277,9 @@ pub struct DrumRackInstrument {
     clock: u64,
     bend: f64,
     bend_target: f64,
+    /// Pitch-wheel range in semitones, set through RPN 0.
+    bend_range: f64,
+    rpn: (u8, u8),
     volume: f32,
     volume_target: f32,
     expression: f32,
@@ -322,6 +325,8 @@ impl DrumRackInstrument {
             clock: 0,
             bend: 1.0,
             bend_target: 1.0,
+            bend_range: f64::from(BEND_RANGE_ST),
+            rpn: (127, 127),
             volume: 1.0,
             volume_target: 1.0,
             expression: 1.0,
@@ -518,13 +523,16 @@ impl Instrument for DrumRackInstrument {
     fn note_off(&mut self, _note: u8) {}
 
     fn pitch_bend(&mut self, value: u16) {
-        let semitones = (f64::from(value.min(16_383)) - 8192.0) / 8192.0 * f64::from(BEND_RANGE_ST);
+        let semitones = (f64::from(value.min(16_383)) - 8192.0) / 8192.0 * self.bend_range;
         self.bend_target = 2.0_f64.powf(semitones / 12.0);
     }
 
     fn control_change(&mut self, controller: u8, value: u8) {
         let normal = f32::from(value.min(127)) / 127.0;
         match controller {
+            101 => self.rpn.0 = value,
+            100 => self.rpn.1 = value,
+            6 if self.rpn == (0, 0) => self.bend_range = f64::from(value.min(48)),
             7 => self.volume_target = normal * normal,
             10 => self.pan_target = (f32::from(value.min(127)) - 64.0) / 63.0,
             11 => self.expression_target = normal * normal,

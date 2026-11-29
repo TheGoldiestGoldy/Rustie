@@ -9,6 +9,7 @@
 use std::collections::VecDeque;
 
 use crate::engine::EngineCommand;
+use crate::live_plugin::LiveMidiMessage;
 
 pub type TimedCommand = (u64, EngineCommand);
 
@@ -86,6 +87,44 @@ impl AutomationCurve {
 pub struct ArrangementSchedule {
     events: Vec<TimedCommand>,
     curves: Vec<AutomationCurve>,
+    /// Sent at every chase before anything else (e.g. pitch-bend range RPN).
+    setup: Vec<EngineCommand>,
+    /// Every (node, controller) any event moves, with its rest command.
+    controllers: Vec<((u32, u16), EngineCommand)>,
+}
+
+/// Identity of a controller a command moves: `(node, key)` where key is the
+/// CC number, 200 for pitch bend or 201 for channel pressure.
+fn controller_key(command: &EngineCommand) -> Option<(u32, u16)> {
+    match *command {
+        EngineCommand::LiveMidi { node, message, .. } => match message {
+            LiveMidiMessage::PitchBend(_) => Some((node, 200)),
+            LiveMidiMessage::ChannelPressure(_) => Some((node, 201)),
+            LiveMidiMessage::Sustain(_) => Some((node, 64)),
+            LiveMidiMessage::ControlChange(cc, _) => Some((node, u16::from(cc))),
+            _ => None,
+        },
+        EngineCommand::ControlChange {
+            node, controller, ..
+        } => Some((node, u16::from(controller))),
+        _ => None,
+    }
+}
+
+/// The resting value of a controller, used when playback starts before the
+/// first message that moves it.
+fn rest_command(node: u32, key: u16) -> EngineCommand {
+    let target = match key {
+        200 => daw_core::ControllerTarget::PitchBend,
+        201 => daw_core::ControllerTarget::ChannelPressure,
+        cc => daw_core::ControllerTarget::Cc(cc.min(127) as u8),
+    };
+    let raw = target.to_raw(target.default_value());
+    EngineCommand::LiveMidi {
+        node,
+        channel: 0,
+        message: crate::session::controller_message(target, raw),
+    }
 }
 
 fn order_key(command: &EngineCommand) -> u8 {
@@ -115,7 +154,44 @@ impl ArrangementSchedule {
         // NoteOff before mixer changes before NoteOn on a shared frame avoids
         // stuck or retriggered notes. The sort is stable for everything else.
         events.sort_by_key(|(frame, command)| (*frame, order_key(command)));
-        Self { events, curves }
+        let mut keys: Vec<(u32, u16)> = events
+            .iter()
+            .filter_map(|(_, command)| controller_key(command))
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let controllers = keys
+            .into_iter()
+            .map(|(node, key)| ((node, key), rest_command(node, key)))
+            .collect();
+        Self {
+            events,
+            curves,
+            setup: Vec::new(),
+            controllers,
+        }
+    }
+
+    /// Commands repeated at the start of every chase, such as the pitch-bend
+    /// range of each MIDI track, so a preset swap never loses them.
+    pub fn with_setup(mut self, setup: Vec<EngineCommand>) -> Self {
+        self.setup = setup;
+        self
+    }
+
+    /// Controller state at `frame`: the last value each moved controller was
+    /// given before it, or its rest value when nothing set it yet.
+    pub fn controllers_at(&self, frame: u64) -> Vec<EngineCommand> {
+        let mut state: Vec<((u32, u16), EngineCommand)> = self.controllers.clone();
+        let end = self.events.partition_point(|(at, _)| *at < frame);
+        for (_, command) in &self.events[..end] {
+            if let Some(key) = controller_key(command)
+                && let Ok(index) = state.binary_search_by_key(&key, |(k, _)| *k)
+            {
+                state[index].1 = *command;
+            }
+        }
+        state.into_iter().map(|(_, command)| command).collect()
     }
 
     pub fn curves(&self) -> &[AutomationCurve] {
@@ -127,7 +203,7 @@ impl ArrangementSchedule {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.events.is_empty() && self.curves.is_empty()
+        self.events.is_empty() && self.curves.is_empty() && self.setup.is_empty()
     }
 
     /// Notes sounding at `frame`: started before it and not yet released.
@@ -159,7 +235,8 @@ impl ArrangementSchedule {
     /// automated parameter jumps to its value there and ramps on to its next
     /// point, then held notes restart.
     pub fn chase_at(&self, frame: u64) -> Vec<EngineCommand> {
-        let mut out = Vec::new();
+        let mut out = self.setup.clone();
+        out.extend(self.controllers_at(frame));
         for curve in &self.curves {
             let Some(value) = curve.value_at(frame) else {
                 continue;
@@ -263,7 +340,7 @@ impl ScheduleCursor {
                 .push_back((boundary, EngineCommand::NoteOff { node, note }));
         }
         let chase = schedule.chase_at(start);
-        let repeats = !chase.is_empty() || schedule.has_events_in(start, end);
+        let repeats = chase.len() > schedule.setup.len() || schedule.has_events_in(start, end);
         for command in chase {
             self.staged.push_back((boundary, command));
         }
@@ -490,5 +567,87 @@ mod tests {
         );
         assert_eq!(restores[1].0, 1000);
         assert_eq!(restores[2].0, 1500);
+    }
+
+    fn bend(node: u32, value: u16) -> EngineCommand {
+        EngineCommand::LiveMidi {
+            node,
+            channel: 0,
+            message: LiveMidiMessage::PitchBend(value),
+        }
+    }
+
+    #[test]
+    fn controllers_sort_between_note_off_and_note_on_on_a_shared_frame() {
+        let schedule = ArrangementSchedule::new(
+            vec![(100, on(60)), (100, bend(1, 12_000)), (100, off(59))],
+            Vec::new(),
+        );
+        let got: Vec<_> = schedule.events().iter().map(|(_, c)| *c).collect();
+        assert_eq!(got, vec![off(59), bend(1, 12_000), on(60)]);
+    }
+
+    #[test]
+    fn chase_restores_the_last_controller_value_or_rest() {
+        let schedule = ArrangementSchedule::new(
+            vec![
+                (100, bend(1, 12_000)),
+                (200, bend(1, 16_000)),
+                (300, on(60)),
+            ],
+            Vec::new(),
+        );
+        // Before the first message the wheel is at rest (centre).
+        assert_eq!(schedule.controllers_at(50), vec![bend(1, 8192)]);
+        assert_eq!(schedule.controllers_at(150), vec![bend(1, 12_000)]);
+        assert_eq!(schedule.controllers_at(250), vec![bend(1, 16_000)]);
+        let mut cursor = ScheduleCursor::new(&schedule, 250, None);
+        let got = collect(&mut cursor, &schedule, 1000);
+        assert_eq!(got, vec![(250, bend(1, 16_000)), (300, on(60))]);
+    }
+
+    #[test]
+    fn loop_wrap_returns_bend_to_its_loop_start_value() {
+        // Ramp up inside the loop 0..1000: every lap starts centred again.
+        let schedule = ArrangementSchedule::new(
+            vec![
+                (0, bend(1, 8192)),
+                (500, bend(1, 12_000)),
+                (900, bend(1, 16_383)),
+            ],
+            Vec::new(),
+        );
+        let mut cursor = ScheduleCursor::new(&schedule, 0, Some((0, 1000)));
+        let got = collect(&mut cursor, &schedule, 2999);
+        let at_wraps: Vec<_> = got
+            .iter()
+            .filter(|(frame, _)| *frame == 1000 || *frame == 2000)
+            .collect();
+        assert!(
+            at_wraps
+                .iter()
+                .any(|(f, c)| *f == 1000 && *c == bend(1, 8192))
+        );
+        assert!(
+            at_wraps
+                .iter()
+                .any(|(f, c)| *f == 2000 && *c == bend(1, 8192))
+        );
+    }
+
+    #[test]
+    fn setup_commands_lead_every_chase_without_looping_forever() {
+        let rpn = EngineCommand::ControlChange {
+            node: 1,
+            channel: 0,
+            controller: 101,
+            value: 0,
+        };
+        let schedule = ArrangementSchedule::new(vec![(10, on(1)), (20, off(1))], Vec::new())
+            .with_setup(vec![rpn]);
+        assert_eq!(schedule.chase_at(0)[0], rpn);
+        // A loop with no events stops after one lap boundary (setup resent once).
+        let mut cursor = ScheduleCursor::new(&schedule, 0, Some((100, 200)));
+        assert_eq!(collect(&mut cursor, &schedule, u64::MAX).len(), 4);
     }
 }

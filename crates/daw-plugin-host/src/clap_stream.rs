@@ -154,6 +154,10 @@ fn deliver_midi(events: &mut EventBuffer, event: LiveMidiEvent, raw_midi: bool) 
             LiveMidiMessage::NoteOff(note) => [0x80 | channel, note, 0],
             LiveMidiMessage::Sustain(value) => [0xb0 | channel, 64, value],
             LiveMidiMessage::PitchBend(_) => [0xe0 | channel, event.note, event.velocity],
+            LiveMidiMessage::ControlChange(controller, value) => {
+                [0xb0 | channel, controller, value]
+            }
+            LiveMidiMessage::ChannelPressure(value) => [0xd0 | channel, value, 0],
             LiveMidiMessage::Panic | LiveMidiMessage::ChannelPanic => {
                 for target in 0..16 {
                     if message == LiveMidiMessage::Panic || target == channel {
@@ -183,7 +187,10 @@ fn deliver_midi(events: &mut EventBuffer, event: LiveMidiEvent, raw_midi: bool) 
             }
             events.push(&NoteChokeEvent::new(time, target));
         }
-        LiveMidiMessage::Sustain(_) | LiveMidiMessage::PitchBend(_) => {}
+        LiveMidiMessage::Sustain(_)
+        | LiveMidiMessage::PitchBend(_)
+        | LiveMidiMessage::ControlChange(..)
+        | LiveMidiMessage::ChannelPressure(_) => {}
     }
 }
 
