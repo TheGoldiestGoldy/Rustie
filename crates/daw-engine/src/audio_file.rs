@@ -150,8 +150,7 @@ fn resample_linear(
     if input.is_empty() {
         return Ok(Vec::new());
     }
-    let frames = ((input.len() as u128 * output_rate as u128) + u128::from(input_rate) - 1)
-        / u128::from(input_rate);
+    let frames = (input.len() as u128 * u128::from(output_rate)).div_ceil(u128::from(input_rate));
     let frames = usize::try_from(frames).map_err(|_| AudioLoadError::TooLong)?;
     if frames > MAX_FRAMES {
         return Err(AudioLoadError::TooLong);
