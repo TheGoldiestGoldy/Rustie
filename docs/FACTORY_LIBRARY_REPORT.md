@@ -65,8 +65,24 @@ not been measured yet.
 |---|---|---|
 | Octal Samples `samples/cymbals` | Excluded | Derived from an Unlicense drum kit; a software licence is not accepted for audio |
 
+## Checked but held back
+
+These are CC0 and pass the licence check, but they rely on SFZ controller features the
+MULTI-SAMPLER does not have yet (mic-mix and articulation controls driven by CCs, filters,
+LFOs). Shipping them now would make them sound wrong, so they wait for that support.
+
+| Source (sfzinstruments) | Pinned commit | What it needs |
+|---|---|---|
+| Karoryfer Black and Blue Basses | 6e7d674 | CC-gated layers, `amplitude_oncc`, second filter |
+| Karoryfer Black and Green Guitars | b3b3249 | LFO vibrato on CCs, CC-gated layers |
+| Karoryfer Pastabass | 90135cd | `amplitude_oncc` mic mixing |
+| Karoryfer Sneakybass | cc1a67e | CC mix and filter |
+| Karoryfer War Tuba | 5b62dd6 | CC tuning, filters, CC envelopes |
+| Karoryfer Gogodze Phu Vol II | 69a0274 | CC offsets, filters |
+| Karoryfer Horse Pulse | 6f4749d | CC offsets, `width`, CC envelopes |
+
 ## Not yet fetched
 
-VCSL, VSCO 2 CE, Karoryfer libraries, DrumGizmo kits, FreePats, OLPC sound library and
-Virtuosity Drums are next. Each is checked against the policy in
+DrumGizmo kits (CC BY 4.0), FreePats, the OLPC sound library and Virtuosity Drums are next.
+Each is checked against the policy in
 [`FACTORY_CONTENT_LICENSES.md`](../FACTORY_CONTENT_LICENSES.md) before it is added.
