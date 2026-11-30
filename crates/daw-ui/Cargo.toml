@@ -17,3 +17,9 @@ midir = "0.11.1"
 libc = "0.2"
 futures = "0.3"
 pulseaudio = "0.3.2"
+assert_no_alloc = { version = "1.1.2", optional = true, default-features = false, features = ["warn_debug", "warn_release"] }
+
+[features]
+# Debugging aid: `cargo run -p daw-ui --features rt-guard` prints a warning
+# whenever the audio callback allocates or frees.
+rt-guard = ["daw-engine/rt-guard", "dep:assert_no_alloc"]

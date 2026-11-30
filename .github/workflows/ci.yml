@@ -36,5 +36,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run unit and integration tests
         run: cargo test --workspace --locked
+      - name: Audio thread allocation guard (release build)
+        run: cargo test -p daw-engine --release --locked --test rt_no_alloc
       - name: Third-party licence bundle matches Cargo.lock
         run: python3 scripts/generate-third-party-notices.py --check

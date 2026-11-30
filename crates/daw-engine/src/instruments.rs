@@ -611,11 +611,12 @@ impl SoundFontInstrument {
             };
             let previous = std::mem::replace(&mut self.synth, update.synth);
             self.channel = update.channel;
-            // This callback is the only producer. The consumer can only
-            // increase the space already checked above.
-            self.retired
-                .push(previous)
-                .expect("reserved retirement slot");
+            // This callback is the only producer and the consumer can only
+            // add space, so the push cannot fail. If it ever did, leak the
+            // old synth rather than panic or free on the audio thread.
+            if let Err(rtrb::PushError::Full(previous)) = self.retired.push(previous) {
+                std::mem::forget(previous);
+            }
         }
     }
 }
