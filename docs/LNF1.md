@@ -14,6 +14,8 @@ Status: foundational implementation (23 November 2026). The LNF-1 is an original
 
 The module does **not** ship Lost N' Found Piano, mda Piano, mda EPiano, or their samples. Those assets/code were not imported because the source plug-in described in the brief is GPL-3.0 and no separately reviewed sample provenance was supplied. This means this implementation is not a sound-parity port.
 
+**Update (29 November 2026):** the mda originals turned out to be MIT-licensed by their copyright holders (Paul Kellett, and Matthijs Hollemans for the JUCE edition), with the sample tables in the same repository. Rusty now ships faithful Rust ports of mda Piano and mda ePiano, with their sample tables, as the built-in PNO-1 and EPN-1 devices, alongside SYN-1 (mda JX10) and FM-1 (mda DX10). See [`BUILTIN_INSTRUMENTS.md`](BUILTIN_INSTRUMENTS.md) and `THIRD_PARTY_NOTICES.md`. LNF-1 stays as Rusty's own original piano engine.
+
 The device settings are saved per track and restored after a cold reopen. Parameter changes update an active LNF-1 source immediately through atomics. Rusty's general host automation/gesture system and dedicated UI telemetry are not yet connected to the device, so controls should not be described as DAW automation-ready.
 
 ## Architecture

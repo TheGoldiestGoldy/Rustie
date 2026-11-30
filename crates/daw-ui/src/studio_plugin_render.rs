@@ -208,8 +208,8 @@ impl Studio {
                 .strong().color(ACCENT_BRIGHT).size(11.0));
             ui.separator();
             ui.small("CLAP  /  VST3  /  VST2");
-            if ui.small_button("↻ Rescan").on_hover_text(
-                "Re-index installed Linux plugins and samples").clicked() {
+            if ui.small_button("↻ Rescan").help("RESCAN", 
+                "Look again for installed plug-ins and samples.").clicked() {
                 self.refresh_library();
             }
         });
@@ -235,7 +235,7 @@ impl Studio {
                         choice = Some(plugin.clone());
                     }
                 }
-            }).response.on_hover_text("Choose an installed Linux CLAP .clap, VST2 .so or VST3 .vst3 bundle");
+            }).response.help("PLUG-IN", "Choose an installed CLAP, VST2 or VST3 plug-in.");
         if let Some(path) = choice { self.select_plugin_bundle(path); }
         let format = self.plugin_selected.as_ref().and_then(|p| p.extension()?.to_str());
         let is_clap = format == Some("clap");
@@ -244,7 +244,7 @@ impl Studio {
         if is_clap || is_vst3 {
             ui.horizontal_wrapped(|ui| {
                 if ui.add_enabled(self.plugin_scan_job.is_none(), egui::Button::new("Inspect classes"))
-                    .on_hover_text("Read vendor and category in the isolated plug-in host").clicked() {
+                    .help("INSPECT", "Read the plug-in's classes in a safe process.").clicked() {
                     self.inspect_plugin_bundle();
                 }
                 if self.plugin_scan_job.is_some() {
@@ -272,7 +272,7 @@ impl Studio {
             if let Some(class) = self.plugin_classes.iter().find(|c| Some(&c.id) == self.selected_class_id.as_ref()) {
                 let details = [class.vendor.as_str(), class.category.as_str()].into_iter()
                     .filter(|field| !field.is_empty()).collect::<Vec<_>>().join("  ·  ");
-                ui.label(details).on_hover_text(&class.id);
+                ui.label(details).help("CLASS", &class.id);
             }
             if let Some(error) = &self.plugin_scan_error { ui.colored_label(SUNSET, error); }
         }
@@ -282,7 +282,7 @@ impl Studio {
         ui.horizontal(|ui| {
             if ui.add_enabled(can_render,
                 egui::Button::new("Render selected clip to WAV").small())
-                .on_hover_text("Render instrument MIDI or process audio in an isolated worker. Creates a separate WAV track.")
+                .help("RENDER", "Render instrument MIDI or process audio in an isolated worker. Creates a separate WAV track.")
                 .clicked() {
                 self.plugin_render_start();
             }
@@ -319,14 +319,14 @@ impl Studio {
                 egui::Button::new(if same_insert { "Assigned to track" } else if saved.is_some() {
                     "Replace track insert"
                 } else if midi_track { "Assign instrument" } else { "Assign audio effect" }))
-                .on_hover_text("Assign this class to the track. The isolated worker starts with the playback graph.")
+                .help("ASSIGN", "Assign this class to the track. The isolated worker starts with the playback graph.")
                 .on_disabled_hover_text("Inspect the bundle, choose a compatible class and select a track. Finish any active take before changing inserts.")
                 .clicked() {
                 live_action = Some("attach");
             }
             if ui.add_enabled(can_change && saved.is_some(),
                 egui::Button::new("Remove insert"))
-                .on_hover_text("Remove the live effect; built-in FX remain intact")
+                .help("REMOVE", "Remove the live plug-in. Built-in effects stay.")
                 .clicked() {
                 live_action = Some("remove");
             }
@@ -337,9 +337,9 @@ impl Studio {
                 let insert_name = selected_class.filter(|_| same_insert)
                     .map_or(bundle_name.as_ref(), |class| class.name.as_str());
                 ui.small(format!("Track insert: {insert_name}"))
-                    .on_hover_text(if saved.class_id.is_empty() { bundle_name.as_ref() } else { &saved.class_id });
+                    .help("LIVE PLUG-IN", if saved.class_id.is_empty() { bundle_name.as_ref() } else { &saved.class_id });
                 if ui.add_enabled(can_change, egui::Button::new(if saved.enabled { "Bypass" } else { "Enable" }))
-                    .on_hover_text("Toggle this track insert and retain its assignment and saved state").clicked() {
+                    .help("POWER", "Bypass or enable the plug-in. Its settings are kept.").clicked() {
                     live_action = Some("toggle");
                 }
                 if !saved.enabled {
@@ -347,7 +347,7 @@ impl Studio {
                 } else if !saved.bundle.exists() {
                     ui.colored_label(SUNSET, "Assigned bundle missing");
                 } else if let Some(error) = self.live_plugin_errors.get(&id) {
-                    ui.colored_label(SUNSET, "Plug-in activation failed").on_hover_text(error);
+                    ui.colored_label(SUNSET, "Plug-in activation failed").help("ERROR", error);
                 } else if self.driver.is_none() {
                     ui.weak("Assigned · engine idle");
                 } else if let Some(runtimes) = self.live_plugin_runtimes.get(&id) {

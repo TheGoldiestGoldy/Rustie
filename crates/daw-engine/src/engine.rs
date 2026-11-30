@@ -173,6 +173,9 @@ pub struct EngineTelemetry {
     /// Per-node deepest compressor gain reduction (positive dB) of the latest
     /// callback block, same packing as `node_peaks`. 0 for nodes without one.
     pub node_gain_reduction: NodePeaks,
+    /// Per-node loudest sidechain key level (linear peak after key gain and
+    /// HPF) of the latest block, same packing. 0 for nodes without a key.
+    pub node_key_level: NodePeaks,
 }
 
 pub struct Controller {
@@ -717,6 +720,7 @@ impl RenderEngine {
         self.graph.publish_node_peaks(
             &self.telemetry.node_peaks,
             &self.telemetry.node_gain_reduction,
+            &self.telemetry.node_key_level,
         );
         self.telemetry
             .rendered_frames
@@ -730,7 +734,9 @@ impl RenderEngine {
         self.telemetry
             .arrangement_seek_revision
             .store(self.arrangement_seek_revision, Ordering::Release);
-        self.telemetry.callbacks.fetch_add(1, Ordering::Relaxed);
+        // Release: a reader that sees this count also sees the frame
+        // positions stored above for the same callback.
+        self.telemetry.callbacks.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -1241,6 +1247,39 @@ mod graph_swap_tests {
         let mut builder = GraphBuilder::new(48_000);
         builder.add_node(NodeSpec::master(99));
         builder.build().unwrap()
+    }
+
+    #[test]
+    fn reported_project_frame_is_stale_until_the_next_callback_applies_seek_and_play() {
+        let (mut controller, mut engine) = create_engine(tone_graph());
+        let mut block = [0.0_f32; 256];
+        controller.immediate(EngineCommand::Play).unwrap();
+        for _ in 0..40 {
+            engine.process_interleaved(&mut block, 2);
+        }
+        controller.immediate(EngineCommand::Stop).unwrap();
+        engine.process_interleaved(&mut block, 2);
+        let stopped_at = controller.telemetry().project_frame.load(Ordering::Relaxed);
+        assert!(stopped_at >= 4_000, "transport advanced before Stop");
+
+        // Record from the top: Seek(0) + Play are only queued here.
+        controller
+            .immediate(EngineCommand::Seek { project_frame: 0 })
+            .unwrap();
+        controller.immediate(EngineCommand::Play).unwrap();
+        let callbacks = controller.telemetry().callbacks.load(Ordering::Acquire);
+        assert_eq!(
+            controller.telemetry().project_frame.load(Ordering::Relaxed),
+            stopped_at,
+            "before a callback the engine still reports the old stop position"
+        );
+        engine.process_interleaved(&mut block, 2);
+        assert!(controller.telemetry().callbacks.load(Ordering::Acquire) > callbacks);
+        let now = controller.telemetry().project_frame.load(Ordering::Relaxed);
+        assert!(
+            now <= 128,
+            "one callback later the frame is from the new start, got {now}"
+        );
     }
 
     #[test]

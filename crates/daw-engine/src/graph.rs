@@ -1,7 +1,7 @@
 //! Precompiled DAG for track/return/master routing. Construct or edit ONLY off the audio thread.
 //! Every buffer, edge delay, and node is allocated before the processor starts.
 
-use crate::effects::EffectRack;
+use crate::effects::{EffectRack, KEY_SLOTS, KeyInputs};
 use crate::instruments::Instrument;
 use crate::live_plugin::LiveMidiMessage;
 use crate::monitor::RecordingMonitor;
@@ -109,6 +109,11 @@ pub enum Source {
     MidiSine {
         voices: Box<[MidiVoice; MAX_VOICES]>,
         next_voice: usize,
+        /// Pitch-wheel frequency ratio (1.0 = centre).
+        bend: f32,
+        /// Bend range in semitones (RPN 0).
+        bend_range: f32,
+        rpn: (u8, u8),
     },
     /// Built-in SoundFont instrument engine (rustysynth). Owned exclusively by
     /// the render thread; presets swap in through a lock-free ring inside the
@@ -153,6 +158,9 @@ impl Source {
         Self::MidiSine {
             voices: Box::new([MidiVoice(Voice::SILENT); MAX_VOICES]),
             next_voice: 0,
+            bend: 1.0,
+            bend_range: 2.0,
+            rpn: (127, 127),
         }
     }
 
@@ -278,12 +286,12 @@ impl Source {
                 }
                 _ => StereoFrame::ZERO,
             },
-            Self::MidiSine { voices, .. } => {
+            Self::MidiSine { voices, bend, .. } => {
                 let mut amplitude = 0.0;
                 for voice in voices.iter_mut() {
                     if voice.0.active {
                         amplitude += voice.0.phase.sin() * voice.0.velocity * 0.06;
-                        voice.0.phase += voice.0.phase_step;
+                        voice.0.phase += voice.0.phase_step * *bend;
                         if voice.0.phase >= TAU {
                             voice.0.phase -= TAU;
                         }
@@ -315,7 +323,10 @@ impl Source {
             }
             return;
         }
-        if let Self::MidiSine { voices, next_voice } = self {
+        if let Self::MidiSine {
+            voices, next_voice, ..
+        } = self
+        {
             let slot = voices
                 .iter()
                 .position(|voice| !voice.0.active)
@@ -379,6 +390,29 @@ impl Source {
             0x90 if data2 == 0 => self.note_off(data1),
             0x90 => self.note_on(data1, data2, sample_rate),
             0xB0 if data1 == 120 || data1 == 123 => self.all_notes_off(),
+            0xB0 => {
+                if let Self::MidiSine {
+                    rpn, bend_range, ..
+                } = self
+                {
+                    match data1 {
+                        101 => rpn.0 = data2,
+                        100 => rpn.1 = data2,
+                        6 if *rpn == (0, 0) => *bend_range = f32::from(data2.min(48)),
+                        _ => {}
+                    }
+                }
+            }
+            0xE0 => {
+                if let Self::MidiSine {
+                    bend, bend_range, ..
+                } = self
+                {
+                    let value = u16::from(data1 & 0x7F) | (u16::from(data2 & 0x7F) << 7);
+                    let semitones = (f32::from(value) - 8192.0) / 8192.0 * *bend_range;
+                    *bend = 2.0_f32.powf(semitones / 12.0);
+                }
+            }
             _ => {}
         }
     }
@@ -391,6 +425,49 @@ pub enum NodeKind {
     Return,
     Master,
 }
+
+/// Deliver one MIDI message to a node's instrument and its live plug-ins.
+pub(crate) fn deliver_live_midi(
+    source: &mut Source,
+    effects: &mut EffectRack,
+    channel: u8,
+    message: LiveMidiMessage,
+    sample_rate: u32,
+) {
+    match message {
+        LiveMidiMessage::NoteOn(note, velocity) => {
+            source.midi_message(channel, 0x90, note, velocity, sample_rate);
+        }
+        LiveMidiMessage::NoteOff(note) => source.midi_message(channel, 0x80, note, 0, sample_rate),
+        LiveMidiMessage::Sustain(value) => {
+            source.midi_message(channel, 0xB0, 64, value, sample_rate)
+        }
+        LiveMidiMessage::PitchBend(value) => source.midi_message(
+            channel,
+            0xE0,
+            (value & 0x7F) as u8,
+            ((value >> 7) & 0x7F) as u8,
+            sample_rate,
+        ),
+        LiveMidiMessage::ChannelPanic => source.midi_message(channel, 0xB0, 120, 0, sample_rate),
+        LiveMidiMessage::Panic => source.all_notes_off(),
+        LiveMidiMessage::ControlChange(controller, value) => {
+            source.midi_message(channel, 0xB0, controller & 0x7F, value & 0x7F, sample_rate)
+        }
+        LiveMidiMessage::ChannelPressure(value) => {
+            source.midi_message(channel, 0xD0, value & 0x7F, 0, sample_rate)
+        }
+    }
+    effects.live_midi(channel, message);
+}
+
+/// Controller messages that return an instrument to rest.
+const REST_CONTROLLERS: [LiveMidiMessage; 4] = [
+    LiveMidiMessage::PitchBend(8192),
+    LiveMidiMessage::ControlChange(1, 0),
+    LiveMidiMessage::ChannelPressure(0),
+    LiveMidiMessage::Sustain(0),
+];
 
 #[derive(Debug)]
 pub struct NodeSpec {
@@ -417,6 +494,28 @@ impl NodeSpec {
             session: None,
         }
     }
+    /// Deliver one MIDI message to this node's instrument and live plug-ins.
+    pub(crate) fn live_midi(&mut self, channel: u8, message: LiveMidiMessage, sample_rate: u32) {
+        deliver_live_midi(
+            &mut self.source,
+            &mut self.effects,
+            channel,
+            message,
+            sample_rate,
+        );
+    }
+
+    /// Send the pitch-bend range as RPN 0 to this node's instrument and live
+    /// plug-ins. Runs on the control thread before the graph is handed over.
+    pub fn apply_pitch_bend_range(&mut self, semitones: u8) {
+        if self.kind != NodeKind::MidiTrack {
+            return;
+        }
+        for (controller, value) in daw_core::pitch_bend_range_rpn(semitones) {
+            self.live_midi(0, LiveMidiMessage::ControlChange(controller, value), 48_000);
+        }
+    }
+
     pub fn midi(id: u32) -> Self {
         Self {
             id,
@@ -473,6 +572,8 @@ pub enum GraphError {
     RoutingCycle,
     ExcessiveLatency,
     NonFiniteParameter,
+    /// Sidechain to or from an unknown node, a self-key, or a bad slot.
+    InvalidSidechain,
 }
 
 #[derive(Debug)]
@@ -532,6 +633,11 @@ pub struct AudioGraph {
     nodes: Vec<NodeSpec>,
     edges: Vec<Edge>,
     outgoing: Vec<Vec<usize>>,
+    /// Sidechain taps per source node: `(destination index, key slot)`.
+    /// Separate from audio edges; the key never reaches the mix.
+    key_outgoing: Vec<Vec<(usize, usize)>>,
+    /// Per-node key accumulators, cleared by the node that consumes them.
+    keys: Vec<KeyInputs>,
     topological_order: Vec<usize>,
     scratch: Vec<StereoFrame>,
     /// Post-fader peak of each node since the last publish. Sized at build time.
@@ -557,19 +663,28 @@ impl AudioGraph {
         &mut self,
         slots: &crate::engine::NodePeaks,
         reduction: &crate::engine::NodePeaks,
+        key_levels: &crate::engine::NodePeaks,
     ) {
         let slots = slots.slots();
         let reduction = reduction.slots();
+        let key_levels = key_levels.slots();
         for (index, slot) in slots.iter().enumerate() {
-            let (value, gr) = match (self.nodes.get_mut(index), self.node_peaks.get_mut(index)) {
+            let (value, gr, key) = match (self.nodes.get_mut(index), self.node_peaks.get_mut(index))
+            {
                 (Some(node), Some(peak)) => {
                     let id = u64::from(node.id) << 32;
                     let packed = id | u64::from(peak.to_bits());
                     *peak = 0.0;
                     let gr = node.effects.take_gain_reduction_db();
-                    (packed, id | u64::from(gr.to_bits()))
+                    let key = node.effects.take_key_level();
+                    (
+                        packed,
+                        id | u64::from(gr.to_bits()),
+                        id | u64::from(key.to_bits()),
+                    )
                 }
                 _ => (
+                    crate::engine::NodePeaks::EMPTY,
                     crate::engine::NodePeaks::EMPTY,
                     crate::engine::NodePeaks::EMPTY,
                 ),
@@ -578,6 +693,20 @@ impl AudioGraph {
             if let Some(gr_slot) = reduction.get(index) {
                 gr_slot.store(gr, std::sync::atomic::Ordering::Relaxed);
             }
+            if let Some(key_slot) = key_levels.get(index) {
+                key_slot.store(key, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Whether a sidechain key is routed from node `from` into node `to`.
+    pub fn has_sidechain(&self, from: u32, to: u32) -> bool {
+        match (
+            self.nodes.iter().position(|n| n.id == from),
+            self.nodes.iter().position(|n| n.id == to),
+        ) {
+            (Some(a), Some(b)) => self.key_outgoing[a].iter().any(|&(dest, _)| dest == b),
+            _ => false,
         }
     }
 
@@ -650,49 +779,37 @@ impl AudioGraph {
     }
 
     pub fn live_midi(&mut self, id: u32, channel: u8, message: LiveMidiMessage) {
+        let rate = self.sample_rate;
         if let Some(node) = self
             .nodes
             .iter_mut()
             .find(|n| n.id == id && n.kind == NodeKind::MidiTrack)
         {
-            match message {
-                LiveMidiMessage::NoteOn(note, velocity) => {
-                    node.source
-                        .midi_message(channel, 0x90, note, velocity, self.sample_rate);
-                }
-                LiveMidiMessage::NoteOff(note) => {
-                    node.source
-                        .midi_message(channel, 0x80, note, 0, self.sample_rate)
-                }
-                LiveMidiMessage::Sustain(value) => {
-                    node.source
-                        .midi_message(channel, 0xB0, 64, value, self.sample_rate)
-                }
-                LiveMidiMessage::PitchBend(value) => node.source.midi_message(
-                    channel,
-                    0xE0,
-                    (value & 0x7F) as u8,
-                    ((value >> 7) & 0x7F) as u8,
-                    self.sample_rate,
-                ),
-                LiveMidiMessage::ChannelPanic => {
-                    node.source
-                        .midi_message(channel, 0xB0, 120, 0, self.sample_rate)
-                }
-                LiveMidiMessage::Panic => node.source.all_notes_off(),
-            }
-            node.effects.live_midi(channel, message);
+            node.live_midi(channel, message, rate);
         }
     }
 
     pub fn control_change(&mut self, id: u32, channel: u8, controller: u8, value: u8) {
-        if let Some(node) = self
+        self.live_midi(
+            id,
+            channel,
+            LiveMidiMessage::ControlChange(controller, value),
+        );
+    }
+
+    /// Return pitch bend, mod wheel, pressure and sustain of every MIDI node
+    /// to rest. Called on Stop and Seek so a bent note never leaks into the
+    /// next play; the bend *range* (RPN 0) is left as configured.
+    pub fn reset_controllers(&mut self) {
+        let rate = self.sample_rate;
+        for node in self
             .nodes
             .iter_mut()
-            .find(|n| n.id == id && n.kind == NodeKind::MidiTrack)
+            .filter(|n| n.kind == NodeKind::MidiTrack)
         {
-            node.source
-                .midi_message(channel, 0xB0, controller, value, self.sample_rate);
+            for message in REST_CONTROLLERS {
+                node.live_midi(0, message, rate);
+            }
         }
     }
 
@@ -722,8 +839,12 @@ impl AudioGraph {
             node.source.all_notes_off();
             node.effects.reset();
         }
+        self.reset_controllers();
         for edge in &mut self.edges {
             edge.delay.clear();
+        }
+        for key in &mut self.keys {
+            key.frames = [StereoFrame::ZERO; KEY_SLOTS];
         }
     }
 
@@ -764,7 +885,20 @@ impl AudioGraph {
             };
             let mut result = self.scratch[index];
             result.add(source);
-            result = node.effects.process(result).scaled(gate);
+            let keys = &mut self.keys[index];
+            result = if keys.connected == 0 {
+                node.effects.process(result)
+            } else {
+                let keyed = node.effects.process_keyed(result, keys);
+                keys.frames = [StereoFrame::ZERO; KEY_SLOTS];
+                keyed
+            }
+            .scaled(gate);
+            // Sidechain tap: post-effects, pre-fader, so a muted or quiet
+            // key track still drives the compressor it keys.
+            for &(destination, slot) in &self.key_outgoing[index] {
+                self.keys[destination].frames[slot].add(result);
+            }
             result.left *= node.gain * if node.pan > 0.0 { 1.0 - node.pan } else { 1.0 };
             result.right *= node.gain * if node.pan < 0.0 { 1.0 + node.pan } else { 1.0 };
             self.scratch[index] = result;
@@ -786,6 +920,7 @@ pub struct GraphBuilder {
     sample_rate: u32,
     nodes: Vec<NodeSpec>,
     routes: Vec<Route>,
+    sidechains: Vec<(u32, u32, usize)>,
 }
 
 impl GraphBuilder {
@@ -794,6 +929,7 @@ impl GraphBuilder {
             sample_rate,
             nodes: Vec::new(),
             routes: Vec::new(),
+            sidechains: Vec::new(),
         }
     }
 
@@ -804,6 +940,22 @@ impl GraphBuilder {
 
     pub fn route(&mut self, from: u32, to: u32, gain: f32) -> &mut Self {
         self.routes.push(Route { from, to, gain });
+        self
+    }
+
+    /// Key the first sidechain-enabled compressor slot (effect position 0)
+    /// of node `to` from node `from`. See [`Self::sidechain_slot`].
+    pub fn sidechain(&mut self, from: u32, to: u32) -> &mut Self {
+        self.sidechain_slot(from, to, 0)
+    }
+
+    /// Route `from`'s post-effects, pre-fader signal into key slot `slot`
+    /// (the compressor's position in the effect list) of node `to`. Keys are
+    /// not audio routes: they never reach the mix, but they do order the
+    /// graph (the key source renders first) and take part in cycle checks.
+    /// Several sources into the same slot are summed.
+    pub fn sidechain_slot(&mut self, from: u32, to: u32, slot: usize) -> &mut Self {
+        self.sidechains.push((from, to, slot));
         self
     }
 
@@ -873,6 +1025,29 @@ impl GraphBuilder {
             outgoing[a].push(routes.len());
             routes.push((a, b, route.gain));
         }
+        let mut key_outgoing = vec![Vec::<(usize, usize)>::new(); count];
+        let mut keys = vec![KeyInputs::default(); count];
+        for (from, to, slot) in self.sidechains {
+            let a = self
+                .nodes
+                .iter()
+                .position(|n| n.id == from)
+                .ok_or(GraphError::InvalidSidechain)?;
+            let b = self
+                .nodes
+                .iter()
+                .position(|n| n.id == to)
+                .ok_or(GraphError::InvalidSidechain)?;
+            if a == b || slot >= KEY_SLOTS {
+                return Err(GraphError::InvalidSidechain);
+            }
+            if key_outgoing[a].contains(&(b, slot)) {
+                continue;
+            }
+            degrees[b] += 1;
+            key_outgoing[a].push((b, slot));
+            keys[b].connected |= 1 << slot;
+        }
 
         // Kahn's DAG ordering, deterministic based on user node insertion order.
         let mut queue = std::collections::VecDeque::new();
@@ -884,8 +1059,9 @@ impl GraphBuilder {
         let mut order = Vec::with_capacity(count);
         while let Some(a) = queue.pop_front() {
             order.push(a);
-            for &edge_index in &outgoing[a] {
-                let (_, b, _) = routes[edge_index];
+            let audio = outgoing[a].iter().map(|&edge| routes[edge].1);
+            let key = key_outgoing[a].iter().map(|&(b, _)| b);
+            for b in audio.chain(key) {
                 degrees[b] -= 1;
                 if degrees[b] == 0 {
                     queue.push_back(b);
@@ -934,6 +1110,8 @@ impl GraphBuilder {
             nodes: self.nodes,
             edges,
             outgoing,
+            key_outgoing,
+            keys,
             topological_order: order,
             master,
         })
@@ -1147,6 +1325,124 @@ mod tests {
         assert_eq!(g.delay_for_route(1, 2), Some(0));
     }
 
+    fn tone(id: u32, frequency_hz: f32) -> NodeSpec {
+        NodeSpec::audio(
+            id,
+            Source::Tone {
+                frequency_hz,
+                phase: 0.0,
+            },
+        )
+    }
+
+    /// Pad compressor that never compresses the 0.15-peak tone on its own,
+    /// but ducks hard from a +18 dB key.
+    fn pad_comp(keyed: bool) -> EffectRack {
+        let mut comp = daw_core::BuiltinEffect::new(daw_core::BuiltinEffectKind::Compressor);
+        comp.threshold_db = -10.0;
+        comp.ratio = 8.0;
+        comp.attack_ms = 1.0;
+        comp.release_ms = 60.0;
+        if keyed {
+            let mut key = daw_core::SidechainConfig::new(1);
+            key.key_gain_db = 18.0;
+            comp.sidechain = Some(key);
+        }
+        let mut eq = daw_core::BuiltinEffect::new(daw_core::BuiltinEffectKind::Eq3);
+        eq.gains_db[2] = 3.0;
+        EffectRack::prepare(&[eq, comp], 48_000)
+    }
+
+    fn pad_graph(keyed: bool, key_route: bool) -> AudioGraph {
+        let mut b = GraphBuilder::new(48_000);
+        let mut pad = tone(2, 330.0);
+        pad.effects = pad_comp(keyed);
+        // Insert the pad first: the key must still render before it.
+        let mut kick = tone(1, 50.0);
+        kick.gain = 0.0; // muted ghost kick keys pre-fader
+        b.add_node(pad)
+            .add_node(kick)
+            .add_node(NodeSpec::master(99));
+        b.route(2, 99, 1.0).route(1, 99, 1.0);
+        if key_route {
+            b.sidechain_slot(1, 2, 1);
+        }
+        b.build().unwrap()
+    }
+
+    fn energy(graph: &mut AudioGraph, frames: u64) -> f32 {
+        (0..frames)
+            .map(|frame| graph.render_frame(frame))
+            .skip(frames as usize / 2)
+            .map(|s| s.left * s.left)
+            .sum()
+    }
+
+    #[test]
+    fn kick_keyed_compressor_ducks_the_pad_through_a_sidechain_route() {
+        let mut keyed = pad_graph(true, true);
+        assert!(keyed.has_sidechain(1, 2));
+        assert!(!keyed.has_sidechain(2, 1));
+        let mut open = pad_graph(true, false);
+        let ducked = energy(&mut keyed, 24_000);
+        let dry = energy(&mut open, 24_000);
+        let reduction_db = 10.0 * (dry / ducked).log10();
+        assert!(reduction_db > 6.0, "pad ducked by {reduction_db} dB");
+        // The key itself never reaches the mix: the muted kick stays silent.
+        let mut pad_muted = pad_graph(true, true);
+        pad_muted.set_gain(2, 0.0);
+        assert_eq!(energy(&mut pad_muted, 4_800), 0.0);
+        // reset() clears pending key frames and detector state.
+        keyed.reset();
+        let first = keyed.render_frame(0);
+        assert!(first.left.is_finite());
+    }
+
+    #[test]
+    fn graphs_without_a_key_route_are_bit_identical_to_plain_compression() {
+        // Missing source track = key config without a route: self-key fallback.
+        let mut reference = pad_graph(false, false);
+        let mut missing = pad_graph(true, false);
+        for frame in 0..9_600 {
+            assert_eq!(reference.render_frame(frame), missing.render_frame(frame));
+        }
+    }
+
+    #[test]
+    fn sidechains_reject_self_keys_unknown_nodes_bad_slots_and_cycles() {
+        let build = |keys: &[(u32, u32, usize)]| {
+            let mut b = GraphBuilder::new(48_000);
+            b.add_node(tone(1, 50.0))
+                .add_node(tone(2, 330.0))
+                .add_node(NodeSpec::returns(3))
+                .add_node(NodeSpec::master(99));
+            b.route(1, 3, 1.0).route(2, 99, 1.0).route(3, 99, 1.0);
+            for &(from, to, slot) in keys {
+                b.sidechain_slot(from, to, slot);
+            }
+            b.build().map(|_| ())
+        };
+        assert_eq!(build(&[(1, 2, 0)]), Ok(()));
+        assert_eq!(
+            build(&[(3, 2, 0), (3, 2, 0)]),
+            Ok(()),
+            "group bus as key, deduped"
+        );
+        assert_eq!(build(&[(2, 2, 0)]), Err(GraphError::InvalidSidechain));
+        assert_eq!(build(&[(7, 2, 0)]), Err(GraphError::InvalidSidechain));
+        assert_eq!(
+            build(&[(1, 2, KEY_SLOTS)]),
+            Err(GraphError::InvalidSidechain)
+        );
+        // Key loops between tracks, and a bus keying a track that feeds it.
+        assert_eq!(
+            build(&[(1, 2, 0), (2, 1, 0)]),
+            Err(GraphError::RoutingCycle)
+        );
+        assert_eq!(build(&[(3, 1, 0)]), Err(GraphError::RoutingCycle));
+        assert_eq!(build(&[(99, 2, 0)]), Err(GraphError::RoutingCycle));
+    }
+
     #[test]
     fn rejects_cycles_invalid_topology_and_nan() {
         let mut b = GraphBuilder::new(48_000);
@@ -1358,6 +1654,25 @@ mod soundfont_graph_routing_tests {
         fn reset(&mut self) {
             self.level = 0.0;
         }
+    }
+
+    #[test]
+    fn reset_returns_pitch_bend_to_centre_and_sine_voice_bends() {
+        let mut builder = GraphBuilder::new(48_000);
+        builder
+            .add_node(NodeSpec::midi(3))
+            .add_node(NodeSpec::master(99));
+        builder.route(3, 99, 1.0);
+        let mut graph = builder.build().unwrap();
+        graph.live_midi(3, 0, LiveMidiMessage::PitchBend(16_383));
+        let bend_of = |graph: &AudioGraph| match &graph.nodes[0].source {
+            Source::MidiSine { bend, .. } => *bend,
+            _ => panic!("sine node"),
+        };
+        assert!((bend_of(&graph) - 2.0_f32.powf(2.0 / 12.0)).abs() < 1e-3);
+        // Stop / Seek reset: the wheel is centred, the range stays.
+        graph.reset();
+        assert_eq!(bend_of(&graph), 1.0);
     }
 
     #[test]

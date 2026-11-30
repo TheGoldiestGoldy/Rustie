@@ -2,6 +2,28 @@
 
 These are captures of compiled native Rusty windows. No generated concept art is presented as working UI. Images demonstrate appearance and visible state, not audio quality, measured latency or interaction correctness.
 
+## 29 November: velocity editor and controller lanes
+
+Debug build under Xvfb (1600x1000 screen) with no audio device. One 19-note clip with a crescendo and a chord at bar 3. The bottom editor and the lane were made taller by dragging their grips. The first capture shows VELOCITY stems with ember heads; the chord's stems spread apart so each one can be grabbed. The second shows the PITCH BEND lane after DRAW was turned on and a wave was painted with the mouse. The dashed line is the centre (0), the RANGE key reads ±2 st, and the readout shows the raw bend value under the pointer.
+
+![VELOCITY lane under the piano roll with stems, lane keys and velocity tools](screenshots/ember-grid-velocity-lane.png)
+
+![PITCH BEND lane with a hand-drawn wave, DRAW on and the RANGE key](screenshots/ember-grid-pitch-bend-lane.png)
+
+## 29 November: Groove and swing
+
+Debug build under Xvfb at 1540x940 with no audio device. A two-track fixture project at 96 BPM with the project SWING at 60% on the 1/16 grid (second row of the top bar). The HATS clip is open in the piano roll; ember ghost outlines mark where each off-beat hat plays, to the right of its stored position. The GROOVE picker reads PROJECT and shows the swing it follows, with COMMIT GROOVE next to it.
+
+![Top-bar SWING knob at 60% and piano-roll ghost markers on swung hats](screenshots/ember-grid-swing.png)
+
+## 29 November: DRUM RACK and SAMPLER
+
+Debug build under Xvfb at 1540x940 with no audio device, so no pad LEDs are lit. The DEVICE tab shows the factory kit on the rack (Closed Hat selected; hats in choke group 1), and a SAMPLER opened from a Library sample with the loop on.
+
+![DRUM RACK device with 4x4 pads, waveform and pad knobs](screenshots/ember-grid-drum-rack.png)
+
+![SAMPLER device with start, end and loop markers, knob rows and keyboard](screenshots/ember-grid-sampler.png)
+
 ## 29 November: Ember/Grid redesign
 
 These are debug builds of branch `claude/project-thread-3mmu64`, captured under Xvfb at 1600x1000. They play the built-in demo through a PulseAudio null sink, so no speakers were involved. The meters show real engine peaks. Nothing in them is mocked.
@@ -39,6 +61,36 @@ Debug build under Xvfb at 1600x1000, demo project with a loop from bar 2 to bar 
 The needle rests at 0 because the container has no audio device, so nothing was playing.
 
 ![COMP device with gain-reduction needle and five knobs](screenshots/ember-grid-comp.png)
+
+### COMP sidechain (29 November, wave 1 lane B)
+
+Debug build under Xvfb at 1600x1000, demo project. COMP on Sine Bassline keyed from Demo Sine Synth. No audio device in the container, so the needle and key LED are at rest.
+
+![COMP with SIDECHAIN KEY selector, LISTEN, KEY HPF and KEY GAIN](screenshots/ember-grid-comp-sidechain.png)
+
+### Loading window (29 November, wave 1 lane B)
+
+Debug build under Xvfb/X11 at 1600x1000, opening a project with six audio files. The bar is at the PROJECT stage while the audio decodes on a worker thread.
+
+![Small loading window: RUSTY dot-matrix wordmark, version, segmented ember progress bar at PROJECT](screenshots/loading-window.png)
+
+With ALSA configuration removed, the audio stage fails and offers RETRY and CONTINUE.
+
+![Loading window with AUDIO ENGINE failed, RETRY and CONTINUE keys](screenshots/loading-window-failed.png)
+
+The main window after the loading window finished, at 1540 x 940 and centred.
+
+![Main window opened after loading, project with audio track](screenshots/loading-then-main-window.png)
+
+### Hover-help readout (29 November, wave 1 lane B)
+
+Debug build under Xvfb at 1600x1000, demo project with COMP and EQ3 on Sine Bassline. The readout sits in the top bar just left of the output scope. At 1540 px the pointer rests on the COMP RATIO knob; the readout shows the live value.
+
+![Hover-help readout at 1540 px describing the COMP RATIO knob](screenshots/hover-help-readout-1540.png)
+
+At 1280 px the keys and LCDs are trimmed and the readout narrows; here the pointer is on a track's mute key.
+
+![Hover-help readout at 1280 px describing a track mute key](screenshots/hover-help-readout-1280.png)
 
 ## 22 November: microphone workflow candidate
 

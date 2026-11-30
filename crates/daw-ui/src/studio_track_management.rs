@@ -273,9 +273,9 @@ impl Studio {
             ui.label(egui::RichText::new("MIXER").font(eg_display(14.0)).color(EG_BONE));
             ui.label(egui::RichText::new("M · STRIPS / ROUTING").font(eg_mono(9.0)).color(EG_EMBER));
             ui.add_space(10.0);
-            if ui.small_button("+ MIDI").clicked() { self.add_midi_track(); }
-            if ui.small_button("+ AUDIO").clicked() { self.add_audio_track(); }
-            if ui.small_button("+ GROUP").clicked() {
+            if ui.small_button("+ MIDI").help("ADD MIDI", "Add a MIDI instrument track.").clicked() { self.add_midi_track(); }
+            if ui.small_button("+ AUDIO").help("ADD AUDIO", "Add an empty audio track.").clicked() { self.add_audio_track(); }
+            if ui.small_button("+ GROUP").help("ADD GROUP", "Add an empty group bus.").clicked() {
                 self.apply_track_action(TrackAction::NewGroup(None));
             }
         });
@@ -341,7 +341,7 @@ impl Studio {
                                     let name = ui.add_sized([115.0, 28.0],
                                         egui::Button::new(egui::RichText::new(short)
                                             .font(eg_ui(11.5)).color(EG_BONE))
-                                            .fill(EG_GRAPHITE)).on_hover_text(&label);
+                                            .fill(EG_GRAPHITE)).help("CHANNEL", format!("{label}. Right-click for track actions."));
                                     if name.clicked() { select = Some(id); }
                                     name.context_menu(|ui| track_context_menu(
                                         ui, id, kind, group_id, &groups, &mut action));
@@ -358,13 +358,13 @@ impl Studio {
                                     ui.horizontal(|ui| {
                                         if eg_key(ui, ("mixer-mute", id), Vec2::new(49.0, 24.0), "M",
                                             track.muted, EgKeyStyle::Toggle)
-                                            .on_hover_text("Mute channel").clicked() {
+                                            .help("MUTE", "Silence this channel.").clicked() {
                                             track.muted = !track.muted;
                                             changed = true;
                                         }
                                         if eg_key(ui, ("mixer-solo", id), Vec2::new(49.0, 24.0), "S",
                                             track.solo, EgKeyStyle::Toggle)
-                                            .on_hover_text("Solo channel").clicked() {
+                                            .help("SOLO", "Hear only soloed channels.").clicked() {
                                             track.solo = !track.solo;
                                             changed = true;
                                         }
@@ -377,15 +377,15 @@ impl Studio {
                                         if ui.add_sized([34.0, fader_height],
                                             egui::Slider::new(&mut track.volume, 0.0..=1.5)
                                                 .vertical().show_value(false).trailing_fill(true))
-                                            .on_hover_text("Channel level (0–150%)").changed() {
+                                            .help("LEVEL", format!("Channel fader, now {:.0}%. 100% is unity gain.", track.volume * 100.0)).changed() {
                                             changed = true;
                                         }
                                         ui.add_space(4.0);
                                         let (meter_rect, meter_response) = ui.allocate_exact_size(
                                             Vec2::new(8.0, fader_height), Sense::hover());
                                         eg_segment_meter(ui.painter(), meter_rect, meter, 24, true);
-                                        meter_response.on_hover_text(
-                                            "Live post-fader level of this channel from the engine");
+                                        meter_response.help("CHANNEL METER",
+                                            "Level of this channel after its fader.");
                                     });
                                     ui.label(egui::RichText::new(format!("{:.0}%", track.volume * 100.0))
                                         .font(eg_mono(11.0)).color(EG_BONE));
@@ -395,12 +395,13 @@ impl Studio {
                                         |pan| if pan.abs() < 0.02 { "C".to_string() }
                                             else if pan < 0.0 { format!("L{:.0}", pan.abs() * 100.0) }
                                             else { format!("R{:.0}", pan * 100.0) },
-                                        "Pan. Double-click centres.");
+                                        "Left to right. Double-click centres.");
                                     ui.add_space(3.0);
                                     ui.label(egui::RichText::new(if group_id.is_some() {
                                         "→ GROUP"
                                     } else if is_group { "BUS → MASTER" }
-                                    else { "→ MASTER" }).font(eg_mono(8.5)).color(EG_SMOKE));
+                                    else { "→ MASTER" }).font(eg_mono(8.5)).color(EG_SMOKE))
+                                        .help("ROUTING", "Where this channel's audio goes.");
                                 });
                             }).response.rect;
                         if let Some(item) = library_drop_on(ui, strip, Some(kind)) {
@@ -430,7 +431,7 @@ impl Studio {
                                 let (r, resp) = ui.allocate_exact_size(
                                     Vec2::new(18.0, meter_height), Sense::hover());
                                 eg_segment_meter(ui.painter(), r, master_meter, 32, true);
-                                resp.on_hover_text("Live master output peak, not a simulated meter");
+                                resp.help("MASTER PEAK", "Peak level of the master output.");
                                 ui.label(egui::RichText::new(if peak > 0.0 {
                                     format!("{:.1} dB", 20.0 * peak.log10())
                                 } else { "-INF".to_string() })

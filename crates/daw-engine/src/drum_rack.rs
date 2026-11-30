@@ -1,0 +1,771 @@
+//! DRUM RACK: 16 one-shot sample pads rendered on the audio thread.
+//!
+//! Each pad holds an immutable sample buffer (`Arc<[StereoFrame]>`) decoded or
+//! synthesized off the audio thread at the project sample rate. Pad gain, pan,
+//! tune, decay, choke group and mute live in a [`DrumRackShared`] block of
+//! relaxed atomics, so knob edits reach running voices without a graph
+//! rebuild. Swapping a pad's sample rebuilds the graph.
+//!
+//! Realtime rules: `render` and the MIDI entry points never allocate, lock,
+//! block or free. Voices are a fixed array; when a pad already plays four
+//! voices the oldest one fades out over a few milliseconds instead of being
+//! cut, and choke groups fade their victims the same way.
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
+};
+
+use crate::{graph::StereoFrame, instruments::Instrument};
+
+/// Pads in a rack (mirrors `daw_core::DRUM_PADS`).
+pub const PADS: usize = daw_core::DRUM_PADS;
+/// Voices one pad may play at once before the oldest is stolen.
+pub const VOICES_PER_PAD: usize = 4;
+/// Slots per pad: the live voices plus one for a fading, stolen voice.
+const SLOTS_PER_PAD: usize = VOICES_PER_PAD + 1;
+const PAD_FIELDS: usize = 7;
+const CELLS: usize = PADS * PAD_FIELDS;
+/// Fade used when a voice is stolen, choked or muted (seconds).
+const STEAL_FADE_S: f32 = 0.003;
+const CHOKE_FADE_S: f32 = 0.006;
+/// Short fade over the last samples of a buffer so truncated one-shots never
+/// end on a step.
+const END_FADE_FRAMES: f64 = 96.0;
+/// Level below which a decaying voice is silent (-80 dB).
+const SILENT: f32 = 1.0e-4;
+/// Pitch-bend range in semitones for every pad.
+pub const BEND_RANGE_ST: f32 = 2.0;
+
+/// UI-to-audio parameter cells: relaxed `f32` atomics plus a generation
+/// counter. The audio thread compares the generation once per render call
+/// and reloads every value only when it changed. A torn read during a
+/// concurrent store is corrected on the next call because the generation
+/// moves again.
+#[derive(Debug)]
+pub struct ParamCells<const N: usize> {
+    values: [AtomicU32; N],
+    generation: AtomicU32,
+}
+
+impl<const N: usize> ParamCells<N> {
+    pub fn new(values: [f32; N]) -> Self {
+        Self {
+            values: core::array::from_fn(|index| AtomicU32::new(values[index].to_bits())),
+            generation: AtomicU32::new(1),
+        }
+    }
+
+    pub fn store(&self, values: &[f32; N]) {
+        for (cell, value) in self.values.iter().zip(values) {
+            cell.store(value.to_bits(), Ordering::Relaxed);
+        }
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn generation(&self) -> u32 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub fn load(&self) -> [f32; N] {
+        core::array::from_fn(|index| f32::from_bits(self.values[index].load(Ordering::Relaxed)))
+    }
+}
+
+/// Playback settings of one pad, as the audio thread uses them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DrumPadParams {
+    pub note: u8,
+    /// Linear gain, 0..=2.
+    pub gain: f32,
+    /// -1 (left) ..= 1 (right).
+    pub pan: f32,
+    /// Semitones, -24..=24.
+    pub tune_st: f32,
+    /// Seconds to -60 dB; 0 plays the whole sample.
+    pub decay_s: f32,
+    /// Choke group 1..=8, or 0 for none.
+    pub choke: u8,
+    pub muted: bool,
+}
+
+impl DrumPadParams {
+    pub fn from_pad(pad: &daw_core::DrumPad) -> Self {
+        Self {
+            note: pad.note.min(127),
+            gain: pad.gain.clamp(0.0, 2.0),
+            pan: pad.pan.clamp(-1.0, 1.0),
+            tune_st: pad.tune_st.clamp(-24.0, 24.0),
+            decay_s: pad.decay_s.clamp(0.0, 10.0),
+            choke: pad.choke.unwrap_or(0).min(8),
+            muted: pad.muted,
+        }
+    }
+}
+
+/// All 16 pads.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DrumRackParams {
+    pub pads: [DrumPadParams; PADS],
+}
+
+impl Default for DrumRackParams {
+    fn default() -> Self {
+        Self::from_state(&daw_core::DrumRackState::default())
+    }
+}
+
+impl DrumRackParams {
+    pub fn from_state(state: &daw_core::DrumRackState) -> Self {
+        let fallback = daw_core::DrumRackState::default();
+        Self {
+            pads: core::array::from_fn(|index| {
+                DrumPadParams::from_pad(state.pads.get(index).unwrap_or(&fallback.pads[index]))
+            }),
+        }
+    }
+
+    fn to_cells(self) -> [f32; CELLS] {
+        let mut cells = [0.0; CELLS];
+        for (index, pad) in self.pads.iter().enumerate() {
+            let base = index * PAD_FIELDS;
+            cells[base] = f32::from(pad.note);
+            cells[base + 1] = pad.gain;
+            cells[base + 2] = pad.pan;
+            cells[base + 3] = pad.tune_st;
+            cells[base + 4] = pad.decay_s;
+            cells[base + 5] = f32::from(pad.choke);
+            cells[base + 6] = if pad.muted { 1.0 } else { 0.0 };
+        }
+        cells
+    }
+
+    fn from_cells(cells: &[f32; CELLS]) -> Self {
+        Self {
+            pads: core::array::from_fn(|index| {
+                let base = index * PAD_FIELDS;
+                DrumPadParams {
+                    note: cells[base].clamp(0.0, 127.0) as u8,
+                    gain: cells[base + 1],
+                    pan: cells[base + 2],
+                    tune_st: cells[base + 3],
+                    decay_s: cells[base + 4],
+                    choke: cells[base + 5].clamp(0.0, 8.0) as u8,
+                    muted: cells[base + 6] >= 0.5,
+                }
+            }),
+        }
+    }
+}
+
+/// State shared between the UI and every rack instance of one track: pad
+/// parameters going in, per-pad hit counters (for the pad LEDs) coming out.
+#[derive(Debug)]
+pub struct DrumRackShared {
+    params: ParamCells<CELLS>,
+    hits: [AtomicU32; PADS],
+}
+
+pub type DrumRackHandle = Arc<DrumRackShared>;
+
+impl DrumRackShared {
+    pub fn new(params: DrumRackParams) -> DrumRackHandle {
+        Arc::new(Self {
+            params: ParamCells::new(params.to_cells()),
+            hits: core::array::from_fn(|_| AtomicU32::new(0)),
+        })
+    }
+
+    pub fn set_params(&self, params: DrumRackParams) {
+        self.params.store(&params.to_cells());
+    }
+
+    pub fn params(&self) -> DrumRackParams {
+        DrumRackParams::from_cells(&self.params.load())
+    }
+
+    /// How many times `pad` has been triggered. The UI lights a pad's LED
+    /// when this changes.
+    pub fn hits(&self, pad: usize) -> u32 {
+        self.hits
+            .get(pad)
+            .map_or(0, |count| count.load(Ordering::Relaxed))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PadVoice {
+    active: bool,
+    pad: u8,
+    pos: f64,
+    velocity: f32,
+    env: f32,
+    /// 1 while playing; ramps to 0 when stolen, choked or muted.
+    fade: f32,
+    fade_step: f32,
+    age: u64,
+}
+
+impl PadVoice {
+    fn fading(&self) -> bool {
+        self.fade_step > 0.0
+    }
+
+    fn start_fade(&mut self, step: f32) {
+        if self.active && !self.fading() {
+            self.fade_step = step;
+        }
+    }
+}
+
+/// Four-point, third-order Hermite interpolation.
+#[inline]
+pub(crate) fn hermite(xm1: f32, x0: f32, x1: f32, x2: f32, t: f32) -> f32 {
+    let c1 = 0.5 * (x1 - xm1);
+    let c2 = xm1 - 2.5 * x0 + 2.0 * x1 - 0.5 * x2;
+    let c3 = 0.5 * (x2 - xm1) + 1.5 * (x0 - x1);
+    ((c3 * t + c2) * t + c1) * t + x0
+}
+
+/// Read `frames` at a fractional position; outside the buffer is silence.
+#[inline]
+pub(crate) fn read_interpolated(frames: &[StereoFrame], pos: f64) -> StereoFrame {
+    let index = pos.floor();
+    let t = (pos - index) as f32;
+    let index = index as isize;
+    let at = |offset: isize| {
+        let i = index + offset;
+        if i < 0 || i as usize >= frames.len() {
+            StereoFrame::ZERO
+        } else {
+            frames[i as usize]
+        }
+    };
+    let (a, b, c, d) = (at(-1), at(0), at(1), at(2));
+    StereoFrame {
+        left: hermite(a.left, b.left, c.left, d.left, t),
+        right: hermite(a.right, b.right, c.right, d.right, t),
+    }
+}
+
+/// One-pole smoother coefficient for a time constant in seconds.
+pub(crate) fn smoothing(sample_rate: f32, seconds: f32) -> f32 {
+    1.0 - (-1.0 / (seconds * sample_rate).max(1.0)).exp()
+}
+
+/// Balance pan law: unity at centre, the far side falls to silence.
+pub(crate) fn pan_gains(pan: f32) -> (f32, f32) {
+    let pan = pan.clamp(-1.0, 1.0);
+    ((1.0 - pan).min(1.0), (1.0 + pan).min(1.0))
+}
+
+/// The DRUM RACK instrument. Build it on the control thread with
+/// [`DrumRackInstrument::new`]; render it on the audio thread.
+pub struct DrumRackInstrument {
+    sample_rate: f32,
+    samples: [Option<Arc<[StereoFrame]>>; PADS],
+    shared: DrumRackHandle,
+    seen_generation: u32,
+    params: DrumRackParams,
+    note_map: [u8; 128],
+    pad_left: [f32; PADS],
+    pad_right: [f32; PADS],
+    pad_rate: [f64; PADS],
+    pad_decay: [f32; PADS],
+    voices: [PadVoice; PADS * SLOTS_PER_PAD],
+    active: usize,
+    clock: u64,
+    bend: f64,
+    bend_target: f64,
+    /// Pitch-wheel range in semitones, set through RPN 0.
+    bend_range: f64,
+    rpn: (u8, u8),
+    volume: f32,
+    volume_target: f32,
+    expression: f32,
+    expression_target: f32,
+    pan: f32,
+    pan_target: f32,
+    smooth: f32,
+    steal_step: f32,
+    choke_step: f32,
+}
+
+impl std::fmt::Debug for DrumRackInstrument {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DrumRackInstrument")
+            .field("loaded_pads", &self.samples.iter().flatten().count())
+            .field("active_voices", &self.active)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DrumRackInstrument {
+    /// `samples[i]` is pad `i`'s buffer at `sample_rate`, or `None` when the
+    /// pad is empty, still loading or its file is missing.
+    pub fn new(
+        sample_rate: u32,
+        samples: [Option<Arc<[StereoFrame]>>; PADS],
+        shared: DrumRackHandle,
+    ) -> Self {
+        let rate = sample_rate.max(1) as f32;
+        let mut rack = Self {
+            sample_rate: rate,
+            samples,
+            seen_generation: shared.params.generation(),
+            params: shared.params(),
+            shared,
+            note_map: [u8::MAX; 128],
+            pad_left: [1.0; PADS],
+            pad_right: [1.0; PADS],
+            pad_rate: [1.0; PADS],
+            pad_decay: [1.0; PADS],
+            voices: [PadVoice::default(); PADS * SLOTS_PER_PAD],
+            active: 0,
+            clock: 0,
+            bend: 1.0,
+            bend_target: 1.0,
+            bend_range: f64::from(BEND_RANGE_ST),
+            rpn: (127, 127),
+            volume: 1.0,
+            volume_target: 1.0,
+            expression: 1.0,
+            expression_target: 1.0,
+            pan: 0.0,
+            pan_target: 0.0,
+            smooth: smoothing(rate, 0.005),
+            steal_step: 1.0 / (STEAL_FADE_S * rate).max(1.0),
+            choke_step: 1.0 / (CHOKE_FADE_S * rate).max(1.0),
+        };
+        rack.apply_params();
+        rack
+    }
+
+    pub fn active_voices(&self) -> usize {
+        self.voices.iter().filter(|voice| voice.active).count()
+    }
+
+    pub fn params(&self) -> &DrumRackParams {
+        &self.params
+    }
+
+    fn apply_params(&mut self) {
+        self.note_map = [u8::MAX; 128];
+        // Earlier pads win when two pads share a note.
+        for (index, pad) in self.params.pads.iter().enumerate().rev() {
+            self.note_map[usize::from(pad.note.min(127))] = index as u8;
+        }
+        for (index, pad) in self.params.pads.iter().enumerate() {
+            let (left, right) = pan_gains(pad.pan);
+            self.pad_left[index] = left * pad.gain;
+            self.pad_right[index] = right * pad.gain;
+            self.pad_rate[index] = 2.0_f64.powf(f64::from(pad.tune_st) / 12.0);
+            self.pad_decay[index] = if pad.decay_s > 0.0 {
+                // -60 dB after decay_s seconds.
+                (-(1000.0_f32.ln()) / (pad.decay_s * self.sample_rate)).exp()
+            } else {
+                1.0
+            };
+        }
+    }
+
+    fn refresh_params(&mut self) {
+        let generation = self.shared.params.generation();
+        if generation != self.seen_generation {
+            self.seen_generation = generation;
+            self.params = DrumRackParams::from_cells(&self.shared.params.load());
+            self.apply_params();
+        }
+    }
+
+    /// Trigger pad `pad` at MIDI velocity `velocity`.
+    pub fn trigger(&mut self, pad: usize, velocity: u8) {
+        if pad >= PADS || velocity == 0 {
+            return;
+        }
+        self.refresh_params();
+        let params = self.params.pads[pad];
+        if params.muted || self.samples[pad].is_none() {
+            return;
+        }
+        if params.choke != 0 {
+            let step = self.choke_step;
+            for other in 0..PADS {
+                if other != pad && self.params.pads[other].choke == params.choke {
+                    for voice in
+                        &mut self.voices[other * SLOTS_PER_PAD..(other + 1) * SLOTS_PER_PAD]
+                    {
+                        voice.start_fade(step);
+                    }
+                }
+            }
+        }
+        let steal_step = self.steal_step;
+        let age = self.clock;
+        self.clock += 1;
+        let slots = &mut self.voices[pad * SLOTS_PER_PAD..(pad + 1) * SLOTS_PER_PAD];
+        let live = slots
+            .iter()
+            .filter(|voice| voice.active && !voice.fading())
+            .count();
+        if live >= VOICES_PER_PAD
+            && let Some(oldest) = slots
+                .iter_mut()
+                .filter(|voice| voice.active && !voice.fading())
+                .min_by_key(|voice| voice.age)
+        {
+            oldest.start_fade(steal_step);
+        }
+        let slot = match slots.iter().position(|voice| !voice.active) {
+            Some(free) => free,
+            // Every slot is busy: replace the quietest fading voice.
+            None => slots
+                .iter()
+                .enumerate()
+                .filter(|(_, voice)| voice.fading())
+                .min_by(|a, b| a.1.fade.total_cmp(&b.1.fade))
+                .map_or(0, |(index, _)| index),
+        };
+        slots[slot] = PadVoice {
+            active: true,
+            pad: pad as u8,
+            pos: 0.0,
+            velocity: f32::from(velocity.min(127)) / 127.0,
+            env: 1.0,
+            fade: 1.0,
+            fade_step: 0.0,
+            age,
+        };
+        self.active = self.voices.iter().filter(|voice| voice.active).count();
+        if let Some(count) = self.shared.hits.get(pad) {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn fade_all(&mut self) {
+        let step = self.choke_step;
+        for voice in &mut self.voices {
+            voice.start_fade(step);
+        }
+    }
+}
+
+impl Instrument for DrumRackInstrument {
+    fn render(&mut self, left: &mut [f32], right: &mut [f32]) {
+        self.refresh_params();
+        let smooth = self.smooth;
+        for (out_l, out_r) in left.iter_mut().zip(right.iter_mut()) {
+            self.volume += (self.volume_target - self.volume) * smooth;
+            self.expression += (self.expression_target - self.expression) * smooth;
+            self.pan += (self.pan_target - self.pan) * smooth;
+            self.bend += (self.bend_target - self.bend) * f64::from(smooth);
+            if self.active == 0 {
+                *out_l = 0.0;
+                *out_r = 0.0;
+                continue;
+            }
+            let mut l = 0.0_f32;
+            let mut r = 0.0_f32;
+            let mut still_active = 0;
+            for voice in &mut self.voices {
+                if !voice.active {
+                    continue;
+                }
+                let pad = usize::from(voice.pad);
+                let Some(frames) = self.samples[pad].as_deref() else {
+                    voice.active = false;
+                    continue;
+                };
+                let remaining = frames.len() as f64 - voice.pos;
+                if remaining <= 0.0 {
+                    voice.active = false;
+                    continue;
+                }
+                if self.params.pads[pad].muted {
+                    voice.start_fade(self.choke_step);
+                }
+                let frame = read_interpolated(frames, voice.pos);
+                let end_fade = (remaining / END_FADE_FRAMES).min(1.0) as f32;
+                let gain = voice.velocity * voice.env * voice.fade * end_fade;
+                l += frame.left * gain * self.pad_left[pad];
+                r += frame.right * gain * self.pad_right[pad];
+                voice.pos += self.pad_rate[pad] * self.bend;
+                voice.env *= self.pad_decay[pad];
+                if voice.fading() {
+                    voice.fade -= voice.fade_step;
+                }
+                if voice.env < SILENT || voice.fade <= 0.0 {
+                    voice.active = false;
+                } else {
+                    still_active += 1;
+                }
+            }
+            self.active = still_active;
+            let level = self.volume * self.expression;
+            let (pan_l, pan_r) = pan_gains(self.pan);
+            *out_l = l * level * pan_l;
+            *out_r = r * level * pan_r;
+        }
+    }
+
+    fn note_on(&mut self, note: u8, velocity: u8) {
+        if velocity == 0 {
+            return;
+        }
+        self.refresh_params();
+        let pad = self.note_map[usize::from(note.min(127))];
+        if pad != u8::MAX {
+            self.trigger(usize::from(pad), velocity);
+        }
+    }
+
+    /// Pads are one-shots: releasing a key never cuts the sample.
+    fn note_off(&mut self, _note: u8) {}
+
+    fn pitch_bend(&mut self, value: u16) {
+        let semitones = (f64::from(value.min(16_383)) - 8192.0) / 8192.0 * self.bend_range;
+        self.bend_target = 2.0_f64.powf(semitones / 12.0);
+    }
+
+    fn control_change(&mut self, controller: u8, value: u8) {
+        let normal = f32::from(value.min(127)) / 127.0;
+        match controller {
+            101 => self.rpn.0 = value,
+            100 => self.rpn.1 = value,
+            6 if self.rpn == (0, 0) => self.bend_range = f64::from(value.min(48)),
+            7 => self.volume_target = normal * normal,
+            10 => self.pan_target = (f32::from(value.min(127)) - 64.0) / 63.0,
+            11 => self.expression_target = normal * normal,
+            121 => {
+                self.volume_target = 1.0;
+                self.expression_target = 1.0;
+                self.pan_target = 0.0;
+                self.bend_target = 1.0;
+            }
+            120 | 123 => self.fade_all(),
+            _ => {}
+        }
+    }
+
+    fn program_change(&mut self, _program: u8) {}
+
+    fn all_notes_off(&mut self) {
+        self.fade_all();
+    }
+
+    fn reset(&mut self) {
+        self.voices = [PadVoice::default(); PADS * SLOTS_PER_PAD];
+        self.active = 0;
+        self.volume_target = 1.0;
+        self.expression_target = 1.0;
+        self.pan_target = 0.0;
+        self.bend_target = 1.0;
+        self.volume = 1.0;
+        self.expression = 1.0;
+        self.pan = 0.0;
+        self.bend = 1.0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RATE: u32 = 48_000;
+
+    fn click(len: usize) -> Arc<[StereoFrame]> {
+        (0..len)
+            .map(|_| StereoFrame {
+                left: 0.5,
+                right: 0.5,
+            })
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    fn rack_with(
+        samples: [Option<Arc<[StereoFrame]>>; PADS],
+        params: DrumRackParams,
+    ) -> (DrumRackInstrument, DrumRackHandle) {
+        let handle = DrumRackShared::new(params);
+        (
+            DrumRackInstrument::new(RATE, samples, handle.clone()),
+            handle,
+        )
+    }
+
+    /// Render until silent; returns (frames rendered while audible, peak).
+    fn render_len(rack: &mut DrumRackInstrument, limit: usize) -> (usize, f32) {
+        let mut l = [0.0; 64];
+        let mut r = [0.0; 64];
+        let mut audible = 0;
+        let mut peak = 0.0_f32;
+        let mut rendered = 0;
+        while rendered < limit {
+            rack.render(&mut l, &mut r);
+            for (a, b) in l.iter().zip(&r) {
+                rendered += 1;
+                let level = a.abs().max(b.abs());
+                peak = peak.max(level);
+                if level > 1.0e-3 {
+                    audible = rendered;
+                }
+            }
+        }
+        (audible, peak)
+    }
+
+    #[test]
+    fn notes_36_to_51_map_to_pads_in_order_and_hits_are_counted() {
+        let samples = core::array::from_fn(|_| Some(click(1_000)));
+        let (mut rack, handle) = rack_with(samples, DrumRackParams::default());
+        rack.note_on(36, 100);
+        rack.note_on(51, 100);
+        rack.note_on(52, 100);
+        assert_eq!(handle.hits(0), 1);
+        assert_eq!(handle.hits(15), 1);
+        assert_eq!((1..15).map(|pad| handle.hits(pad)).sum::<u32>(), 0);
+        assert_eq!(rack.active_voices(), 2);
+    }
+
+    #[test]
+    fn a_choke_group_fades_the_other_pad_quickly() {
+        let mut params = DrumRackParams::default();
+        params.pads[0].choke = 1;
+        params.pads[1].choke = 1;
+        let mut samples: [Option<Arc<[StereoFrame]>>; PADS] = Default::default();
+        samples[0] = Some(click(RATE as usize));
+        samples[1] = Some(click(RATE as usize));
+        let (mut rack, _) = rack_with(samples, params);
+        rack.note_on(36, 127);
+        let mut l = [0.0; 128];
+        let mut r = [0.0; 128];
+        rack.render(&mut l, &mut r);
+        rack.note_on(37, 127);
+        // 6 ms later only the choking pad still plays.
+        for _ in 0..4 {
+            rack.render(&mut l, &mut r);
+        }
+        let voices: Vec<u8> = rack
+            .voices
+            .iter()
+            .filter(|voice| voice.active)
+            .map(|voice| voice.pad)
+            .collect();
+        assert_eq!(voices, vec![1]);
+        // The fade is a ramp, not a step: consecutive samples stay close.
+        let samples: [Option<Arc<[StereoFrame]>>; PADS] =
+            core::array::from_fn(|_| Some(click(RATE as usize)));
+        let (mut rack, _) = rack_with(samples, params);
+        rack.note_on(36, 127);
+        rack.render(&mut l, &mut r);
+        let mut previous = l[127];
+        rack.note_on(37, 127);
+        let mut one = [0.0; 1];
+        let mut two = [0.0; 1];
+        for _ in 0..400 {
+            rack.render(&mut one, &mut two);
+            assert!(
+                (one[0] - previous).abs() < 0.6,
+                "step {previous} -> {}",
+                one[0]
+            );
+            previous = one[0];
+        }
+    }
+
+    #[test]
+    fn tune_changes_playback_length() {
+        let mut samples: [Option<Arc<[StereoFrame]>>; PADS] = Default::default();
+        samples[0] = Some(click(4_800));
+        let (mut rack, handle) = rack_with(samples.clone(), DrumRackParams::default());
+        rack.note_on(36, 127);
+        let (normal, _) = render_len(&mut rack, 20_000);
+        let mut up = DrumRackParams::default();
+        up.pads[0].tune_st = 12.0;
+        handle.set_params(up);
+        rack.note_on(36, 127);
+        let (octave_up, _) = render_len(&mut rack, 20_000);
+        assert!((normal as i64 - 4_800).abs() < 64, "{normal}");
+        assert!((octave_up as i64 - 2_400).abs() < 64, "{octave_up}");
+    }
+
+    #[test]
+    fn decay_shortens_a_long_sample_and_velocity_scales_level() {
+        let mut samples: [Option<Arc<[StereoFrame]>>; PADS] = Default::default();
+        samples[0] = Some(click(RATE as usize * 2));
+        let mut params = DrumRackParams::default();
+        params.pads[0].decay_s = 0.1;
+        let (mut rack, _) = rack_with(samples.clone(), params);
+        rack.note_on(36, 127);
+        let (decayed, loud) = render_len(&mut rack, RATE as usize * 3);
+        // -60 dB at 100 ms; the 1e-3 audibility floor is reached near 0.1 s.
+        assert!(decayed < RATE as usize / 8, "{decayed}");
+        rack.note_on(36, 64);
+        let (_, soft) = render_len(&mut rack, RATE as usize / 2);
+        assert!((soft / loud - 64.0 / 127.0).abs() < 0.02, "{soft} / {loud}");
+    }
+
+    #[test]
+    fn four_voices_per_pad_then_the_oldest_fades() {
+        let samples = core::array::from_fn(|_| Some(click(RATE as usize)));
+        let (mut rack, _) = rack_with(samples, DrumRackParams::default());
+        for _ in 0..6 {
+            rack.note_on(36, 100);
+            let mut l = [0.0; 400];
+            let mut r = [0.0; 400];
+            rack.render(&mut l, &mut r);
+        }
+        let live = rack
+            .voices
+            .iter()
+            .filter(|voice| voice.active && !voice.fading())
+            .count();
+        assert_eq!(live, VOICES_PER_PAD);
+    }
+
+    #[test]
+    fn muted_and_empty_pads_are_silent_and_cc7_scales() {
+        let mut samples: [Option<Arc<[StereoFrame]>>; PADS] = Default::default();
+        samples[0] = Some(click(4_000));
+        let mut params = DrumRackParams::default();
+        params.pads[0].muted = true;
+        let (mut rack, handle) = rack_with(samples, params);
+        rack.note_on(36, 127);
+        rack.note_on(37, 127);
+        assert_eq!(rack.active_voices(), 0);
+        handle.set_params(DrumRackParams::default());
+        rack.control_change(7, 0);
+        let mut l = [0.0; 4_000];
+        let mut r = [0.0; 4_000];
+        rack.render(&mut l, &mut r);
+        rack.note_on(36, 127);
+        rack.render(&mut l, &mut r);
+        assert!(l.iter().all(|sample| sample.abs() < 1.0e-3));
+    }
+
+    #[test]
+    fn pitch_bend_raises_every_pad() {
+        let mut samples: [Option<Arc<[StereoFrame]>>; PADS] = Default::default();
+        samples[0] = Some(click(4_800));
+        let (mut rack, _) = rack_with(samples, DrumRackParams::default());
+        rack.pitch_bend(16_383);
+        // Let the bend smoother settle.
+        let mut l = [0.0; 2_000];
+        let mut r = [0.0; 2_000];
+        rack.render(&mut l, &mut r);
+        rack.note_on(36, 127);
+        let (bent, _) = render_len(&mut rack, 20_000);
+        let expected = 4_800.0 / 2.0_f64.powf(2.0 / 12.0);
+        assert!(
+            (bent as f64 - expected).abs() < 64.0,
+            "{bent} vs {expected}"
+        );
+    }
+
+    #[test]
+    fn hermite_passes_through_samples() {
+        assert_eq!(hermite(0.0, 1.0, 2.0, 3.0, 0.0), 1.0);
+        assert!((hermite(0.0, 1.0, 2.0, 3.0, 0.5) - 1.5).abs() < 1.0e-6);
+    }
+}

@@ -551,16 +551,16 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     let title = format!("{} | Native Linux DAW", rusty_full_version());
+    // Rusty opens as the small loading window and grows into the main window
+    // (saved size or 1540 x 940) only when every startup stage is done.
     let native = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title(&title)
-            .with_inner_size([1540.0, 940.0])
-            .with_min_inner_size([980.0, 640.0]),
+        viewport: studio::RustyApp::boot_viewport(&title),
+        centered: true,
         ..Default::default()
     };
     eframe::run_native(
         &title,
         native,
-        Box::new(move |cc| Ok(Box::new(studio::Studio::new(cc, initial_project)))),
+        Box::new(move |cc| Ok(Box::new(studio::RustyApp::new(cc, initial_project)))),
     )
 }

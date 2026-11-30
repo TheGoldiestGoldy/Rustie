@@ -2,8 +2,9 @@
 //! Tests the engine callback body, not the implementation inside ALSA/JACK/CPAL.
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use daw_engine::{
-    EngineCommand, GraphBuilder, Instrument, Lnf1Instrument, Lnf1ParamId, Lnf1ParamStore,
-    Lnf1Params, NodeSpec, ScheduledCommand, Source, StereoFrame, create_engine,
+    DrumRackInstrument, DrumRackParams, DrumRackShared, EngineCommand, GraphBuilder, Instrument,
+    Lnf1Instrument, Lnf1ParamId, Lnf1ParamStore, Lnf1Params, NodeSpec, SamplerInstrument,
+    SamplerParams, SamplerShared, ScheduledCommand, Source, StereoFrame, create_engine,
 };
 
 #[global_allocator]
@@ -205,6 +206,63 @@ fn lnf1_render_and_atomic_parameter_snapshot_are_allocation_free() {
 }
 
 #[test]
+fn drum_rack_and_sampler_render_trigger_and_edit_without_allocations() {
+    let one_shot: std::sync::Arc<[StereoFrame]> = (0..9_600)
+        .map(|i| {
+            let v = (i as f32 * 0.05).sin() * 0.5;
+            StereoFrame { left: v, right: v }
+        })
+        .collect::<Vec<_>>()
+        .into();
+    let rack_handle = DrumRackShared::new(DrumRackParams::default());
+    let mut rack = DrumRackInstrument::new(
+        48_000,
+        std::array::from_fn(|_| Some(one_shot.clone())),
+        rack_handle.clone(),
+    );
+    let mut edited = DrumRackParams::default();
+    edited.pads[2].tune_st = 7.0;
+    edited.pads[4].choke = 1;
+    edited.pads[5].choke = 1;
+    let sampler_handle = SamplerShared::new(SamplerParams {
+        loop_on: true,
+        ..SamplerParams::default()
+    });
+    let mut sampler =
+        SamplerInstrument::new(48_000, Some(one_shot.clone()), sampler_handle.clone());
+    let filtered = SamplerParams {
+        cutoff_hz: 900.0,
+        resonance: 0.6,
+        ..SamplerParams::default()
+    };
+    let mut left = [0.0_f32; 1];
+    let mut right = [0.0_f32; 1];
+    assert_no_alloc(|| {
+        for step in 0..12_000_u32 {
+            if step % 500 == 0 {
+                let note = 36 + (step / 500 % 16) as u8;
+                rack.note_on(note, 110);
+                sampler.note_on(48 + (step / 500 % 24) as u8, 100);
+                sampler.note_off(48 + ((step / 500 + 20) % 24) as u8);
+            }
+            if step == 3_000 {
+                rack_handle.set_params(edited);
+                sampler_handle.set_params(filtered);
+                rack.pitch_bend(12_000);
+                sampler.pitch_bend(4_000);
+                sampler.control_change(64, 127);
+                rack.control_change(7, 90);
+            }
+            rack.render(&mut left, &mut right);
+            sampler.render(&mut left, &mut right);
+        }
+        sampler.all_notes_off();
+        rack.all_notes_off();
+    });
+    assert!(rack_handle.hits(0) > 0);
+}
+
+#[test]
 fn session_scene_queue_saturation_replacement_cancel_and_midi_without_ui_callbacks() {
     use daw_core::{Clip, ClipKind, MidiClip, MidiNote, MusicalTime, PPQ, TempoMap};
     use daw_engine::session::{SessionClock, SessionLaunch, SessionVoice, TrackLaunch};
@@ -221,6 +279,7 @@ fn session_scene_queue_saturation_replacement_cancel_and_midi_without_ui_callbac
             start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(PPQ / 4),
             scale_override: None,
+            groove: None,
             kind: ClipKind::Midi(MidiClip {
                 notes: vec![MidiNote {
                     pitch: 69,
@@ -229,6 +288,7 @@ fn session_scene_queue_saturation_replacement_cancel_and_midi_without_ui_callbac
                     velocity: 96,
                     muted: false,
                 }],
+                ..Default::default()
             }),
         };
         let voice = SessionVoice::new(clock.clone(), track, &clip, None);
@@ -317,6 +377,7 @@ fn session_audio_loop_reanchors_at_absolute_ticks_across_tempo_change() {
             fade_out_ms: 0,
         }),
         scale_override: None,
+        groove: None,
     };
     let mut node = NodeSpec::audio(
         10,
@@ -584,4 +645,240 @@ fn compressor_loop_wrap_and_automation_ramps_are_allocation_free() {
     let reduction = telemetry.node_gain_reduction.peak_of(1).unwrap();
     assert!(reduction > 1.0, "compressor meter published {reduction} dB");
     assert!(engine.project_frame() >= 1_000 && engine.project_frame() < 3_000);
+}
+
+#[test]
+fn native_devices_render_play_and_take_parameter_updates_without_allocating() {
+    use daw_engine::{NativeKind, NativeParamStore, build_native_instrument};
+    for kind in NativeKind::ALL {
+        let values = kind.default_values();
+        let store = NativeParamStore::new(&values);
+        // Construction decodes sample tables and may allocate; render may not.
+        let mut device = build_native_instrument(kind, 48_000, store.clone());
+        let mut changed = values.clone();
+        changed[0] = 1.0 - changed[0];
+        let mut left = [0.0_f32; 1];
+        let mut right = [0.0_f32; 1];
+        let mut peak = 0.0_f32;
+        assert_no_alloc(|| {
+            device.note_on(60, 110);
+            device.note_on(67, 90);
+            device.control_change(64, 127);
+            device.pitch_bend(10_000);
+            for frame in 0..9_600 {
+                if frame == 4_000 {
+                    store.set_values(&changed);
+                    device.note_off(60);
+                    device.program_change(1);
+                    device.control_change(64, 0);
+                }
+                device.render(&mut left, &mut right);
+                peak = peak.max(left[0].abs()).max(right[0].abs());
+            }
+            device.all_notes_off();
+        });
+        assert!(peak > 0.0001, "{kind:?} stayed silent");
+    }
+}
+
+#[test]
+fn sidechain_keyed_compressor_renders_and_meters_without_allocations() {
+    use daw_core::SidechainConfig;
+    use daw_core::model::{BuiltinEffect, BuiltinEffectKind};
+    use daw_engine::effects::EffectRack;
+
+    let mut builder = GraphBuilder::new(48_000);
+    let kick = NodeSpec::audio(
+        1,
+        Source::Tone {
+            frequency_hz: 50.0,
+            phase: 0.0,
+        },
+    );
+    let mut bass = NodeSpec::audio(
+        2,
+        Source::Tone {
+            frequency_hz: 110.0,
+            phase: 0.0,
+        },
+    );
+    let mut comp = BuiltinEffect::new(BuiltinEffectKind::Compressor);
+    comp.threshold_db = -30.0;
+    let mut key = SidechainConfig::new(1);
+    key.hpf_hz = 40.0;
+    comp.sidechain = Some(key);
+    bass.effects = EffectRack::prepare(&[comp], 48_000);
+    builder
+        .add_node(bass)
+        .add_node(kick)
+        .add_node(NodeSpec::returns(3))
+        .add_node(NodeSpec::master(9));
+    builder
+        .route(1, 3, 1.0)
+        .route(2, 9, 1.0)
+        .route(3, 9, 1.0)
+        .sidechain(1, 2)
+        .sidechain(3, 2);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller.immediate(EngineCommand::Play).unwrap();
+    controller
+        .schedule(ScheduledCommand {
+            at_engine_frame: 3_000,
+            command: EngineCommand::Seek { project_frame: 0 },
+        })
+        .unwrap();
+    let mut output = [0.0_f32; 256];
+    assert_no_alloc(|| {
+        for _ in 0..100 {
+            engine.process_interleaved(&mut output, 2);
+        }
+    });
+    let telemetry = controller.telemetry();
+    assert!(telemetry.node_gain_reduction.peak_of(2).unwrap() > 1.0);
+    assert!(telemetry.node_key_level.peak_of(2).unwrap() > 0.05);
+    assert_eq!(telemetry.node_key_level.peak_of(1), Some(0.0));
+}
+
+#[test]
+fn swung_session_midi_loops_without_allocating() {
+    use daw_core::{
+        Clip, ClipKind, GrooveGrid, GroovePlan, MidiClip, MidiNote, MusicalTime, PPQ, TempoMap,
+    };
+    use daw_engine::session::{SessionClock, SessionVoice};
+    use std::sync::Arc;
+
+    let rate = 48_000;
+    let map = TempoMap::default();
+    let clock = Arc::new(SessionClock::new(&map, rate).unwrap());
+    let notes = (0..8)
+        .map(|i| MidiNote {
+            pitch: 42 + (i % 2) as u8,
+            start: MusicalTime::from_ticks(i * PPQ / 4),
+            duration: MusicalTime::from_ticks(PPQ / 4),
+            velocity: 100,
+            muted: false,
+        })
+        .collect();
+    let clip = Clip {
+        id: 5,
+        start: MusicalTime::ZERO,
+        duration: MusicalTime::from_ticks(2 * PPQ),
+        kind: ClipKind::Midi(MidiClip::new(notes)),
+        scale_override: None,
+        groove: None,
+    };
+    // Swung times are computed here, before the render thread runs.
+    let plan = GroovePlan::swing(62.0, GrooveGrid::Sixteenth);
+    let mut node = NodeSpec::midi(5);
+    node.session = Some(SessionVoice::new_grooved(
+        clock,
+        0,
+        &clip,
+        Some(0),
+        plan.as_ref(),
+        &map,
+    ));
+    let mut builder = GraphBuilder::new(rate);
+    builder
+        .add_node(node)
+        .add_node(NodeSpec::master(99))
+        .route(5, 99, 1.0);
+    let (mut ui, mut engine) = create_engine(builder.build().unwrap());
+    ui.immediate(EngineCommand::Play).unwrap();
+    let mut block = vec![0.0; 2 * 512];
+    let mut heard = false;
+    // Several clip loops, crossing the wrap many times.
+    for _ in 0..600 {
+        assert_no_alloc(|| engine.process_interleaved(&mut block, 2));
+        heard |= block.iter().any(|x| x.abs() > 0.001);
+    }
+    assert!(heard);
+}
+
+#[test]
+fn controller_lanes_bend_and_mod_render_and_reset_without_allocating() {
+    use daw_core::{
+        Clip, ClipKind, ControllerTarget, MidiClip, MidiNote, MusicalTime, PPQ, TempoMap,
+    };
+    use daw_engine::live_plugin::LiveMidiMessage;
+    use daw_engine::session::{SessionClock, SessionVoice};
+    use std::sync::Arc;
+
+    let rate = 48_000;
+    let map = TempoMap::default();
+    let clock = Arc::new(SessionClock::new(&map, rate).unwrap());
+    let mut midi = MidiClip::new(vec![MidiNote {
+        pitch: 60,
+        start: MusicalTime::ZERO,
+        duration: MusicalTime::from_ticks(PPQ),
+        velocity: 100,
+        muted: false,
+    }]);
+    let bend = midi.controller_mut(ControllerTarget::PitchBend);
+    bend.set_point(0, 0.5, false);
+    bend.set_point(PPQ, 1.0, false);
+    midi.controller_mut(ControllerTarget::Cc(1))
+        .set_point(0, 1.0, false);
+    let clip = Clip {
+        id: 7,
+        start: MusicalTime::ZERO,
+        duration: MusicalTime::from_ticks(2 * PPQ),
+        kind: ClipKind::Midi(midi),
+        scale_override: None,
+        groove: None,
+    };
+    let tone: Arc<[StereoFrame]> = (0..48_000)
+        .map(|i| {
+            let v = (i as f32 * 0.03).sin() * 0.4;
+            StereoFrame { left: v, right: v }
+        })
+        .collect::<Vec<_>>()
+        .into();
+    let mut node = NodeSpec::midi(7);
+    node.source = Source::SoundFont {
+        instrument: Box::new(SamplerInstrument::new(
+            rate,
+            Some(tone),
+            SamplerShared::new(SamplerParams {
+                loop_on: true,
+                ..SamplerParams::default()
+            }),
+        )),
+    };
+    node.apply_pitch_bend_range(12);
+    node.session = Some(SessionVoice::new(clock, 0, &clip, Some(0)));
+    let mut builder = GraphBuilder::new(rate);
+    builder
+        .add_node(node)
+        .add_node(NodeSpec::midi(8))
+        .add_node(NodeSpec::master(99))
+        .route(7, 99, 1.0)
+        .route(8, 99, 1.0);
+    let (mut ui, mut engine) = create_engine(builder.build().unwrap());
+    ui.immediate(EngineCommand::Play).unwrap();
+    for (frame, message) in [
+        (64, LiveMidiMessage::PitchBend(12_000)),
+        (128, LiveMidiMessage::ControlChange(1, 90)),
+        (192, LiveMidiMessage::ChannelPressure(70)),
+        (256, LiveMidiMessage::ControlChange(64, 127)),
+    ] {
+        ui.schedule(ScheduledCommand {
+            at_engine_frame: frame,
+            command: EngineCommand::LiveMidi {
+                node: 8,
+                channel: 0,
+                message,
+            },
+        })
+        .unwrap();
+    }
+    ui.schedule(ScheduledCommand {
+        at_engine_frame: 40_000,
+        command: EngineCommand::Stop,
+    })
+    .unwrap();
+    let mut block = vec![0.0; 2 * 512];
+    for _ in 0..200 {
+        assert_no_alloc(|| engine.process_interleaved(&mut block, 2));
+    }
 }

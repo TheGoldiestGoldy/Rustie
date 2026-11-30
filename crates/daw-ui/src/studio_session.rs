@@ -75,6 +75,7 @@ impl Studio {
                 duration: MusicalTime::from_ticks(4 * self.bar_ticks()),
                 kind: ClipKind::Midi(MidiClip::default()),
                 scale_override: self.project.global_scale,
+                groove: None,
             },
         );
     }
@@ -122,6 +123,7 @@ impl Studio {
                 fade_out_ms: 0,
             }),
             scale_override: None,
+            groove: None,
         };
         if let Some(scene) = scene {
             self.insert_session_clip(track_id, scene, clip);
@@ -249,30 +251,31 @@ impl Studio {
 
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("LAUNCH GRID").font(eg_mono(9.0)).color(EG_ASH))
-                .on_hover_text("Launch clips on the selected grid with a 128-frame fade.");
+                .help("LAUNCH GRID", "Launched clips wait for the next grid step.");
             let layout = self.project.session.as_mut().unwrap();
             let before = layout.quantization;
             egui::ComboBox::from_id_salt("launch_grid").selected_text(format!("{:?}", before)).show_ui(ui, |ui| {
                 ui.selectable_value(&mut layout.quantization, LaunchGrid::Sixteenth, "Sixteenth");
                 ui.selectable_value(&mut layout.quantization, LaunchGrid::Quarter, "Quarter");
                 ui.selectable_value(&mut layout.quantization, LaunchGrid::Bar, "Bar");
-            }).response.on_hover_text("Session launch quantization");
+            }).response.help("LAUNCH GRID", "Launched clips wait for this step.");
             self.dirty |= before != layout.quantization;
-            if ui.add_enabled(layout.scenes.len() < MAX_SCENES, egui::Button::new("+ SCENE")).clicked() {
+            if ui.add_enabled(layout.scenes.len() < MAX_SCENES, egui::Button::new("+ SCENE"))
+                .help("ADD SCENE", "Add a row of clip slots.").clicked() {
                 let id = (1..=u64::MAX).find(|id| !layout.scenes.contains(id)).unwrap();
                 layout.scenes.push(id);
                 self.dirty = true;
             }
-            if ui.button("CANCEL QUEUED").on_hover_text("Keep currently playing clips and cancel pending launches").clicked() {
+            if ui.button("CANCEL QUEUED").help("CANCEL QUEUED", "Cancel launches that are still waiting.").clicked() {
                 let mut launch = SessionLaunch::new(1);
                 launch.tracks.fill(TrackLaunch::Cancel);
                 self.submit_session_launch(launch);
             }
-            if ui.button("STOP ALL").clicked() { stop_all = true; }
-            if ui.button("MIXER").clicked() { self.detail = Detail::Mixer; }
-            if ui.button("+ MIDI").clicked() { track_action = Some(TrackAction::AddMidi); }
-            if ui.button("+ AUDIO").clicked() { track_action = Some(TrackAction::AddAudio); }
-            if ui.button("+ GROUP").clicked() { track_action = Some(TrackAction::NewGroup(None)); }
+            if ui.button("STOP ALL").help("STOP ALL", "Stop every playing clip.").clicked() { stop_all = true; }
+            if ui.button("MIXER").help("MIXER", "Show the mixer in the lower panel.").clicked() { self.detail = Detail::Mixer; }
+            if ui.button("+ MIDI").help("ADD MIDI", "Add a MIDI instrument track.").clicked() { track_action = Some(TrackAction::AddMidi); }
+            if ui.button("+ AUDIO").help("ADD AUDIO", "Add an empty audio track.").clicked() { track_action = Some(TrackAction::AddAudio); }
+            if ui.button("+ GROUP").help("ADD GROUP", "Add an empty group bus.").clicked() { track_action = Some(TrackAction::NewGroup(None)); }
         });
         ui.add_space(4.0);
 
@@ -337,7 +340,8 @@ impl Studio {
                         else { name };
                     let header_response = ui.interact(
                         Rect::from_min_size(header.min, Vec2::new(track_w - 10.0, 26.0)),
-                        egui::Id::new(("session_track_header", track.id)), Sense::click());
+                        egui::Id::new(("session_track_header", track.id)), Sense::click())
+                        .help("TRACK", "Click selects. Right-click for track actions.");
                     if header_response.clicked() { self.selected_track = Some(track.id); }
                     let id = track.id;
                     let kind = track.kind;
@@ -359,14 +363,16 @@ impl Studio {
                     if ui.put(Rect::from_min_size(
                         header.min + Vec2::new(track_w - 69.0, 25.0), Vec2::new(24.0, 22.0)),
                         |ui: &mut egui::Ui| eg_key(ui, ("session-mute", track_id),
-                            Vec2::new(24.0, 22.0), "M", track.muted, EgKeyStyle::Toggle)).clicked() {
+                            Vec2::new(24.0, 22.0), "M", track.muted, EgKeyStyle::Toggle))
+                        .help("MUTE", "Silence this track.").clicked() {
                         track.muted = !track.muted;
                         changed_tracks.push(track.id);
                     }
                     if ui.put(Rect::from_min_size(
                         header.min + Vec2::new(track_w - 42.0, 25.0), Vec2::new(24.0, 22.0)),
                         |ui: &mut egui::Ui| eg_key(ui, ("session-solo", track_id),
-                            Vec2::new(24.0, 22.0), "S", track.solo, EgKeyStyle::Toggle)).clicked() {
+                            Vec2::new(24.0, 22.0), "S", track.solo, EgKeyStyle::Toggle))
+                        .help("SOLO", "Hear only soloed tracks.").clicked() {
                         track.solo = !track.solo;
                         changed_tracks.push(track.id);
                     }
@@ -374,7 +380,9 @@ impl Studio {
                         header.min + Vec2::new(12.0, 53.0),
                         Vec2::new(track_w - 65.0, 19.0)),
                         egui::Slider::new(&mut track.volume, 0.0..=1.5)
-                            .show_value(false).trailing_fill(true)).changed() {
+                            .show_value(false).trailing_fill(true))
+                        .help("VOLUME", format!("Track level, now {:.0}%. 100% is unity gain.", track.volume * 100.0))
+                        .changed() {
                         changed_tracks.push(track.id);
                     }
                     if ui.put(Rect::from_min_size(
@@ -382,7 +390,7 @@ impl Studio {
                         Vec2::new(29.0, 19.0)),
                         |ui: &mut egui::Ui| eg_key(ui, ("session-stop", track_id),
                             Vec2::new(29.0, 19.0), "■", false, EgKeyStyle::Primary))
-                        .on_hover_text("Stop this track").clicked() {
+                        .help("STOP TRACK", "Stop the clip playing on this track.").clicked() {
                         stop_track = Some(track.id);
                     }
                     if track.kind == TrackKind::Audio {
@@ -420,7 +428,7 @@ impl Studio {
                         Vec2::new(91.0, 27.0)),
                         |ui: &mut egui::Ui| eg_key(ui, ("scene-launch", scene_id),
                             Vec2::new(91.0, 27.0), "LAUNCH", false, EgKeyStyle::Toggle))
-                        .on_hover_text("Launch all clips on this row")
+                        .help("LAUNCH SCENE", "Launch every clip in this row together.")
                         .clicked() { launch_scene = Some(scene_id); }
 
                     for (track_idx, track) in self.project.tracks.iter().enumerate() {
@@ -430,6 +438,7 @@ impl Studio {
                         let lane_response = ui.interact(slot,
                             egui::Id::new(("session_lane", scene, track.id)), Sense::click());
                         let id = track.id;
+                        help_at(ui, slot, "CLIP SLOT", "A slot for one clip. Right-click for track actions.");
                         lane_response.context_menu(|ui| track_context_menu(
                             ui, id, track.kind, track.group_id, &groups, &mut track_action));
                         if !matches!(track.kind, TrackKind::Midi | TrackKind::Audio) {
@@ -485,7 +494,8 @@ impl Studio {
                                     2.0, EG_EMBER);
                             }
                             let clip_response = ui.interact(slot,
-                                egui::Id::new(("session_select", clip.id)), Sense::click());
+                                egui::Id::new(("session_select", clip.id)), Sense::click())
+                                .help("CLIP", format!("{}. Click to edit, right-click for actions.", status));
                             if clip_response.clicked() {
                                 select = Some((track.id, clip.id));
                             }
@@ -498,7 +508,7 @@ impl Studio {
                                 slot.top() + 18.0), Vec2::new(32.0, 30.0)),
                                 |ui: &mut egui::Ui| eg_key(ui, ("clip-launch", clip.id),
                                     Vec2::new(32.0, 30.0), "▶", is_active, EgKeyStyle::Primary))
-                                .on_hover_text("Launch this clip in the live engine")
+                                .help("LAUNCH CLIP", "Start this clip on the next launch-grid step.")
                                 .clicked() {
                                 launch_clip = Some((track.id, clip.id));
                             }
@@ -514,7 +524,10 @@ impl Studio {
                                 if ui.put(Rect::from_min_size(
                                     Pos2::new(slot.left() + 9.0, slot.top() + 12.0),
                                     Vec2::new(slot.width() - 18.0, 30.0)),
-                                    egui::Button::new(title).small()).clicked() {
+                                    egui::Button::new(title).small())
+                                    .help(if track.kind == TrackKind::Midi { "NEW CLIP" } else { "IMPORT" },
+                                        if track.kind == TrackKind::Midi { "Make an empty MIDI clip in this slot." }
+                                        else { "Import an audio file into this slot." }).clicked() {
                                     if track.kind == TrackKind::Midi {
                                         append_midi = Some((track.id, scene_id));
                                     } else {

@@ -48,10 +48,25 @@ impl Studio {
         if self.soundfont_ready {
             return;
         }
-        self.soundfont_ready = true;
+        let banks = Self::find_soundfont_banks();
+        self.install_soundfont_banks(banks);
+    }
+
+    /// Walk the SoundFont search roots. Pure file-system work, so the loading
+    /// window runs it on a worker thread.
+    fn find_soundfont_banks() -> Vec<PathBuf> {
+        let mut banks = Vec::new();
         for root in Self::soundfont_search_roots() {
-            discover_soundfont_files(&root, &mut self.soundfont_banks);
+            discover_soundfont_files(&root, &mut banks);
         }
+        banks.sort();
+        banks.dedup();
+        banks
+    }
+
+    fn install_soundfont_banks(&mut self, banks: Vec<PathBuf>) {
+        self.soundfont_ready = true;
+        self.soundfont_banks.extend(banks);
         self.soundfont_banks.sort();
         self.soundfont_banks.dedup();
         if self.soundfont_banks.is_empty() {
@@ -135,6 +150,7 @@ impl Studio {
         }
     }
 
+    #[cfg(test)]
     fn track_instrument(&self, track: &Track) -> Option<(SoundFontBank, InstrumentPreset)> {
         let instrument = track.instrument.as_ref()?;
         let bank = self.soundfonts.get(&instrument.bank)?.clone();
@@ -260,9 +276,13 @@ impl Studio {
     }
 
     fn start_audition_note(&mut self, note: u8) -> Option<(u32, u8)> {
+        self.start_audition_note_velocity(note, 100)
+    }
+
+    fn start_audition_note_velocity(&mut self, note: u8, velocity: u8) -> Option<(u32, u8)> {
         let node = self.midi_selected_node()?;
         self.start_monitor_driver();
-        self.midi_send(node, 0, LiveMidiMessage::NoteOn(note, 100))
+        self.midi_send(node, 0, LiveMidiMessage::NoteOn(note, velocity))
             .then_some((node, note))
     }
 
@@ -433,11 +453,11 @@ impl Studio {
     fn draw_mini_keyboard(&mut self, ui: &mut egui::Ui) {
         ui.label(egui::RichText::new("MINI KEYBOARD").size(10.0).color(STUDIO_DIM));
         ui.horizontal(|ui| {
-            if ui.small_button("Octave -").on_hover_text("Shift the keyboard down one octave").clicked() {
+            if ui.small_button("Octave -").help("OCTAVE DOWN", "Move the computer keyboard down one octave.").clicked() {
                 self.keyboard_octave = (self.keyboard_octave - 1).clamp(-2, 3);
             }
             ui.label(format!("C{}", 4 + self.keyboard_octave));
-            if ui.small_button("Octave +").on_hover_text("Shift the keyboard up one octave").clicked() {
+            if ui.small_button("Octave +").help("OCTAVE UP", "Move the computer keyboard up one octave.").clicked() {
                 self.keyboard_octave = (self.keyboard_octave + 1).clamp(-2, 3);
             }
             ui.weak("Hold a key to play. Computer keys: Z X C V B N M , . / (white) · A D G H J L ; (black) · [ ] octave.");
@@ -520,7 +540,8 @@ impl Studio {
     }
 
     fn computer_keyboard(&mut self, ctx: &egui::Context) {
-        let rack_visible = self.show_devices && self.device_tab == DeviceTab::Instrument;
+        let rack_visible = self.show_devices
+            && matches!(self.device_tab, DeviceTab::Instrument | DeviceTab::Native);
         let active = rack_visible && !ctx.wants_keyboard_input() && ctx.input(|input| {
             input.focused && !input.modifiers.any()
         });
@@ -623,7 +644,7 @@ impl Studio {
         if self.soundfont_banks.is_empty() {
             ui.colored_label(SUNSET, "No SoundFont bank installed.");
             ui.weak("Drop a .sf2 into assets/soundfonts/ (see its README) and rescan.");
-            if ui.button("Rescan SoundFonts").clicked() {
+            if ui.button("Rescan SoundFonts").help("RESCAN", "Look again for SoundFont banks.").clicked() {
                 *rescan = true;
             }
             return;
@@ -643,7 +664,7 @@ impl Studio {
             if presets.is_empty() {
                 continue;
             }
-            egui::CollapsingHeader::new(category.label())
+            let shown = egui::CollapsingHeader::new(category.label())
                 .id_salt(("sf_category", category as usize))
                 .default_open(category == InstrumentCategory::PianosKeys)
                 .show(ui, |ui| {
@@ -656,7 +677,7 @@ impl Studio {
                         let button = ui
                             .add(egui::Button::new(egui::RichText::new(label).size(11.5))
                                 .sense(Sense::click_and_drag()))
-                            .on_hover_text(format!(
+                            .help(preset.name, format!(
                                 "Assign {} (GM program {}) to a MIDI track. Drag onto a MIDI track, or onto empty space for a new one.",
                                 preset.name, preset.program
                             ));
@@ -666,6 +687,7 @@ impl Studio {
                         }
                     }
                 });
+            shown.header_response.help("INSTRUMENTS", format!("{}. Click to open or close the list.", category.label()));
         }
     }
 }

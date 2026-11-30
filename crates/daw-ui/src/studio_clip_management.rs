@@ -33,24 +33,24 @@ fn clip_context_menu(ui: &mut egui::Ui, target: ClipMenuTarget,
     track_context_menu(ui, track, kind, parent, groups, track_action);
     ui.separator();
     ui.label(egui::RichText::new("CLIP ACTIONS").size(10.0).color(STUDIO_DIM));
-    if ui.button("Copy clip").on_hover_text(
-        "Copy this clip to the clipboard. Paste at the playhead with Ctrl+V").clicked() {
+    if ui.button("Copy clip").help("COPY CLIP", 
+        "Copy this clip. Ctrl+V pastes it at the playhead.").clicked() {
         *clip_action = Some(ClipAction::Copy { track, clip });
         ui.close();
     }
-    if ui.button("Duplicate clip").on_hover_text(
-        "Add a copy after the original clip; source media stays untouched").clicked() {
+    if ui.button("Duplicate clip").help("DUPLICATE CLIP", 
+        "Place a copy right after this clip.").clicked() {
         *clip_action = Some(ClipAction::Duplicate { track, clip });
         ui.close();
     }
     if ui.add_enabled(can_split, egui::Button::new("Split clip at playhead"))
-        .on_hover_text("Cut into two clips here without modifying the audio source")
+        .help("SPLIT", "Cut into two clips here without modifying the audio source")
         .clicked() {
         *clip_action = Some(ClipAction::SplitAtPlayhead { track, clip });
         ui.close();
     }
-    if ui.button("Delete clip…").on_hover_text(
-        "Remove this clip after confirmation. Its original audio file is not deleted")
+    if ui.button("Delete clip…").help("DELETE CLIP", 
+        "Remove this clip. The audio file stays on disk.")
         .clicked() {
         *clip_action = Some(ClipAction::Delete { track, clip });
         ui.close();
@@ -165,6 +165,21 @@ fn trim_midi_left(notes: &[MidiNote], delta_ticks: i64) -> Vec<MidiNote> {
     kept
 }
 
+/// Crops MIDI notes to a clip of `clip_ticks`: notes starting at or after
+/// the end are dropped and notes crossing it are shortened to end there.
+fn trim_midi_right(notes: &[MidiNote], clip_ticks: i64) -> Vec<MidiNote> {
+    notes
+        .iter()
+        .filter(|note| note.start.ticks() < clip_ticks)
+        .map(|note| {
+            let mut kept = *note;
+            let end = note.start.ticks().saturating_add(note.duration.ticks()).min(clip_ticks);
+            kept.duration = MusicalTime::from_ticks(end.saturating_sub(note.start.ticks()).max(1));
+            kept
+        })
+        .collect()
+}
+
 /// Split note data at a relative clip tick. Crossing notes are divided; no
 /// note extends outside its resulting clip's timeline.
 fn split_midi_notes(notes: &[MidiNote], at_tick: i64) -> (Vec<MidiNote>, Vec<MidiNote>) {
@@ -277,6 +292,9 @@ fn split_clip_in_project(
             let (a, b) = split_midi_notes(&left.notes, plan.left_ticks);
             left.notes = a;
             second.notes = b;
+            let at = plan.left_ticks;
+            second.controllers = left.controllers.iter().map(|lane| lane.crop(at, None)).collect();
+            left.controllers = left.controllers.iter().map(|lane| lane.crop(0, Some(at))).collect();
         }
         _ => return false,
     }
@@ -351,9 +369,15 @@ impl Studio {
                         }),
                         ClipKind::Midi(_) => i64::MAX,
                     };
-                    clip.duration = MusicalTime::from_ticks(clamped_right_duration(
-                        tick_delta, duration, max_ticks,
-                    ));
+                    let new_duration = clamped_right_duration(tick_delta, duration, max_ticks);
+                    clip.duration = MusicalTime::from_ticks(new_duration);
+                    // Like a left trim or a split, a right trim removes the cut
+                    // notes, so nothing is left behind past the new end.
+                    if let ClipKind::Midi(midi) = &mut clip.kind {
+                        midi.notes = trim_midi_right(&midi.notes, new_duration);
+                        midi.controllers = midi.controllers.iter()
+                            .map(|lane| lane.crop(0, Some(new_duration))).collect();
+                    }
                 }
                 ClipTrimEdge::Left => {
                     let mut applied = clamped_left_trim(tick_delta, start, duration);
@@ -420,6 +444,8 @@ impl Studio {
                                 if applied == 0 { return; }
                             }
                             midi.notes = trim_midi_left(&midi.notes, applied);
+                            midi.controllers = midi.controllers.iter()
+                                .map(|lane| lane.crop(applied, None)).collect();
                         }
                     }
                     clip.start = MusicalTime::from_ticks(start + applied);
@@ -860,6 +886,7 @@ mod clip_edit_tests {
                 warped: false,
             }),
             scale_override: None,
+            groove: None,
         });
         studio.project.tracks.push(audio);
         studio.next_id = studio.project.next_object_id().unwrap();
@@ -1016,6 +1043,7 @@ mod clip_edit_tests {
                     gain: 1.0, fade_in_ms: 0, fade_out_ms: 0,
                 }),
                 scale_override: None,
+                groove: None,
             });
             project.tracks.push(track);
             let before = project.clone();
@@ -1107,6 +1135,16 @@ mod clip_edit_tests {
         let crossing = trim_midi_left(&[note(240, 480)], 300);
         assert_eq!(crossing[0].start.ticks(), 0);
         assert_eq!(crossing[0].duration.ticks(), 420);
+    }
+
+    #[test]
+    fn midi_right_trim_drops_cut_notes_and_shortens_crossing_ones() {
+        let notes = [note(0, 480), note(720, 480), note(960, 480), note(1500, 10)];
+        let trimmed = trim_midi_right(&notes, 960);
+        assert_eq!(trimmed.len(), 2, "notes at or past the new end are gone");
+        assert_eq!(trimmed[0].duration.ticks(), 480);
+        assert_eq!(trimmed[1].start.ticks(), 720);
+        assert_eq!(trimmed[1].duration.ticks(), 240, "crossing note ends at the edge");
     }
 
     #[test]

@@ -8,22 +8,22 @@ impl Studio {
             ui.separator();
             ui.label(egui::RichText::new(
                 audio.source.file_name().unwrap_or_default().to_string_lossy()
-            ).size(11.0).color(STUDIO_DIM)).on_hover_text(audio.source.display().to_string());
+            ).size(11.0).color(STUDIO_DIM)).help("SOURCE FILE", audio.source.display().to_string());
         });
         let bpm = self.project.tempo_map.tempo_at(MusicalTime::ZERO)
             .map_or(120.0, |t| t.bpm());
         ui.horizontal(|ui| {
             let mut start_beats = clip.start.ticks() as f64 / PPQ as f64;
             let mut duration_beats = clip.duration.ticks() as f64 / PPQ as f64;
-            ui.label("Start").on_hover_text("Position of this clip in the arrangement, measured in quarter-note beats");
+            ui.label("Start").help("START", "Where the clip starts, in beats.");
             let moved = ui.add_enabled(self.view == View::Arrangement, egui::DragValue::new(&mut start_beats)
                 .speed(0.25).range(0.0..=10000.0).suffix(" beats"))
-                .on_hover_text("Move the clip without changing its audio data").changed();
+                .help("START", "Move the clip. The audio itself is not changed.").changed();
             ui.separator();
-            ui.label("Length").on_hover_text("Non-destructively shorten the audible length of the clip");
+            ui.label("Length").help("LENGTH", "How long the clip plays. The source file is not changed.");
             let trimmed = ui.add(egui::DragValue::new(&mut duration_beats)
                 .speed(0.25).range(0.01..=10000.0).suffix(" beats"))
-                .on_hover_text("Trim end of audio without modifying the source WAV").changed();
+                .help("LENGTH", "How long the clip plays. The file is not changed.").changed();
             if moved || trimmed {
                 let start_ticks = (start_beats * PPQ as f64).round().max(0.0) as i64;
                 let length_ticks = (duration_beats * PPQ as f64).round().max(1.0) as i64;
@@ -42,11 +42,11 @@ impl Studio {
             let mut trim_in_beats = audio.source_offset_frames as f64
                 / self.sample_rate.max(1) as f64 * bpm / 60.0;
             let before = trim_in_beats;
-            ui.label("Trim in").on_hover_text(
-                "Hide audio from the start of the source without rewriting the WAV. The right edge stays fixed.");
+            ui.label("Trim in").help("TRIM IN", 
+                "Skip audio at the start. The file is not changed.");
             let changed = ui.add(egui::DragValue::new(&mut trim_in_beats)
                 .speed(0.05).range(0.0..=10_000.0).suffix(" beats"))
-                .on_hover_text("Non-destructive source-in point; uses an exact frame offset")
+                .help("TRIM IN", "Skip audio at the start. The file is not changed.")
                 .changed();
             if changed {
                 let old_ticks = (before * PPQ as f64).round() as i64;
@@ -59,26 +59,26 @@ impl Studio {
                 audio.source_offset_frames,
                 audio.source_offset_frames as f64 / self.sample_rate.max(1) as f64
             )).size(10.0).color(STUDIO_DIM))
-                .on_hover_text("Exact decoded-source frame used by the first audible sample of this clip");
+                .help("SOURCE FRAME", "Exact source frame of the clip's first sample.");
         });
         ui.horizontal_wrapped(|ui| {
             let mut gain_percent = (audio.gain * 100.0).round().clamp(0.0, 200.0) as i32;
             let mut fade_in_ms = audio.fade_in_ms;
             let mut fade_out_ms = audio.fade_out_ms;
-            ui.label("Clip gain").on_hover_text("Non-destructive gain applied only to this audio clip");
+            ui.label("Clip gain").help("CLIP GAIN", "Level of this clip only. 100% is the original level.");
             let gain_changed = ui.add(egui::DragValue::new(&mut gain_percent)
                 .range(0..=200).speed(0.5).suffix("%"))
-                .on_hover_text("Change clip gain; 100% is original volume").changed();
+                .help("CLIP GAIN", "Level of this clip only. 100% is the original level.").changed();
             ui.separator();
-            ui.label("Fade in").on_hover_text("Smoothly ramp up this clip at its beginning");
+            ui.label("Fade in").help("FADE IN", "Ramp the clip in at its start.");
             let fade_in_changed = ui.add(egui::DragValue::new(&mut fade_in_ms)
                 .range(0..=20_000).speed(10.0).suffix(" ms"))
-                .on_hover_text("Linear fade-in duration in milliseconds").changed();
+                .help("FADE IN", "Length of the fade-in, in milliseconds.").changed();
             ui.separator();
-            ui.label("Fade out").on_hover_text("Smoothly ramp down before the clip ends");
+            ui.label("Fade out").help("FADE OUT", "Ramp the clip out before it ends.");
             let fade_out_changed = ui.add(egui::DragValue::new(&mut fade_out_ms)
                 .range(0..=20_000).speed(10.0).suffix(" ms"))
-                .on_hover_text("Linear fade-out duration in milliseconds").changed();
+                .help("FADE OUT", "Length of the fade-out, in milliseconds.").changed();
             if (gain_changed || fade_in_changed || fade_out_changed)
                 && let Some(target) = self.project.track_mut(track_id)
                     .and_then(|t| t.all_clips_mut().find(|c|c.id == clip.id))
@@ -122,7 +122,7 @@ impl Studio {
                     zoom_result = Some((new_zoom, zoom_anchor_offset(audio_zoom, new_zoom, 0.0,
                         scroll_x, anchor_view_x)));
                 }
-                response.on_hover_text("Real decoded waveform amplitude. Source file is not modified by clip editing. Ctrl+scroll zooms.");
+                response.help("WAVEFORM", "The clip's audio. Ctrl+scroll zooms.");
                 let painter = ui.painter_at(rect);
                 painter.rect_filled(rect, 6.0, INK_0);
                 painter.line_segment([

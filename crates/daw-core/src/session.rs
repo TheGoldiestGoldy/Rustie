@@ -131,6 +131,7 @@ mod tests {
             duration: MusicalTime::from_ticks(2 * PPQ),
             kind: ClipKind::Midi(MidiClip::default()),
             scale_override: None,
+            groove: None,
         });
         project.tracks.push(track);
         project.tracks.push(Track::new(8, "Bus", TrackKind::Group));

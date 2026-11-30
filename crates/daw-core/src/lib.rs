@@ -3,25 +3,45 @@
 #![forbid(unsafe_code)]
 
 pub mod commands;
+pub mod controllers;
+pub mod drum_rack;
+pub mod groove;
 pub mod instruments;
+pub mod midi_file;
 pub mod model;
 pub mod plugin_state;
+pub mod sampler;
 pub mod scales;
 pub mod session;
 pub mod time;
 
 pub use commands::{Command, CommandError, RenameProject, UndoStack};
+pub use controllers::{
+    COMMON_CONTROLLERS, CONTROLLER_RESOLUTION_TICKS, ControllerEvent, ControllerLane,
+    ControllerPoint, ControllerTarget, DEFAULT_PITCH_BEND_RANGE, clip_controller_events,
+    pitch_bend_range_rpn,
+};
+pub use drum_rack::{
+    DRUM_FIRST_NOTE, DRUM_PADS, DRUM_RACK_BANK, DrumPad, DrumRackState, SAMPLER_BANK, SampleRef,
+};
+pub use groove::{
+    ClipGroove, GrooveGrid, GroovePlan, GrooveSettings, GrooveTemplate, GroovedNote, commit_groove,
+    groove_clip_notes,
+};
 pub use instruments::{
-    BuiltinInstrument, DEFAULT_PRESET, InstrumentCategory, InstrumentPreset, PRESETS,
+    BuiltinInstrument, DEFAULT_PRESET, EPN1_BANK, FM1_BANK, InstrumentCategory, InstrumentPreset,
+    LNF1_BANK, NATIVE_DEVICES, NativeDeviceInfo, PNO1_BANK, PRESETS, SYN1_BANK, native_device,
     resolve_preset,
 };
+pub use midi_file::{ExportMidiTrack, ImportedMidi, ImportedMidiTrack, export_midi, import_midi};
 pub use model::{
     ArrangementLoop, AudioClip, AutomationLane, AutomationPoint, AutomationTarget, BuiltinEffect,
     BuiltinEffectKind, ClapLiveInsert, Clip, ClipKind, MidiClip, MidiNote, Project,
-    RecordInputChannels, Track, TrackKind,
+    RecordInputChannels, SidechainConfig, Track, TrackKind,
 };
 pub use plugin_state::{
     FORMAT_CLAP, FORMAT_VST3, MAX_PLUGIN_STATE_BYTES, PLUGIN_STATE_VERSION, PluginStateBlob,
 };
+pub use sampler::SamplerState;
 pub use scales::{PitchClass, ScaleDefinition, ScaleMode};
 pub use time::{MusicalTime, PPQ, Tempo, TempoMap, TimeError, TimeSignature};

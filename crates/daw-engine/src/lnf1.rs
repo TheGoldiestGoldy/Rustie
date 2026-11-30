@@ -17,7 +17,7 @@ pub const PARAM_COUNT: usize = 20;
 pub const MAX_VOICES: usize = 32;
 /// Persisted `BuiltinInstrument::bank` marker for Rusty's native LNF-1 source.
 /// It is not a file path and never triggers SoundFont discovery.
-pub const LNF1_INSTRUMENT_BANK: &str = "lnf-1";
+pub const LNF1_INSTRUMENT_BANK: &str = daw_core::LNF1_BANK;
 
 /// Stable IDs intentionally match the documented LNF import names.
 #[repr(u8)]

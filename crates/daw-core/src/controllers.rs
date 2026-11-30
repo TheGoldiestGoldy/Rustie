@@ -1,0 +1,586 @@
+//! MIDI controller lanes stored inside a MIDI clip: CC, pitch bend and
+//! channel pressure. Values are normalized 0..=1 (pitch bend 0.5 = centre) so
+//! the editor and file import share one representation; playback converts
+//! them to 7- or 14-bit MIDI data. Controller data is never swung by the
+//! groove: only notes move.
+
+use serde::{Deserialize, Serialize};
+
+use crate::time::{MusicalTime, PPQ};
+
+/// What a controller lane drives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ControllerTarget {
+    /// MIDI control change 0..=127.
+    Cc(u8),
+    /// 14-bit pitch wheel, 0.5 = centre.
+    PitchBend,
+    /// Channel aftertouch.
+    ChannelPressure,
+}
+
+/// Interval used to sample linear ramps for playback (1/128 note). An event
+/// is only emitted when the 7- or 14-bit value actually changes.
+pub const CONTROLLER_RESOLUTION_TICKS: i64 = PPQ / 32;
+
+pub const CC_MOD_WHEEL: u8 = 1;
+pub const CC_VOLUME: u8 = 7;
+pub const CC_PAN: u8 = 10;
+pub const CC_EXPRESSION: u8 = 11;
+pub const CC_SUSTAIN: u8 = 64;
+
+impl ControllerTarget {
+    /// Long label for the lane selector.
+    pub fn label(self) -> String {
+        match self {
+            Self::PitchBend => "PITCH BEND".into(),
+            Self::ChannelPressure => "AFTERTOUCH".into(),
+            Self::Cc(CC_MOD_WHEEL) => "MOD WHEEL CC1".into(),
+            Self::Cc(CC_VOLUME) => "VOLUME CC7".into(),
+            Self::Cc(CC_PAN) => "PAN CC10".into(),
+            Self::Cc(CC_EXPRESSION) => "EXPRESSION CC11".into(),
+            Self::Cc(CC_SUSTAIN) => "SUSTAIN CC64".into(),
+            Self::Cc(n) => format!("CC{n}"),
+        }
+    }
+
+    /// Largest raw MIDI value: 16383 for pitch bend, 127 otherwise.
+    pub fn max_raw(self) -> u16 {
+        match self {
+            Self::PitchBend => 16_383,
+            _ => 127,
+        }
+    }
+
+    /// Normalized value -> raw MIDI data.
+    pub fn to_raw(self, value: f32) -> u16 {
+        let value = if value.is_finite() {
+            value.clamp(0.0, 1.0)
+        } else {
+            self.default_value()
+        };
+        match self {
+            // Exact centre maps to 8192 so a flat lane never detunes.
+            Self::PitchBend => {
+                if (value - 0.5).abs() < 1.0e-6 {
+                    8192
+                } else if value < 0.5 {
+                    (value / 0.5 * 8192.0).round() as u16
+                } else {
+                    (8192.0 + (value - 0.5) / 0.5 * 8191.0)
+                        .round()
+                        .min(16_383.0) as u16
+                }
+            }
+            _ => (value * 127.0).round() as u16,
+        }
+    }
+
+    /// Raw MIDI data -> normalized value; inverse of [`Self::to_raw`].
+    pub fn from_raw(self, raw: u16) -> f32 {
+        match self {
+            Self::PitchBend => {
+                let raw = raw.min(16_383);
+                if raw >= 8192 {
+                    0.5 + f32::from(raw - 8192) / 8191.0 * 0.5
+                } else {
+                    f32::from(raw) / 8192.0 * 0.5
+                }
+            }
+            _ => f32::from(raw.min(127)) / 127.0,
+        }
+    }
+
+    /// Resting value used before a lane's first point and to reset an
+    /// instrument after a clip that moved this controller ends.
+    pub fn default_value(self) -> f32 {
+        match self {
+            Self::PitchBend => 0.5,
+            Self::Cc(CC_VOLUME) => 100.0 / 127.0,
+            Self::Cc(CC_PAN) => 64.0 / 127.0,
+            Self::Cc(CC_EXPRESSION) => 1.0,
+            _ => 0.0,
+        }
+    }
+
+    /// Controllers an instrument must be returned to rest after a clip that
+    /// moved them, so a bent note or a held pedal never leaks into the next.
+    pub fn resets_after_clip(self) -> bool {
+        matches!(
+            self,
+            Self::PitchBend
+                | Self::ChannelPressure
+                | Self::Cc(CC_MOD_WHEEL)
+                | Self::Cc(CC_SUSTAIN)
+                | Self::Cc(CC_EXPRESSION)
+        )
+    }
+
+    /// Value as the editor shows it: bend in -8192..+8191, others 0..127.
+    pub fn display(self, value: f32) -> String {
+        match self {
+            Self::PitchBend => format!("{:+}", i32::from(self.to_raw(value)) - 8192),
+            Self::Cc(CC_SUSTAIN) => {
+                if self.to_raw(value) >= 64 {
+                    "ON".into()
+                } else {
+                    "OFF".into()
+                }
+            }
+            _ => format!("{}", self.to_raw(value)),
+        }
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// One breakpoint. Time is relative to the clip start.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ControllerPoint {
+    pub time: MusicalTime,
+    pub value: f32,
+    /// Hold this value until the next point instead of ramping to it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub step: bool,
+}
+
+/// A breakpoint curve for one controller. Before the first point the first
+/// value holds; after the last point the last value holds.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ControllerLane {
+    pub target: ControllerTarget,
+    #[serde(default)]
+    pub points: Vec<ControllerPoint>,
+}
+
+/// One densified controller message, relative to the clip start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ControllerEvent {
+    pub tick: i64,
+    pub target: ControllerTarget,
+    pub raw: u16,
+}
+
+impl ControllerLane {
+    pub fn new(target: ControllerTarget) -> Self {
+        Self {
+            target,
+            points: Vec::new(),
+        }
+    }
+
+    fn clean(value: f32) -> f32 {
+        if value.is_finite() {
+            value.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Insert or replace the point at `tick`. Returns its index.
+    pub fn set_point(&mut self, tick: i64, value: f32, step: bool) -> usize {
+        let tick = tick.max(0);
+        let point = ControllerPoint {
+            time: MusicalTime::from_ticks(tick),
+            value: Self::clean(value),
+            step,
+        };
+        match self.points.binary_search_by_key(&tick, |p| p.time.ticks()) {
+            Ok(index) => {
+                self.points[index] = point;
+                index
+            }
+            Err(index) => {
+                self.points.insert(index, point);
+                index
+            }
+        }
+    }
+
+    /// Keep points sorted and unique in time after a drag.
+    pub fn sort(&mut self) {
+        self.points.sort_by_key(|p| p.time.ticks());
+        self.points.dedup_by_key(|p| p.time.ticks());
+    }
+
+    /// Remove every point with `from <= tick <= to`.
+    pub fn remove_range(&mut self, from: i64, to: i64) {
+        let (lo, hi) = (from.min(to), from.max(to));
+        self.points
+            .retain(|p| p.time.ticks() < lo || p.time.ticks() > hi);
+    }
+
+    /// Line tool: replace everything between the two ends with a straight ramp.
+    pub fn draw_line(&mut self, a: (i64, f32), b: (i64, f32)) {
+        let (start, end) = if a.0 <= b.0 { (a, b) } else { (b, a) };
+        self.remove_range(start.0, end.0);
+        self.set_point(start.0, start.1, false);
+        self.set_point(end.0, end.1, false);
+    }
+
+    /// Pencil: paint a value over `from..=to`, replacing what was there with
+    /// points every `grid` ticks so a sweep leaves a clean staircase-free curve.
+    pub fn paint(&mut self, from: (i64, f32), to: (i64, f32), grid: i64) {
+        let grid = grid.max(1);
+        let (start, end) = if from.0 <= to.0 {
+            (from, to)
+        } else {
+            (to, from)
+        };
+        let first = start.0.max(0).div_euclid(grid) * grid;
+        let last = end.0.max(0).div_euclid(grid) * grid;
+        self.remove_range(first, last);
+        let span = (end.0 - start.0).max(1) as f32;
+        let mut tick = first;
+        while tick <= last {
+            let f = ((tick - start.0) as f32 / span).clamp(0.0, 1.0);
+            let value = if start.0 == end.0 {
+                end.1
+            } else {
+                start.1 + (end.1 - start.1) * f
+            };
+            self.set_point(tick, value, false);
+            tick += grid;
+        }
+    }
+
+    /// The part of this lane between clip ticks `from` and `to` (`None` =
+    /// open end), moved so `from` becomes tick 0. Edge values are kept by
+    /// adding a point where the curve is cut. A negative `from` (a clip
+    /// extended to the left) only shifts the points later.
+    pub fn crop(&self, from: i64, to: Option<i64>) -> Self {
+        let mut lane = Self {
+            target: self.target,
+            points: Vec::new(),
+        };
+        if self.points.is_empty() {
+            return lane;
+        }
+        let from_cut = from.max(0);
+        if let Some(to) = to
+            && to <= from_cut
+        {
+            return lane;
+        }
+        let inside = |tick: i64| tick >= from_cut && to.is_none_or(|end| tick <= end);
+        let rebase = |tick: i64| MusicalTime::from_ticks(tick - from);
+        if from > 0
+            && !self.points.iter().any(|p| p.time.ticks() == from_cut)
+            && let Some(value) = self.value_at(from_cut)
+        {
+            lane.points.push(ControllerPoint {
+                time: rebase(from_cut),
+                value,
+                step: false,
+            });
+        }
+        lane.points.extend(
+            self.points
+                .iter()
+                .filter(|p| inside(p.time.ticks()))
+                .map(|p| ControllerPoint {
+                    time: rebase(p.time.ticks()),
+                    ..*p
+                }),
+        );
+        if let Some(to) = to
+            && !self.points.iter().any(|p| p.time.ticks() == to)
+            && self.points.iter().any(|p| p.time.ticks() > to)
+            && let Some(value) = self.value_at(to)
+        {
+            lane.points.push(ControllerPoint {
+                time: rebase(to),
+                value,
+                step: false,
+            });
+        }
+        lane
+    }
+
+    /// Normalized value at a clip-relative tick, `None` for an empty lane.
+    pub fn value_at(&self, tick: i64) -> Option<f32> {
+        let first = self.points.first()?;
+        if tick <= first.time.ticks() {
+            return Some(first.value);
+        }
+        let index = self.points.partition_point(|p| p.time.ticks() <= tick);
+        let a = self.points[index - 1];
+        let Some(b) = self.points.get(index) else {
+            return Some(a.value);
+        };
+        if a.step {
+            return Some(a.value);
+        }
+        let span = (b.time.ticks() - a.time.ticks()).max(1) as f32;
+        let f = (tick - a.time.ticks()) as f32 / span;
+        Some(a.value + (b.value - a.value) * f)
+    }
+
+    /// Raw MIDI messages for `0..len` ticks: the value at tick 0, then one
+    /// message whenever the 7/14-bit value changes, sampling ramps every
+    /// [`CONTROLLER_RESOLUTION_TICKS`] and hitting every breakpoint exactly.
+    pub fn densify(&self, len: i64) -> Vec<ControllerEvent> {
+        let mut out = Vec::new();
+        if self.points.is_empty() || len <= 0 {
+            return out;
+        }
+        let mut last: Option<u16> = None;
+        let mut emit = |tick: i64, value: f32, out: &mut Vec<ControllerEvent>| {
+            let raw = self.target.to_raw(value);
+            if last != Some(raw) {
+                last = Some(raw);
+                out.push(ControllerEvent {
+                    tick,
+                    target: self.target,
+                    raw,
+                });
+            }
+        };
+        emit(0, self.value_at(0).unwrap_or(0.0), &mut out);
+        for (i, point) in self.points.iter().enumerate() {
+            let at = point.time.ticks();
+            if at >= len {
+                break;
+            }
+            if at > 0 {
+                emit(at, point.value, &mut out);
+            }
+            let Some(next) = self.points.get(i + 1) else {
+                break;
+            };
+            if point.step || next.value == point.value {
+                continue;
+            }
+            let mut tick = at.max(0) + CONTROLLER_RESOLUTION_TICKS;
+            let end = next.time.ticks().min(len);
+            while tick < end {
+                emit(tick, self.value_at(tick).unwrap_or(point.value), &mut out);
+                tick += CONTROLLER_RESOLUTION_TICKS;
+            }
+        }
+        out
+    }
+}
+
+/// Densified controller messages of every lane in a clip, sorted by tick.
+/// Lanes that move a resetting controller get a rest message at `len` (the
+/// clip end) when `reset_at_end` is set.
+pub fn clip_controller_events(
+    lanes: &[ControllerLane],
+    len: i64,
+    reset_at_end: bool,
+) -> Vec<ControllerEvent> {
+    let mut out = Vec::new();
+    for lane in lanes {
+        let events = lane.densify(len);
+        let Some(last) = events.last().copied() else {
+            continue;
+        };
+        out.extend_from_slice(&events);
+        let rest = lane.target.to_raw(lane.target.default_value());
+        if reset_at_end && lane.target.resets_after_clip() && last.raw != rest {
+            out.push(ControllerEvent {
+                tick: len,
+                target: lane.target,
+                raw: rest,
+            });
+        }
+    }
+    out.sort_by_key(|e| e.tick);
+    out
+}
+
+/// RPN 0 (pitch-bend sensitivity) as a sequence of control changes:
+/// select RPN 0, set semitones and cents, then deselect.
+pub fn pitch_bend_range_rpn(semitones: u8) -> [(u8, u8); 6] {
+    [
+        (101, 0),
+        (100, 0),
+        (6, semitones.min(48)),
+        (38, 0),
+        (101, 127),
+        (100, 127),
+    ]
+}
+
+pub const DEFAULT_PITCH_BEND_RANGE: u8 = 2;
+
+/// Common lanes offered in the editor selector, in display order.
+pub const COMMON_CONTROLLERS: [ControllerTarget; 5] = [
+    ControllerTarget::PitchBend,
+    ControllerTarget::Cc(CC_MOD_WHEEL),
+    ControllerTarget::Cc(CC_EXPRESSION),
+    ControllerTarget::Cc(CC_SUSTAIN),
+    ControllerTarget::ChannelPressure,
+];
+
+#[cfg(test)]
+mod crop_tests {
+    use super::*;
+
+    fn lane(points: &[(i64, f32)]) -> ControllerLane {
+        ControllerLane {
+            target: ControllerTarget::PitchBend,
+            points: points
+                .iter()
+                .map(|&(t, value)| ControllerPoint {
+                    time: MusicalTime::from_ticks(t),
+                    value,
+                    step: false,
+                })
+                .collect(),
+        }
+    }
+
+    fn ticks(lane: &ControllerLane) -> Vec<(i64, f32)> {
+        lane.points
+            .iter()
+            .map(|p| (p.time.ticks(), p.value))
+            .collect()
+    }
+
+    #[test]
+    fn right_crop_keeps_the_value_at_the_new_end() {
+        let cut = lane(&[(0, 0.0), (1000, 1.0)]).crop(0, Some(500));
+        assert_eq!(ticks(&cut), vec![(0, 0.0), (500, 0.5)]);
+    }
+
+    #[test]
+    fn left_crop_rebases_and_keeps_the_value_at_the_new_start() {
+        let cut = lane(&[(0, 0.0), (1000, 1.0)]).crop(250, None);
+        assert_eq!(ticks(&cut), vec![(0, 0.25), (750, 1.0)]);
+    }
+
+    #[test]
+    fn split_halves_meet_at_the_same_value() {
+        let full = lane(&[(0, 0.2), (400, 0.6), (800, 1.0)]);
+        let left = full.crop(0, Some(600));
+        let right = full.crop(600, None);
+        assert_eq!(left.points.last().unwrap().value, right.points[0].value);
+        assert_eq!(right.points[0].time.ticks(), 0);
+    }
+
+    #[test]
+    fn extending_left_shifts_points_later() {
+        let moved = lane(&[(0, 0.3), (100, 0.7)]).crop(-200, None);
+        assert_eq!(ticks(&moved), vec![(200, 0.3), (300, 0.7)]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bend_raw_round_trips_and_centre_is_exact() {
+        let t = ControllerTarget::PitchBend;
+        assert_eq!(t.to_raw(0.5), 8192);
+        assert_eq!(t.to_raw(0.0), 0);
+        assert_eq!(t.to_raw(1.0), 16_383);
+        for raw in [0, 1, 4096, 8191, 8192, 8193, 12_000, 16_383] {
+            assert_eq!(t.to_raw(t.from_raw(raw)), raw);
+        }
+        let cc = ControllerTarget::Cc(1);
+        for raw in 0..=127 {
+            assert_eq!(cc.to_raw(cc.from_raw(raw)), raw);
+        }
+        assert_eq!(t.display(0.5), "+0");
+    }
+
+    #[test]
+    fn value_at_interpolates_holds_and_steps() {
+        let mut lane = ControllerLane::new(ControllerTarget::Cc(1));
+        lane.set_point(100, 0.0, false);
+        lane.set_point(200, 1.0, true);
+        lane.set_point(300, 0.0, false);
+        assert_eq!(lane.value_at(0), Some(0.0));
+        assert_eq!(lane.value_at(150), Some(0.5));
+        assert_eq!(lane.value_at(250), Some(1.0), "step holds");
+        assert_eq!(lane.value_at(1000), Some(0.0));
+        assert_eq!(
+            ControllerLane::new(ControllerTarget::PitchBend).value_at(0),
+            None
+        );
+    }
+
+    #[test]
+    fn densify_emits_start_value_ramps_only_on_change_and_stops_at_len() {
+        let mut lane = ControllerLane::new(ControllerTarget::Cc(1));
+        lane.set_point(0, 0.0, false);
+        lane.set_point(PPQ, 1.0, false);
+        lane.set_point(4 * PPQ, 1.0, false);
+        let events = lane.densify(2 * PPQ);
+        assert_eq!(
+            events[0],
+            ControllerEvent {
+                tick: 0,
+                target: lane.target,
+                raw: 0
+            }
+        );
+        assert_eq!(events.last().unwrap().raw, 127);
+        assert!(
+            events
+                .windows(2)
+                .all(|w| w[0].tick < w[1].tick && w[0].raw != w[1].raw)
+        );
+        // One beat sampled every 1/128 note: at most 33 messages.
+        assert!(events.len() <= 33 && events.len() > 20, "{}", events.len());
+        assert!(events.iter().all(|e| e.tick < 2 * PPQ));
+        // Flat lane: one message.
+        let mut flat = ControllerLane::new(ControllerTarget::PitchBend);
+        flat.set_point(0, 0.5, false);
+        flat.set_point(PPQ, 0.5, false);
+        assert_eq!(flat.densify(4 * PPQ).len(), 1);
+    }
+
+    #[test]
+    fn clip_events_reset_bend_at_clip_end() {
+        let mut lane = ControllerLane::new(ControllerTarget::PitchBend);
+        lane.set_point(0, 0.5, false);
+        lane.set_point(PPQ, 1.0, false);
+        let events = clip_controller_events(&[lane.clone()], 2 * PPQ, true);
+        let last = events.last().unwrap();
+        assert_eq!((last.tick, last.raw), (2 * PPQ, 8192));
+        let held = clip_controller_events(&[lane], 2 * PPQ, false);
+        assert_eq!(held.last().unwrap().raw, 16_383);
+    }
+
+    #[test]
+    fn pencil_and_line_replace_the_range() {
+        let mut lane = ControllerLane::new(ControllerTarget::Cc(11));
+        lane.set_point(50, 0.3, false);
+        lane.set_point(500, 0.3, false);
+        lane.paint((0, 0.0), (240, 1.0), 60);
+        assert_eq!(
+            lane.points
+                .iter()
+                .map(|p| p.time.ticks())
+                .collect::<Vec<_>>(),
+            vec![0, 60, 120, 180, 240, 500]
+        );
+        assert!((lane.value_at(120).unwrap() - 0.5).abs() < 1e-6);
+        lane.draw_line((600, 1.0), (100, 0.0));
+        assert_eq!(
+            lane.points
+                .iter()
+                .map(|p| p.time.ticks())
+                .collect::<Vec<_>>(),
+            vec![0, 60, 100, 600]
+        );
+    }
+
+    #[test]
+    fn lanes_serialize_compactly() {
+        let mut lane = ControllerLane::new(ControllerTarget::Cc(64));
+        lane.set_point(0, 1.0, true);
+        lane.set_point(10, 0.0, false);
+        let text = serde_json::to_string(&lane).unwrap();
+        assert_eq!(text.matches("step").count(), 1);
+        let back: ControllerLane = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, lane);
+        assert_eq!(pitch_bend_range_rpn(12)[2], (6, 12));
+    }
+}

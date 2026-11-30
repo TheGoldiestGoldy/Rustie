@@ -224,6 +224,85 @@ pub const DEFAULT_PRESET: InstrumentPreset = InstrumentPreset {
     program: 0,
 };
 
+/// A native (in-process, pure Rust) instrument device. Native devices are
+/// stored on a track as a [`BuiltinInstrument`] whose `bank` is the device's
+/// sentinel id, so old projects and SoundFont assignments keep their schema.
+///
+/// To add a native device: add one entry here, give `BuiltinInstrument` an
+/// optional state field if the device has saved parameters, and add one arm to
+/// `Studio::native_instrument_source` in `daw-ui` (studio_instrument_sources.rs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeDeviceInfo {
+    /// Sentinel stored in `BuiltinInstrument::bank`. Never a file name.
+    pub bank: &'static str,
+    /// Short device name shown on the chassis and in the Library.
+    pub name: &'static str,
+    pub category: InstrumentCategory,
+    /// One line for the Library row and the hover-help readout.
+    pub summary: &'static str,
+}
+
+/// Sentinel bank id for the LNF-1 piano device.
+pub const LNF1_BANK: &str = "lnf-1";
+
+/// Sentinel bank ids for the Rusty instrument ports of the mda instruments.
+/// The engine side lives in `daw_engine::native`.
+pub const PNO1_BANK: &str = "rusty-pno-1";
+pub const EPN1_BANK: &str = "rusty-epn-1";
+pub const SYN1_BANK: &str = "rusty-syn-1";
+pub const FM1_BANK: &str = "rusty-fm-1";
+
+/// Every native instrument device, in Library order.
+pub const NATIVE_DEVICES: &[NativeDeviceInfo] = &[
+    NativeDeviceInfo {
+        bank: PNO1_BANK,
+        name: "PNO-1",
+        category: InstrumentCategory::PianosKeys,
+        summary: "Sampled acoustic piano, 32 voices. Port of mda Piano (MIT).",
+    },
+    NativeDeviceInfo {
+        bank: EPN1_BANK,
+        name: "EPN-1",
+        category: InstrumentCategory::PianosKeys,
+        summary: "Sampled electric piano with tremolo, auto-pan and drive. Port of mda ePiano (MIT).",
+    },
+    NativeDeviceInfo {
+        bank: SYN1_BANK,
+        name: "SYN-1",
+        category: InstrumentCategory::ClassicSynths,
+        summary: "Two-oscillator analog poly synth with 52 patches. Port of mda JX10 (MIT).",
+    },
+    NativeDeviceInfo {
+        bank: FM1_BANK,
+        name: "FM-1",
+        category: InstrumentCategory::ClassicSynths,
+        summary: "Two-operator FM synth for keys, bells, basses. Port of mda DX10 (MIT).",
+    },
+    NativeDeviceInfo {
+        bank: LNF1_BANK,
+        name: "LNF-1",
+        category: InstrumentCategory::PianosKeys,
+        summary: "Original two-mode piano engine (acoustic and electric).",
+    },
+    NativeDeviceInfo {
+        bank: crate::drum_rack::DRUM_RACK_BANK,
+        name: "DRUM RACK",
+        category: InstrumentCategory::DrumsPercussion,
+        summary: "16 pads of one-shot samples with tune, decay, pan and choke groups.",
+    },
+    NativeDeviceInfo {
+        bank: crate::drum_rack::SAMPLER_BANK,
+        name: "SAMPLER",
+        category: InstrumentCategory::ClassicSynths,
+        summary: "Plays one sample across the keyboard with envelope, loop and filter.",
+    },
+];
+
+/// Look up a native device by its sentinel bank id.
+pub fn native_device(bank: &str) -> Option<&'static NativeDeviceInfo> {
+    NATIVE_DEVICES.iter().find(|device| device.bank == bank)
+}
+
 /// Persisted instrument assignment for a MIDI track. `bank` is the SoundFont
 /// file name (not a path) found in `assets/soundfonts/`; `preset` is a curated
 /// catalog name. Old projects omit this field and fall back to the built-in
@@ -236,6 +315,16 @@ pub struct BuiltinInstrument {
     /// for old projects, so their serialized representation stays compatible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lnf1_params: Option<[f32; 20]>,
+    /// DRUM RACK pads. Only set when `bank` is `DRUM_RACK_BANK`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drum_rack: Option<crate::drum_rack::DrumRackState>,
+    /// Normalized 0..=1 parameters of a Rusty native device (PNO-1, EPN-1,
+    /// SYN-1, FM-1). `preset` holds the factory preset name it started from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_params: Option<Vec<f32>>,
+    /// SAMPLER settings. Only set when `bank` is `SAMPLER_BANK`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampler: Option<crate::sampler::SamplerState>,
 }
 
 impl BuiltinInstrument {
@@ -244,15 +333,53 @@ impl BuiltinInstrument {
             bank: bank.into(),
             preset: preset.into(),
             lnf1_params: None,
+            drum_rack: None,
+            native_params: None,
+            sampler: None,
         }
     }
 
     pub fn lnf1(params: [f32; 20]) -> Self {
         Self {
-            bank: "lnf-1".into(),
-            preset: "lnf-1".into(),
             lnf1_params: Some(params),
+            ..Self::new(LNF1_BANK, LNF1_BANK)
         }
+    }
+
+    /// A native DRUM RACK assignment with the given pads.
+    pub fn drum_rack(state: crate::drum_rack::DrumRackState) -> Self {
+        Self {
+            drum_rack: Some(state),
+            ..Self::new(
+                crate::drum_rack::DRUM_RACK_BANK,
+                crate::drum_rack::DRUM_RACK_BANK,
+            )
+        }
+    }
+
+    /// A Rusty native device (PNO-1, EPN-1, SYN-1 or FM-1) with its
+    /// parameters, starting from the named factory preset.
+    pub fn native(bank: impl Into<String>, preset: impl Into<String>, params: Vec<f32>) -> Self {
+        Self {
+            native_params: Some(params),
+            ..Self::new(bank, preset)
+        }
+    }
+
+    /// A native SAMPLER assignment.
+    pub fn sampler(state: crate::sampler::SamplerState) -> Self {
+        Self {
+            sampler: Some(state),
+            ..Self::new(
+                crate::drum_rack::SAMPLER_BANK,
+                crate::drum_rack::SAMPLER_BANK,
+            )
+        }
+    }
+
+    /// The native device this assignment selects, or `None` for a SoundFont.
+    pub fn native_device(&self) -> Option<&'static NativeDeviceInfo> {
+        native_device(&self.bank)
     }
 
     /// Resolve to a catalog entry, falling back to `DEFAULT_PRESET` when the
@@ -292,6 +419,40 @@ mod tests {
         let unknown = BuiltinInstrument::new("Any.sf2", "does not exist");
         assert_eq!(unknown.resolve(), DEFAULT_PRESET);
         assert_eq!(unknown.resolve().channel, 0);
+    }
+
+    #[test]
+    fn native_devices_have_unique_sentinels_that_are_not_soundfont_files() {
+        let mut banks: Vec<_> = NATIVE_DEVICES.iter().map(|d| d.bank).collect();
+        banks.sort_unstable();
+        banks.dedup();
+        assert_eq!(banks.len(), NATIVE_DEVICES.len());
+        for device in NATIVE_DEVICES {
+            assert!(!device.bank.ends_with(".sf2"), "{}", device.bank);
+            assert_eq!(native_device(device.bank), Some(device));
+        }
+        assert!(BuiltinInstrument::lnf1([0.0; 20]).native_device().is_some());
+        assert!(
+            BuiltinInstrument::new("bank.sf2", "Rhodes")
+                .native_device()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn native_parameters_are_optional_in_saved_projects() {
+        let piano = BuiltinInstrument::native(PNO1_BANK, "Concert Piano", vec![0.25, 0.75]);
+        let encoded = serde_json::to_value(&piano).unwrap();
+        assert_eq!(encoded["native_params"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            serde_json::from_value::<BuiltinInstrument>(encoded).unwrap(),
+            piano
+        );
+        let old: BuiltinInstrument =
+            serde_json::from_str(r#"{"bank":"rusty-pno-1","preset":"mda Piano"}"#).unwrap();
+        assert!(old.native_params.is_none() && old.native_device().is_some());
+        let soundfont = serde_json::to_value(BuiltinInstrument::new("a.sf2", "Rhodes")).unwrap();
+        assert!(soundfont.get("native_params").is_none());
     }
 
     #[test]

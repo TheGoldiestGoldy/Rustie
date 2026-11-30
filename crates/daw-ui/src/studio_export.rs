@@ -24,6 +24,11 @@ fn render_mix_to_wav(
                 EngineCommand::NoteOn { node, note, velocity } => graph.note_on(node, note, velocity),
                 EngineCommand::NoteOff { node, note } => graph.note_off(node, note),
                 EngineCommand::AllNotesOff { node } => graph.all_notes_off(node),
+                // Controller lanes (CC, pitch bend, aftertouch) render as they play.
+                EngineCommand::LiveMidi { node, channel, message } =>
+                    graph.live_midi(node, channel, message),
+                EngineCommand::ControlChange { node, channel, controller, value } =>
+                    graph.control_change(node, channel, controller, value),
                 _ => {}
             }
             next += 1;
@@ -52,7 +57,7 @@ impl Studio {
         if let Some(instrument) = self.project.tracks.iter()
             .filter_map(|track| track.instrument.as_ref())
             .find(|instrument| {
-                instrument.bank != LNF1_INSTRUMENT_BANK
+                instrument.native_device().is_none()
                     && !self.soundfonts.contains_key(&instrument.bank)
             })
         {
@@ -176,6 +181,7 @@ mod export_tests {
                 fade_out_ms: 0,
             }),
             scale_override: None,
+            groove: None,
         });
         studio.project.tracks.push(take);
         studio.project.tracks.push(Track::new(group_id, "Vocals bus", TrackKind::Group));
