@@ -118,8 +118,11 @@ fn master(builder: &mut GraphBuilder, reverb: bool) {
     builder.add_node(node);
 }
 
+/// Adds one scenario's nodes to the builder.
+type Scenario = Box<dyn FnOnce(&mut GraphBuilder)>;
+
 fn main() {
-    let scenarios: Vec<(&str, Box<dyn FnOnce(&mut GraphBuilder)>)> = vec![
+    let scenarios: Vec<(&str, Scenario)> = vec![
         (
             "80 audio clips, no effects",
             Box::new(|b| {
