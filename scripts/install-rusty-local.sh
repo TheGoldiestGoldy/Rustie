@@ -97,59 +97,24 @@ Terminal=false
 Categories=AudioVideo;Audio;Music;
 StartupNotify=true
 DESKTOP_EOF
-# An old pinned shortcut still launches current Rusty, without a duplicate menu item.
-cat > "$APPS/slate-studio.desktop" <<LEGACY_EOF
-[Desktop Entry]
-Type=Application
-Name=Rusty (legacy shortcut)
-GenericName=Digital Audio Workstation
-Comment=Legacy shortcut, launches the current Rusty build
-Exec=$HOME/.local/bin/rusty
-TryExec=$HOME/.local/bin/rusty
-Icon=rusty
-Terminal=false
-NoDisplay=true
-Categories=AudioVideo;Audio;Music;
-StartupNotify=true
-LEGACY_EOF
-REVIEW_PROJECT="$HOME/Music/Rustie UX Review/Rustie UX Review.slate.json"
-if [[ -f "$REVIEW_PROJECT" ]]; then
-  cat > "$APPS/rusty-ux-review.desktop" <<REVIEW_EOF
-[Desktop Entry]
-Type=Application
-Name=Rusty (UX Review)
-Comment=Opens the saved review song with the current Rusty build
-Exec=$HOME/.local/bin/rusty --project "$REVIEW_PROJECT"
-TryExec=$HOME/.local/bin/rusty
-Icon=rusty
-Terminal=false
-Categories=AudioVideo;Audio;Music;
-StartupNotify=true
-REVIEW_EOF
-  cat > "$APPS/rustie-ux-review.desktop" <<REVIEW_LEGACY_EOF
-[Desktop Entry]
-Type=Application
-Name=Rusty (legacy UX Review shortcut)
-Comment=Legacy shortcut, uses current Rusty binary
-Exec=$HOME/.local/bin/rusty --project "$REVIEW_PROJECT"
-TryExec=$HOME/.local/bin/rusty
-Icon=rusty
-Terminal=false
-NoDisplay=true
-Categories=AudioVideo;Audio;Music;
-StartupNotify=true
-REVIEW_LEGACY_EOF
-fi
+# One menu entry only. Earlier installers also wrote a hidden legacy shortcut
+# and "UX Review" entries; remove those so the menu shows a single Rusty.
+for stale in slate-studio.desktop rusty-ux-review.desktop rustie-ux-review.desktop rusty-app.desktop rusty-app-ux-review.desktop; do
+  rm -f -- "$APPS/$stale"
+done
 if command -v desktop-file-validate >/dev/null 2>&1; then
-  desktop-file-validate "$APPS/rusty.desktop" "$APPS/slate-studio.desktop"
-  if [[ -f "$APPS/rusty-ux-review.desktop" ]]; then
-    desktop-file-validate "$APPS/rusty-ux-review.desktop" "$APPS/rustie-ux-review.desktop"
-  fi
+  desktop-file-validate "$APPS/rusty.desktop"
 fi
 # Atomic switch only after new executables and desktop-entry syntax are verified.
 NEXT="$PREFIX/.current-next-$$"
 ln -s "versions/$SHA" "$NEXT"
 mv -Tf -- "$NEXT" "$PREFIX/current"
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APPS" || true
+# Keep the new build and the one before it (for a quick rollback); older
+# installed builds are removed so they do not pile up.
+mapfile -t OLD_BUILDS < <(ls -1t "$VERSIONS" | grep -vxF -- "$SHA" | tail -n +2)
+for old_build in "${OLD_BUILDS[@]}"; do
+  [[ -n "$old_build" ]] && rm -rf -- "${VERSIONS:?}/$old_build"
+done
 printf 'Installed: %s\nVersion:   %s\nApp menu:  Rusty\nLauncher:  %s\nWorker:    %s\n' \
   "$DEST" "$("$LAUNCHER" --version)" "$LAUNCHER" "$PREFIX/current/rusty-plugin-host"
