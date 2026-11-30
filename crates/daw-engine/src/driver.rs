@@ -201,6 +201,16 @@ impl AudioDriver {
         self.controller.telemetry()
     }
 
+    /// Reuse this open output stream for a new graph. Returns the graph when the
+    /// sample rate differs or two swaps are already in flight; the caller should
+    /// then open a fresh driver. See `Controller::replace_graph`.
+    pub fn replace_graph(&mut self, graph: AudioGraph) -> Result<(), Box<AudioGraph>> {
+        if graph.sample_rate() != self.info.sample_rate {
+            return Err(Box::new(graph));
+        }
+        self.controller.replace_graph(graph)
+    }
+
     pub fn stop(self) {}
 }
 

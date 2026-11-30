@@ -1,6 +1,6 @@
 // Native, scale-aware MIDI note editor. Original drawing/editing implementation.
 const PIANO_NAMES: [&str; 12] = [
-    "C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B",
+    "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
 ];
 const PIANO_ROW_H: f32 = 18.0;
 const PIANO_RULER_H: f32 = 22.0;
@@ -232,7 +232,7 @@ impl Studio {
                         } else {
                             Color32::from_rgb(196, 198, 202)
                         });
-                    let label = format!("{}{}", PIANO_NAMES[key], pitch / 12 - 1);
+                    let label = format!("{}{}", PIANO_NAMES[key], i32::from(pitch) / 12 - 1);
                     painter.text(Pos2::new(rect.left() + 9.0, y + 2.0),
                         egui::Align2::LEFT_TOP, label, FontId::monospace(11.0),
                         if (root_note && self.scale_highlight) || is_black {
@@ -550,7 +550,7 @@ mod piano_view_tests {
     #[test]
     fn note_editor_background_drag_does_not_pan_viewport() {
         use egui::{Event, PointerButton, RawInput};
-        let ctx = egui::Context::default();
+        let ctx = eg_test_context();
         let frame = |events: Vec<Event>| {
             let mut offset = 0.0;
             let _ = ctx.run(RawInput {
@@ -640,7 +640,7 @@ mod piano_view_tests {
     #[test]
     fn resizable_bottom_panel_keeps_dragged_height_after_release() {
         use egui::{Event, PointerButton, RawInput};
-        let ctx = egui::Context::default();
+        let ctx = eg_test_context();
         let frame = |events: Vec<Event>| {
             let mut boundary = 0.0;
             let _ = ctx.run(RawInput {

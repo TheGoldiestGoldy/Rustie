@@ -17,6 +17,7 @@ use crate::graph::{AudioGraph, StereoFrame};
 pub const COMMAND_RING_CAPACITY: usize = 1024;
 pub const MAX_PENDING_COMMANDS: usize = 1024;
 const MAX_GAIN_RAMPS: usize = 64;
+const GRAPH_SWAP_CAPACITY: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum EngineCommand {
@@ -89,6 +90,45 @@ pub struct ScheduledCommand {
     pub command: EngineCommand,
 }
 
+/// Per-node post-fader peaks for UI meters, one packed slot per graph node:
+/// `(node id << 32) | f32 peak bits`. Written once per callback block.
+pub struct NodePeaks(Box<[AtomicU64]>);
+
+impl NodePeaks {
+    /// Graphs with more nodes than this meter only the first ones.
+    pub const CAPACITY: usize = 512;
+    pub const EMPTY: u64 = u64::MAX;
+
+    pub fn slots(&self) -> &[AtomicU64] {
+        &self.0
+    }
+
+    /// Peak of one node in the latest published block, if it is metered.
+    pub fn peak_of(&self, node_id: u32) -> Option<f32> {
+        self.iter()
+            .find(|(id, _)| *id == node_id)
+            .map(|(_, peak)| peak)
+    }
+
+    /// Every metered node and its latest block peak.
+    pub fn iter(&self) -> impl Iterator<Item = (u32, f32)> + '_ {
+        self.0.iter().filter_map(|slot| {
+            let value = slot.load(Ordering::Relaxed);
+            (value != Self::EMPTY).then(|| ((value >> 32) as u32, f32::from_bits(value as u32)))
+        })
+    }
+}
+
+impl Default for NodePeaks {
+    fn default() -> Self {
+        Self(
+            (0..Self::CAPACITY)
+                .map(|_| AtomicU64::new(Self::EMPTY))
+                .collect(),
+        )
+    }
+}
+
 #[derive(Default)]
 pub struct EngineTelemetry {
     /// Snapshot, updated once per audio callback rather than every sample.
@@ -106,11 +146,21 @@ pub struct EngineTelemetry {
     pub current_peak_bits: AtomicU32,
     /// Device-backend prediction of callback-to-output delay. Not round-trip latency.
     pub predicted_playback_delay_us: AtomicU64,
+    /// Replacement graphs adopted by the callback since the stream opened.
+    pub graph_swaps: AtomicU64,
+    /// Per-node peaks of the latest callback block, for track meters.
+    pub node_peaks: NodePeaks,
 }
 
 pub struct Controller {
-    queue: Producer<QueuedCommand>,
+    /// Each command carries the graph epoch it was written for.
+    queue: Producer<(u64, QueuedCommand)>,
+    epoch: u64,
     sessions: Producer<crate::session::SessionLaunch>,
+    /// Replacement graphs travel to the callback boxed, so the swap is a pointer move.
+    graphs: Producer<Box<AudioGraph>>,
+    /// Graphs the callback swapped out. Dropped here, never on the audio thread.
+    retired: Consumer<Box<AudioGraph>>,
     telemetry: Arc<EngineTelemetry>,
 }
 
@@ -158,7 +208,7 @@ impl Controller {
     }
 
     fn enqueue(&mut self, command: QueuedCommand) -> Result<(), QueueError> {
-        self.queue.push(command).map_err(|_| {
+        self.queue.push((self.epoch, command)).map_err(|_| {
             self.telemetry
                 .queue_overflows
                 .fetch_add(1, Ordering::Relaxed);
@@ -190,6 +240,37 @@ impl Controller {
         })
     }
 
+    /// Hand a freshly compiled graph to the running callback without reopening
+    /// the device. The callback swaps it in at the next block boundary, stops the
+    /// transport and clears pending events; send Seek/Play afterwards. Opening a
+    /// new PulseAudio stream costs up to ~2 s before the server starts pulling
+    /// audio, so playback restarts reuse the open stream through this path.
+    pub fn replace_graph(&mut self, graph: AudioGraph) -> Result<(), Box<AudioGraph>> {
+        self.collect_retired();
+        self.graphs
+            .push(Box::new(graph))
+            .map_err(|error| match error {
+                rtrb::PushError::Full(graph) => graph,
+            })?;
+        self.epoch += 1;
+        Ok(())
+    }
+
+    /// Drop graphs the callback has released. Cheap; call from the UI loop.
+    pub fn collect_retired(&mut self) -> usize {
+        let mut dropped = 0;
+        while let Ok(graph) = self.retired.pop() {
+            drop(graph);
+            dropped += 1;
+        }
+        dropped
+    }
+
+    /// True once every replacement graph sent so far has been taken by the callback.
+    pub fn graph_swap_settled(&self) -> bool {
+        self.graphs.slots() == GRAPH_SWAP_CAPACITY
+    }
+
     /// For UI actions. Applies on or after the next hardware block boundary.
     pub fn immediate(&mut self, command: EngineCommand) -> Result<(), QueueError> {
         self.schedule(ScheduledCommand {
@@ -217,9 +298,12 @@ struct GainRamp {
 }
 
 pub struct RenderEngine {
-    graph: AudioGraph,
-    commands: Consumer<QueuedCommand>,
+    graph: Box<AudioGraph>,
+    commands: Consumer<(u64, QueuedCommand)>,
+    epoch: u64,
     sessions: Consumer<crate::session::SessionLaunch>,
+    graphs: Consumer<Box<AudioGraph>>,
+    retired: Producer<Box<AudioGraph>>,
     telemetry: Arc<EngineTelemetry>,
     pending: [Option<PendingCommand>; MAX_PENDING_COMMANDS],
     pending_len: usize,
@@ -235,16 +319,26 @@ pub struct RenderEngine {
 pub fn create_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
     let (queue, commands) = RingBuffer::new(COMMAND_RING_CAPACITY);
     let (session_queue, sessions) = RingBuffer::new(16);
+    let (graph_queue, graphs) = RingBuffer::new(GRAPH_SWAP_CAPACITY);
+    // Room for every in-flight replacement plus the current graph, so the
+    // callback can always retire without dropping.
+    let (retired_queue, retired) = RingBuffer::new(GRAPH_SWAP_CAPACITY + 1);
     let telemetry = Arc::new(EngineTelemetry::default());
     let controller = Controller {
         queue,
         sessions: session_queue,
+        graphs: graph_queue,
+        retired,
+        epoch: 0,
         telemetry: Arc::clone(&telemetry),
     };
     let engine = RenderEngine {
-        graph,
+        graph: Box::new(graph),
         commands,
         sessions,
+        graphs,
+        retired: retired_queue,
+        epoch: 0,
         telemetry,
         pending: [None; MAX_PENDING_COMMANDS],
         pending_len: 0,
@@ -276,9 +370,35 @@ impl RenderEngine {
         self.playing
     }
 
+    /// Swap in a replacement graph if one is waiting. Never allocates or drops:
+    /// the old box goes back to the control thread through `retired`.
+    fn adopt_replacement_graph(&mut self) {
+        // Only take a new graph when the old one is guaranteed a return slot.
+        while self.retired.slots() > 0 {
+            let Ok(next) = self.graphs.pop() else { break };
+            let old = std::mem::replace(&mut self.graph, next);
+            if let Err(rtrb::PushError::Full(old)) = self.retired.push(old) {
+                // Unreachable given the slot check; leak rather than free here.
+                std::mem::forget(old);
+            }
+            self.pending[..self.pending_len].fill(None);
+            self.pending_len = 0;
+            self.gain_ramps.fill(None);
+            self.epoch += 1;
+            self.playing = false;
+            self.monitoring = false;
+            self.telemetry.graph_swaps.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     fn drain_inbox(&mut self) {
+        self.adopt_replacement_graph();
         // SPSC queue is bounded. Every command is Copy, so popped payloads cannot free memory.
-        while let Ok(queued) = self.commands.pop() {
+        while let Ok((epoch, queued)) = self.commands.pop() {
+            if epoch < self.epoch {
+                // Written for a graph that has since been replaced.
+                continue;
+            }
             let (event, arrangement) = match queued {
                 QueuedCommand::Engine(event) => (event, false),
                 QueuedCommand::Arrangement {
@@ -516,6 +636,7 @@ impl RenderEngine {
         self.telemetry
             .current_peak_bits
             .store(peak.to_bits(), Ordering::Relaxed);
+        self.graph.publish_node_peaks(&self.telemetry.node_peaks);
         self.telemetry
             .rendered_frames
             .store(self.engine_frame, Ordering::Relaxed);
@@ -903,5 +1024,165 @@ mod midi_monitor_regression {
         engine.process_interleaved(&mut output, 2);
         assert!(output.iter().any(|sample| sample.abs() > 0.005));
         assert!(engine.project_frame() > 0);
+    }
+}
+
+#[cfg(test)]
+mod graph_swap_tests {
+    use super::*;
+    use crate::graph::{GraphBuilder, NodeSpec, Source};
+
+    fn tone_graph() -> AudioGraph {
+        let mut builder = GraphBuilder::new(48_000);
+        builder
+            .add_node(NodeSpec::audio(
+                1,
+                Source::Tone {
+                    frequency_hz: 440.0,
+                    phase: 0.0,
+                },
+            ))
+            .add_node(NodeSpec::master(99));
+        builder.route(1, 99, 1.0);
+        builder.build().unwrap()
+    }
+
+    fn silent_graph() -> AudioGraph {
+        let mut builder = GraphBuilder::new(48_000);
+        builder.add_node(NodeSpec::master(99));
+        builder.build().unwrap()
+    }
+
+    #[test]
+    fn node_peaks_report_each_node_per_block_and_reset() {
+        let mut builder = GraphBuilder::new(48_000);
+        let mut quiet = NodeSpec::audio(
+            2,
+            Source::Tone {
+                frequency_hz: 440.0,
+                phase: 0.0,
+            },
+        );
+        quiet.gain = 0.0;
+        builder
+            .add_node(NodeSpec::audio(
+                1,
+                Source::Tone {
+                    frequency_hz: 440.0,
+                    phase: 0.0,
+                },
+            ))
+            .add_node(quiet)
+            .add_node(NodeSpec::master(99));
+        builder.route(1, 99, 1.0);
+        builder.route(2, 99, 1.0);
+        let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+        let mut block = [0.0_f32; 512];
+        engine.process_interleaved(&mut block, 2);
+        let peaks = &controller.telemetry().node_peaks;
+        assert_eq!(peaks.peak_of(1), Some(0.0), "stopped transport is silent");
+        assert_eq!(peaks.peak_of(42), None, "unknown nodes are not metered");
+
+        controller.immediate(EngineCommand::Play).unwrap();
+        engine.process_interleaved(&mut block, 2);
+        let peaks = &controller.telemetry().node_peaks;
+        let tone = peaks.peak_of(1).unwrap();
+        assert!(tone > 0.05, "tone node should meter, got {tone}");
+        assert_eq!(
+            peaks.peak_of(2),
+            Some(0.0),
+            "a node at zero gain meters silence"
+        );
+        let master = peaks.peak_of(99).unwrap();
+        assert!((master - tone).abs() < 1e-6, "master carries the tone");
+        assert_eq!(peaks.iter().count(), 3);
+
+        controller.immediate(EngineCommand::Stop).unwrap();
+        engine.process_interleaved(&mut block, 2);
+        engine.process_interleaved(&mut block, 2);
+        assert_eq!(
+            controller.telemetry().node_peaks.peak_of(1),
+            Some(0.0),
+            "peaks reset every block"
+        );
+    }
+
+    #[test]
+    fn swap_stops_transport_and_the_next_play_starts_on_the_next_block() {
+        let (mut controller, mut engine) = create_engine(silent_graph());
+        let mut block = [0.0_f32; 256];
+        engine.process_interleaved(&mut block, 2);
+        controller.immediate(EngineCommand::Play).unwrap();
+        engine.process_interleaved(&mut block, 2);
+        assert!(engine.playing());
+
+        assert!(controller.replace_graph(tone_graph()).is_ok());
+        engine.process_interleaved(&mut block, 2);
+        assert!(!engine.playing(), "a new graph starts stopped");
+        assert_eq!(
+            controller.telemetry().graph_swaps.load(Ordering::Relaxed),
+            1
+        );
+
+        controller
+            .immediate(EngineCommand::Seek {
+                project_frame: 48_000,
+            })
+            .unwrap();
+        controller.immediate(EngineCommand::Play).unwrap();
+        engine.process_interleaved(&mut block, 2);
+        assert!(engine.playing());
+        assert_eq!(engine.project_frame(), 48_000 + 128);
+        assert!(
+            block.iter().any(|sample| sample.abs() > 0.01),
+            "new graph is audible"
+        );
+        assert_eq!(controller.collect_retired(), 1);
+    }
+
+    #[test]
+    fn pending_events_from_the_old_graph_are_discarded() {
+        let (mut controller, mut engine) = create_engine(tone_graph());
+        let mut block = [0.0_f32; 256];
+        controller
+            .schedule(ScheduledCommand {
+                at_engine_frame: 10_000,
+                command: EngineCommand::Play,
+            })
+            .unwrap();
+        engine.process_interleaved(&mut block, 2);
+        assert!(controller.replace_graph(silent_graph()).is_ok());
+        for _ in 0..100 {
+            engine.process_interleaved(&mut block, 2);
+        }
+        assert!(
+            !engine.playing(),
+            "stale scheduled Play must not fire on the new graph"
+        );
+    }
+
+    #[test]
+    fn commands_queued_before_a_swap_but_not_yet_drained_are_dropped() {
+        let (mut controller, mut engine) = create_engine(silent_graph());
+        let mut block = [0.0_f32; 256];
+        // Old-graph Play sits in the ring when the swap is published.
+        controller.immediate(EngineCommand::Play).unwrap();
+        assert!(controller.replace_graph(tone_graph()).is_ok());
+        engine.process_interleaved(&mut block, 2);
+        assert!(!engine.playing());
+        controller.immediate(EngineCommand::Play).unwrap();
+        engine.process_interleaved(&mut block, 2);
+        assert!(
+            engine.playing(),
+            "commands written after the swap still apply"
+        );
+    }
+
+    #[test]
+    fn a_full_swap_queue_returns_the_graph_to_the_caller() {
+        let (mut controller, _engine) = create_engine(silent_graph());
+        assert!(controller.replace_graph(silent_graph()).is_ok());
+        assert!(controller.replace_graph(silent_graph()).is_ok());
+        assert!(controller.replace_graph(silent_graph()).is_err());
     }
 }

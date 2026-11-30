@@ -1,18 +1,15 @@
-// LNF-1 native device panel. Its visual language is intentionally separate
-// from the Midnight Ember DAW chrome: a light industrial chassis, black OLED
-// display, and four positional control colours. Parameters are applied by
-// rebuilding only after the drag ends, keeping the audio callback lock-free.
+// LNF-1 native device panel. Ember/Grid gives native devices a light chassis
+// (EG_CHASSIS) inside the black DAW, with a black display and light knobs
+// whose value arcs glow ember. Parameters are applied by rebuilding only after
+// the drag ends, keeping the audio callback lock-free.
 
-const LNF_CHASSIS: Color32 = Color32::from_rgb(228, 228, 224);
-const LNF_EDGE: Color32 = Color32::from_rgb(207, 207, 202);
-const LNF_KEY: Color32 = Color32::from_rgb(245, 245, 242);
-const LNF_KEY_DARK: Color32 = Color32::from_rgb(42, 42, 44);
-const LNF_INK: Color32 = Color32::from_rgb(20, 20, 20);
-const LNF_DIM: Color32 = Color32::from_rgb(138, 138, 133);
-const LNF_BLUE: Color32 = Color32::from_rgb(47, 107, 255);
-const LNF_GREEN: Color32 = Color32::from_rgb(25, 178, 107);
-const LNF_WHITE: Color32 = Color32::from_rgb(242, 242, 238);
-const LNF_ORANGE: Color32 = Color32::from_rgb(255, 90, 31);
+const LNF_CHASSIS: Color32 = EG_CHASSIS;
+const LNF_EDGE: Color32 = Color32::from_rgb(189, 186, 178);
+const LNF_KEY: Color32 = Color32::from_rgb(245, 244, 240);
+const LNF_KEY_DARK: Color32 = EG_CHASSIS_INK;
+const LNF_INK: Color32 = EG_CHASSIS_INK;
+const LNF_DIM: Color32 = Color32::from_rgb(111, 108, 102);
+const LNF_ORANGE: Color32 = EG_EMBER;
 
 impl Studio {
     fn draw_lnf1_device(&mut self, ui: &mut egui::Ui) {
@@ -78,14 +75,16 @@ impl Studio {
             .inner_margin(egui::Margin::same(12))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    let (led, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                    eg_led(ui.painter(), led.center(), true, EG_EMBER);
                     ui.label(
-                        egui::RichText::new("lnf-1  piano")
-                            .monospace()
-                            .size(13.0)
+                        egui::RichText::new("LNF-1")
+                            .font(eg_display(15.0))
                             .color(LNF_INK),
                     );
                     ui.add_space(8.0);
-                    ui.weak("native instrument · 32 voices");
+                    ui.label(egui::RichText::new("PIANO · NATIVE · 32 VOICES")
+                        .font(eg_mono(9.0)).color(LNF_DIM));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             egui::RichText::new(format!("{}k", self.sample_rate / 1000))
@@ -125,7 +124,6 @@ impl Studio {
                 draw_lnf1_display(ui, &params, self.lnf1_page);
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    let colours = [LNF_BLUE, LNF_GREEN, LNF_WHITE, LNF_ORANGE];
                     for (slot, param) in self
                         .lnf1_page
                         .controls(params.get(daw_engine::Lnf1ParamId::Instrument) >= 0.5)
@@ -142,13 +140,12 @@ impl Studio {
                                     spec.name,
                                     &mut value,
                                     spec,
-                                    colours[slot],
                                 ) {
                                     params.set(id, value);
                                     changed = true;
                                 }
                             } else {
-                                draw_lnf1_empty_encoder(ui, slot, colours[slot]);
+                                draw_lnf1_empty_encoder(ui, slot);
                             }
                         });
                         if slot != 3 {
@@ -265,7 +262,7 @@ fn draw_lnf1_display(
     let width = ui.available_width().min(448.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 168.0), Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0, Color32::BLACK);
+    eg_lcd_backdrop(&painter, rect);
     let title = match page {
         daw_engine::Lnf1Page::Tune => "tune",
         daw_engine::Lnf1Page::Envelope => "env",
@@ -402,59 +399,44 @@ fn draw_lnf1_encoder(
     label: &str,
     value: &mut f32,
     spec: daw_engine::Lnf1ParamSpec,
-    colour: Color32,
 ) -> bool {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(88.0, 88.0), Sense::click_and_drag());
+    let span = (spec.max - spec.min).max(f32::EPSILON);
+    let mut normal = ((*value - spec.min) / span).clamp(0.0, 1.0);
+    let before = normal;
+    let response = ui
+        .push_id(("lnf1-encoder", slot), |ui| eg_knob(ui, &mut normal, 52.0, true))
+        .inner
+        .on_hover_text("Drag up or down. Shift drags finely. Double-click resets.");
     let mut changed = false;
     if response.double_clicked() {
         *value = spec.default;
         changed = true;
-    }
-    if response.dragged() {
+    } else if response.changed() {
         let fine = ui.input(|input| input.modifiers.shift);
-        let ratio = if fine { 0.1 } else { 1.0 };
-        *value = (*value
-            - ui.input(|input| input.pointer.delta().y) / 200.0 * (spec.max - spec.min) * ratio)
-            .clamp(spec.min, spec.max);
+        let delta = (normal - before) * if fine { 0.1 } else { 1.0 };
+        *value = (spec.min + (before + delta) * span).clamp(spec.min, spec.max);
         changed = true;
     }
-    let painter = ui.painter_at(rect);
-    painter.circle_filled(rect.center(), 37.0, colour);
-    painter.circle_stroke(rect.center(), 37.0, Stroke::new(1.0_f32, LNF_EDGE));
-    let normal = ((*value - spec.min) / (spec.max - spec.min)).clamp(0.0, 1.0);
-    let angle = -std::f32::consts::FRAC_PI_2 - std::f32::consts::FRAC_PI_4
-        + normal * std::f32::consts::PI * 1.5;
-    let direction = Vec2::angled(angle);
-    let notch_colour = if colour == LNF_WHITE {
-        LNF_INK
-    } else {
-        Color32::WHITE
-    };
-    painter.line_segment(
-        [
-            rect.center() + direction * 7.0,
-            rect.center() + direction * 27.0,
-        ],
-        Stroke::new(3.0_f32, notch_colour),
-    );
     ui.label(
-        egui::RichText::new(format!("{}  {:.1}", label, *value))
-            .monospace()
-            .size(9.0)
+        egui::RichText::new(format!("{:.1}", *value))
+            .font(eg_mono(10.0))
             .color(LNF_INK),
     );
-    let _ = slot;
+    ui.label(
+        egui::RichText::new(label.to_uppercase())
+            .font(eg_mono(8.5))
+            .color(LNF_DIM),
+    );
     changed
 }
 
-fn draw_lnf1_empty_encoder(ui: &mut egui::Ui, _slot: usize, colour: Color32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(88.0, 88.0), Sense::hover());
+fn draw_lnf1_empty_encoder(ui: &mut egui::Ui, _slot: usize) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(58.0), Sense::hover());
     ui.painter_at(rect)
-        .circle_filled(rect.center(), 37.0, colour.gamma_multiply(0.35));
+        .circle_stroke(rect.center(), 20.0, Stroke::new(1.0_f32, LNF_EDGE));
     ui.label(
         egui::RichText::new("—")
-            .monospace()
-            .size(9.0)
+            .font(eg_mono(9.0))
             .color(LNF_DIM),
     );
 }

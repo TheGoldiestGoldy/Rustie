@@ -83,9 +83,9 @@ impl Studio {
 
         egui::SidePanel::left("studio_browser")
             .frame(egui::Frame::default()
-                .fill(INK_1)
-                .stroke(Stroke::new(0.8_f32, STUDIO_BORDER))
-                .inner_margin(egui::Margin::symmetric(13, 12)))
+                .fill(EG_VOID)
+                .stroke(Stroke::new(1.0_f32, EG_LINE))
+                .inner_margin(egui::Margin::symmetric(12, 12)))
             // Video-confirmed drift: egui used the content-measured panel width
             // as its NEXT frame's persisted width. Clamp it explicitly so text
             // and nested scrolling content cannot slowly push the DAW right.
@@ -93,8 +93,8 @@ impl Studio {
             .exact_width(self.browser_width).resizable(false)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("LIBRARY")
-                        .strong().size(11.0).color(STUDIO_DIM));
+                    let (label, _) = ui.allocate_exact_size(Vec2::new(64.0, 14.0), Sense::hover());
+                    eg_label(ui.painter(), label.left_center(), egui::Align2::LEFT_CENTER, "library", EG_ASH);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("↻").on_hover_text("Rescan library").clicked() {
                             refresh = true;
@@ -114,32 +114,60 @@ impl Studio {
                     .desired_width(f32::INFINITY)).on_hover_text("Filter the selected library category. Choose All content to search across categories.");
                 ui.add_space(12.0);
 
-                let sections = [
-                    (BrowserSection::Instruments, "Instruments"),
-                    (BrowserSection::Effects, "Effects"),
-                    (BrowserSection::Plugins, "Plugins"),
-                    (BrowserSection::Samples, "Samples"),
-                    (BrowserSection::Places, "Places"),
-                    (BrowserSection::All, "All content"),
+                let counts = [
+                    None,
+                    Some(BUILTIN_EFFECTS.len()),
+                    Some(self.plugin_paths.len()),
+                    Some(self.sample_paths.len()),
+                    Some(self.sample_roots.len()),
+                    None,
                 ];
-                for (value, title) in sections {
-                    let selected = self.browser_section == value;
-                    let label = egui::RichText::new(title)
-                        .size(12.0)
-                        .color(if selected { ACCENT_BRIGHT } else { STUDIO_TEXT });
-                    if ui.add_sized([ui.available_width(), 25.0],
-                        egui::Button::new(label)
-                            .fill(if selected { ACCENT_TINT } else { INK_1 })
-                            .stroke(Stroke::new(0.8_f32,
-                                if selected { ACCENT_DARK } else { INK_1 })))
-                        .on_hover_text(format!("Browse {title}"))
-                        .clicked() {
-                        self.browser_section = value;
-                    }
+                let sections = [
+                    (BrowserSection::Instruments, "Instr", "Instruments"),
+                    (BrowserSection::Effects, "FX", "Effects"),
+                    (BrowserSection::Plugins, "Plug", "Plugins"),
+                    (BrowserSection::Samples, "Samples", "Samples"),
+                    (BrowserSection::Places, "Places", "Places"),
+                    (BrowserSection::All, "All", "All content"),
+                ];
+                // Six category tiles on a 3 x 2 grid.
+                let gap = 4.0;
+                let tile_w = ((ui.available_width() - 2.0 * gap) / 3.0).floor();
+                for row in sections.chunks(3).zip(counts.chunks(3)) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for ((value, short, title), count) in row.0.iter().zip(row.1) {
+                            let selected = self.browser_section == *value;
+                            let (rect, response) = ui.allocate_exact_size(Vec2::new(tile_w, 44.0), Sense::click());
+                            let painter = ui.painter_at(rect.expand(1.0));
+                            if selected {
+                                let top = EG_EMBER.gamma_multiply(0.14);
+                                let mut mesh = egui::Mesh::default();
+                                mesh.colored_vertex(rect.left_top(), top);
+                                mesh.colored_vertex(rect.right_top(), top);
+                                mesh.colored_vertex(rect.right_bottom(), Color32::TRANSPARENT);
+                                mesh.colored_vertex(rect.left_bottom(), Color32::TRANSPARENT);
+                                mesh.add_triangle(0, 1, 2);
+                                mesh.add_triangle(0, 2, 3);
+                                painter.add(egui::Shape::mesh(mesh));
+                            } else {
+                                painter.rect_filled(rect, 3.0,
+                                    if response.hovered() { EG_GRAPHITE } else { EG_CARBON });
+                            }
+                            painter.rect_stroke(rect, 3.0, Stroke::new(1.0_f32,
+                                if selected { EG_EMBER } else { EG_LINE }), egui::StrokeKind::Inside);
+                            painter.text(rect.left_top() + Vec2::new(6.0, 5.0), egui::Align2::LEFT_TOP,
+                                *short, eg_ui(11.0), EG_BONE);
+                            let count_text = count.map_or_else(|| "··".to_string(), |count| format!("{count:02}"));
+                            painter.text(rect.left_bottom() + Vec2::new(6.0, -4.0), egui::Align2::LEFT_BOTTOM,
+                                count_text, eg_mono(9.5), if selected { EG_EMBER } else { EG_SMOKE });
+                            if response.on_hover_text(format!("Browse {title}")).clicked() {
+                                self.browser_section = *value;
+                            }
+                        }
+                    });
                 }
                 ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(6.0);
 
                 let section = self.browser_section;
                 let show_instruments = matches!(section,
@@ -159,8 +187,7 @@ impl Studio {
                         // wider minimum than the sidebar's allocated viewport.
                         ui.set_max_width(ui.available_width());
                         if show_instruments {
-                            ui.label(egui::RichText::new("INSTRUMENTS")
-                                .size(10.0).strong().color(STUDIO_DIM));
+                            eg_group_row(ui, "instruments", None);
                             self.instrument_rack_browser(
                                 ui,
                                 &query,
@@ -170,11 +197,10 @@ impl Studio {
                             ui.add_space(10.0);
                         }
                         if show_fx {
-                            ui.label(egui::RichText::new("EFFECTS")
-                                .size(10.0).strong().color(STUDIO_DIM));
+                            eg_group_row(ui, "effects", None);
                             for kind in BUILTIN_EFFECTS {
                                 if format!("{} {}", kind.label(), effect_description(kind)).to_lowercase().contains(&query)
-                                    && ui.add_enabled(self.can_add_effect(), egui::Button::new(format!("+  {}", kind.label())))
+                                    && eg_list_row(ui, EgGlyph::Circle, kind.label(), "+ ADD", false, self.can_add_effect())
                                         .on_hover_text(format!("{} · Add to selected track", effect_description(kind)))
                                         .on_disabled_hover_text("Select a track with fewer than eight effects and finish any active take.")
                                         .clicked() {
@@ -184,11 +210,7 @@ impl Studio {
                             ui.add_space(10.0);
                         }
                         if show_plugins {
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new("INSTALLED PLUGINS")
-                                    .size(10.0).strong().color(STUDIO_DIM));
-                                ui.weak(self.plugin_paths.len().to_string());
-                            });
+                            eg_group_row(ui, "installed plugins", Some(self.plugin_paths.len()));
                             let mut matches = self.plugin_paths.iter().filter(|p| p.file_name()
                                 .unwrap_or_default().to_string_lossy()
                                 .to_lowercase().contains(&query));
@@ -200,7 +222,7 @@ impl Studio {
                                     Some("so") => ("VST2", "Render a selected audio or MIDI clip to WAV", true),
                                     _ => ("LV2", "Bundle discovered. This format cannot be loaded by this host.", false),
                                 };
-                                if ui.add_enabled(usable, egui::Button::new(format!("{format}  ·  {label}")).truncate())
+                                if eg_list_row(ui, EgGlyph::Square, &label, format, false, usable)
                                     .on_hover_text(hint).on_disabled_hover_text(hint).clicked() {
                                     select_plugin = Some(path.clone());
                                 }
@@ -215,17 +237,12 @@ impl Studio {
                             ui.add_space(10.0);
                         }
                         if show_samples {
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new("AUDIO SAMPLES")
-                                    .size(10.0).strong().color(STUDIO_DIM));
-                                ui.weak(self.sample_paths.len().to_string());
-                            });
+                            eg_group_row(ui, "audio samples", Some(self.sample_paths.len()));
                             for path in self.sample_paths.iter().filter(|p| p.display()
                                 .to_string().to_lowercase().contains(&query)).take(500) {
                                 let name = path.file_name().unwrap_or_default().to_string_lossy();
-                                if ui.add(egui::Button::new(
-                                    egui::RichText::new(name.as_ref()).size(11.0)).truncate()
-                                    .frame(false))
+                                let tag = path.extension().map(|ext| ext.to_string_lossy().to_uppercase()).unwrap_or_default();
+                                if eg_list_row(ui, EgGlyph::Wave, &name, &tag, false, true)
                                     .on_hover_text(format!("Import: {}", path.display()))
                                     .clicked() { import = Some(path.clone()); }
                             }
@@ -236,8 +253,7 @@ impl Studio {
                             ui.add_space(10.0);
                         }
                         if show_places {
-                            ui.label(egui::RichText::new("PLACES")
-                                .size(10.0).strong().color(STUDIO_DIM));
+                            eg_group_row(ui, "places", None);
                             for path in &self.sample_roots {
                                 if query.is_empty() || path.display().to_string()
                                     .to_lowercase().contains(&query) {
@@ -308,7 +324,7 @@ mod browser_geometry_tests {
     /// panel width between frames when the user has not requested resizing.
     #[test]
     fn browser_does_not_grow_over_idle_frames() {
-        let ctx = egui::Context::default();
+        let ctx = eg_test_context();
         let creation = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut studio = Studio::new(&creation, None);
         studio.browser_ready = true;

@@ -1013,7 +1013,7 @@ impl Studio {
             return;
         }
         if recording.clock.failed.load(Ordering::Acquire) {
-            self.driver = None;
+            self.drop_all_drivers();
             self.playing = false;
             self.finish_recording();
             let outcome = self.error.take().unwrap_or_else(|| self.status.clone());
@@ -1051,7 +1051,7 @@ impl Studio {
             frames
         };
         let seconds = stalled_frames as f64 / self.sample_rate as f64;
-        self.driver = None;
+        self.drop_all_drivers();
         self.playing = false;
         self.finish_recording();
         let outcome = self.error.take().unwrap_or_else(|| self.status.clone());
@@ -1297,7 +1297,7 @@ mod recorder_tests {
         studio.backend = Backend::Alsa;
         studio.add_audio_track();
         let track_id = studio.selected_track.unwrap();
-        let ctx = egui::Context::default();
+        let ctx = eg_test_context();
         for index in 0..75 {
             let track = studio.project.track_mut(track_id).unwrap();
             track.record_input_id = Some(source_id(index).into());

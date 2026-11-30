@@ -1,7 +1,7 @@
 # Rustie Agent Report: 2026-11-23 / LNF-1 piano device
 
-> **Status:** Partial. The native LNF-1 engine and Device panel are implemented and compiled, but this is not an mda/Lost N' Found sample-parity port and parameter persistence/automation remain unfinished.
-> **Workspace:** `/home/johnny/Rusty/rustie-publication-2026-11-22`
+> **Status at task start:** Partial. The native LNF-1 engine and Device panel were implemented and compiled, but parameter persistence was unfinished at that point. The later persistence and live-parameters report records the subsequent persistence and lock-free update work. This is not a sample-parity port of the referenced GPL plug-in.
+> **Workspace:** isolated local publication worktree (absolute path omitted)
 
 ## 1. What I implemented
 

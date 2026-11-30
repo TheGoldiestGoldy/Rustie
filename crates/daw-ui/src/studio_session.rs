@@ -248,9 +248,8 @@ impl Studio {
             .map(|t| (t.id, t.name.clone())).collect::<Vec<_>>();
 
         ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new("LIVE CLIPS").strong().size(13.0).color(OFFWHITE))
+            ui.label(egui::RichText::new("LAUNCH GRID").font(eg_mono(9.0)).color(EG_ASH))
                 .on_hover_text("Launch clips on the selected grid with a 128-frame fade.");
-            ui.separator();
             let layout = self.project.session.as_mut().unwrap();
             let before = layout.quantization;
             egui::ComboBox::from_id_salt("launch_grid").selected_text(format!("{:?}", before)).show_ui(ui, |ui| {
@@ -259,23 +258,23 @@ impl Studio {
                 ui.selectable_value(&mut layout.quantization, LaunchGrid::Bar, "Bar");
             }).response.on_hover_text("Session launch quantization");
             self.dirty |= before != layout.quantization;
-            if ui.add_enabled(layout.scenes.len() < MAX_SCENES, egui::Button::new("＋ Scene")).clicked() {
+            if ui.add_enabled(layout.scenes.len() < MAX_SCENES, egui::Button::new("+ SCENE")).clicked() {
                 let id = (1..=u64::MAX).find(|id| !layout.scenes.contains(id)).unwrap();
                 layout.scenes.push(id);
                 self.dirty = true;
             }
-            if ui.button("Cancel queued").on_hover_text("Keep currently playing clips and cancel pending launches").clicked() {
+            if ui.button("CANCEL QUEUED").on_hover_text("Keep currently playing clips and cancel pending launches").clicked() {
                 let mut launch = SessionLaunch::new(1);
                 launch.tracks.fill(TrackLaunch::Cancel);
                 self.submit_session_launch(launch);
             }
-            if ui.button("■  Stop all").clicked() { stop_all = true; }
-            if ui.button("Mixer").clicked() { self.detail = Detail::Mixer; }
+            if ui.button("STOP ALL").clicked() { stop_all = true; }
+            if ui.button("MIXER").clicked() { self.detail = Detail::Mixer; }
             if ui.button("+ MIDI").clicked() { track_action = Some(TrackAction::AddMidi); }
-            if ui.button("+ Audio").clicked() { track_action = Some(TrackAction::AddAudio); }
-            if ui.button("+ Group").clicked() { track_action = Some(TrackAction::NewGroup(None)); }
+            if ui.button("+ AUDIO").clicked() { track_action = Some(TrackAction::AddAudio); }
+            if ui.button("+ GROUP").clicked() { track_action = Some(TrackAction::NewGroup(None)); }
         });
-        ui.separator();
+        ui.add_space(4.0);
 
         let scene_w = 114.0;
         let count = self.project.tracks.len().max(1) as f32;
@@ -298,6 +297,8 @@ impl Studio {
         let selected_clip = self.selected_clip;
         let active = &self.session_active;
         let meters = &self.session_meters;
+        let track_meters = self.track_meters.clone();
+        let master_meter = self.master_meter;
 
         egui::ScrollArea::both()
             .id_salt("slate_session_surface")
@@ -309,34 +310,30 @@ impl Studio {
                 background_response.context_menu(|ui| empty_track_context_menu(
                     ui, &mut track_action));
                 let painter = ui.painter_at(rect);
-                painter.rect_filled(rect, 0.0, BG_CANVAS);
-                painter.rect_filled(Rect::from_min_size(rect.min,
-                    Vec2::new(width, header_h)), 0.0, BG_HEADER);
-                painter.text(rect.min + Vec2::new(15.0, 16.0),
-                    egui::Align2::LEFT_TOP, "SCENES",
-                    FontId::proportional(11.0), STUDIO_DIM);
+                painter.rect_filled(rect, 0.0, EG_VOID);
+                eg_label(&painter, rect.min + Vec2::new(15.0, 16.0),
+                    egui::Align2::LEFT_TOP, "SCENES", EG_ASH);
 
                 for (track_idx, track) in self.project.tracks.iter_mut().enumerate() {
                     let x = rect.left() + scene_w + track_idx as f32 * track_w;
                     let header = Rect::from_min_size(
                         Pos2::new(x + 3.0, rect.top() + 4.0),
                         Vec2::new(track_w - 6.0, header_h - 8.0));
-                    let color = match track.kind {
-                        TrackKind::Midi => TEAL,
-                        TrackKind::Group => CLIP_PURPLE,
-                        _ => CLIP_PINK,
-                    };
-                    painter.rect_filled(header, 9.0,
-                        if selected_track == Some(track.id) {
-                            ACCENT_TINT
-                        } else { INK_2 });
+                    let color = eg_track_color(track.kind, track_idx);
+                    let is_selected_track = selected_track == Some(track.id);
+                    painter.rect_filled(header, 3.0,
+                        if is_selected_track { EG_EMBER_LO } else { EG_CARBON });
+                    painter.rect_stroke(header, 3.0, Stroke::new(1.0_f32,
+                        if is_selected_track { EG_EMBER } else { EG_LINE }),
+                        egui::StrokeKind::Inside);
                     painter.rect_filled(Rect::from_min_size(header.min,
-                        Vec2::new(3.0, header.height())), 0.0, color);
+                        Vec2::new(header.width(), 3.0)),
+                        egui::CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 },
+                        if track.muted { EG_SMOKE } else { color });
                     let name = if track.name.chars().count() > 17 {
                         format!("{}…", track.name.chars().take(16).collect::<String>())
                     } else { track.name.clone() };
-                    let name = if track.group_id.is_some() { format!("↳ {name}") }
-                        else if track.kind == TrackKind::Group { format!("▣ {name}") }
+                    let name = if track.group_id.is_some() { format!("· {name}") }
                         else { name };
                     let header_response = ui.interact(
                         Rect::from_min_size(header.min, Vec2::new(track_w - 10.0, 26.0)),
@@ -347,28 +344,29 @@ impl Studio {
                     let parent = track.group_id;
                     header_response.context_menu(|ui| track_context_menu(
                         ui, id, kind, parent, &groups, &mut track_action));
-                    painter.text(header.min + Vec2::new(12.0, 9.0),
-                        egui::Align2::LEFT_TOP, name,
-                        FontId::proportional(12.0), OFFWHITE);
-                    painter.text(header.min + Vec2::new(12.0, 29.0),
+                    painter.text(header.min + Vec2::new(12.0, 10.0),
+                        egui::Align2::LEFT_TOP, name, eg_ui(12.5), EG_BONE);
+                    painter.text(header.min + Vec2::new(12.0, 30.0),
                         egui::Align2::LEFT_TOP,
-                        match track.kind {
+                        format!("{:02} {}", track_idx + 1, match track.kind {
                             TrackKind::Midi => "MIDI", TrackKind::Group => "GROUP BUS", _ => "AUDIO",
-                        },
-                        FontId::proportional(9.0), Color32::from_gray(153));
-                    let mut mute_button = egui::Button::new("M").small();
-                    if track.muted { mute_button = mute_button.fill(SUNSET); }
+                        }),
+                        eg_mono(9.0), if is_selected_track { EG_EMBER } else { EG_ASH });
+                    eg_segment_meter(&painter, Rect::from_min_size(
+                        header.min + Vec2::new(12.0, 45.0), Vec2::new(track_w - 65.0, 4.0)),
+                        track_meters.get(&track.id).copied().unwrap_or_default(), 24, false);
+                    let track_id = track.id;
                     if ui.put(Rect::from_min_size(
-                        header.min + Vec2::new(track_w - 69.0, 27.0), Vec2::new(24.0, 21.0)),
-                        mute_button).clicked() {
+                        header.min + Vec2::new(track_w - 69.0, 25.0), Vec2::new(24.0, 22.0)),
+                        |ui: &mut egui::Ui| eg_key(ui, ("session-mute", track_id),
+                            Vec2::new(24.0, 22.0), "M", track.muted, EgKeyStyle::Toggle)).clicked() {
                         track.muted = !track.muted;
                         changed_tracks.push(track.id);
                     }
-                    let mut solo_button = egui::Button::new("S").small();
-                    if track.solo { solo_button = solo_button.fill(TEAL); }
                     if ui.put(Rect::from_min_size(
-                        header.min + Vec2::new(track_w - 42.0, 27.0), Vec2::new(24.0, 21.0)),
-                        solo_button).clicked() {
+                        header.min + Vec2::new(track_w - 42.0, 25.0), Vec2::new(24.0, 22.0)),
+                        |ui: &mut egui::Ui| eg_key(ui, ("session-solo", track_id),
+                            Vec2::new(24.0, 22.0), "S", track.solo, EgKeyStyle::Toggle)).clicked() {
                         track.solo = !track.solo;
                         changed_tracks.push(track.id);
                     }
@@ -382,7 +380,8 @@ impl Studio {
                     if ui.put(Rect::from_min_size(
                         header.min + Vec2::new(track_w - 40.0, 53.0),
                         Vec2::new(29.0, 19.0)),
-                        egui::Button::new("■").small())
+                        |ui: &mut egui::Ui| eg_key(ui, ("session-stop", track_id),
+                            Vec2::new(29.0, 19.0), "■", false, EgKeyStyle::Primary))
                         .on_hover_text("Stop this track").clicked() {
                         stop_track = Some(track.id);
                     }
@@ -410,16 +409,17 @@ impl Studio {
                     let scene_header = Rect::from_min_size(
                         Pos2::new(rect.left(), y),
                         Vec2::new(scene_w, row_h));
-                    painter.rect_filled(scene_header, 0.0,
-                        if scene % 2 == 0 { INK_2 }
-                        else { INK_1 });
+                    painter.rect_filled(scene_header, 0.0, EG_CARBON);
+                    painter.line_segment([scene_header.left_bottom(), scene_header.right_bottom()],
+                        Stroke::new(1.0_f32, EG_LINE));
                     painter.text(scene_header.min + Vec2::new(12.0, 10.0),
-                        egui::Align2::LEFT_TOP, format!("{:02}", scene + 1),
-                        FontId::monospace(12.0), OFFWHITE);
+                        egui::Align2::LEFT_TOP, format!("SCENE {:02}", scene + 1),
+                        eg_mono(10.0), EG_BONE);
                     if ui.put(Rect::from_min_size(
                         scene_header.min + Vec2::new(12.0, 29.0),
                         Vec2::new(91.0, 27.0)),
-                        egui::Button::new("▶  Launch").small())
+                        |ui: &mut egui::Ui| eg_key(ui, ("scene-launch", scene_id),
+                            Vec2::new(91.0, 27.0), "LAUNCH", false, EgKeyStyle::Toggle))
                         .on_hover_text("Launch all clips on this row")
                         .clicked() { launch_scene = Some(scene_id); }
 
@@ -433,31 +433,30 @@ impl Studio {
                         lane_response.context_menu(|ui| track_context_menu(
                             ui, id, track.kind, track.group_id, &groups, &mut track_action));
                         if !matches!(track.kind, TrackKind::Midi | TrackKind::Audio) {
-                            painter.rect_filled(slot, 8.0, INK_2);
+                            painter.rect_filled(slot, 2.0, EG_CARBON);
+                            eg_hatch(&painter, slot, 7.0, Color32::from_white_alpha(10));
                             painter.text(slot.center(), egui::Align2::CENTER_CENTER,
-                                "GROUP BUS", FontId::proportional(11.0), STUDIO_DIM);
+                                "GROUP BUS", eg_mono(9.0), EG_SMOKE);
                             continue;
                         }
                         if let Some(clip) = track.session_slots.get(&scene_id) {
                             let is_active = active.get(&track.id) == Some(&clip.id);
                             let (_, is_queued, _) = meters.get(&clip.id).map_or((false, false, 0), |m| m.state());
                             let is_selected = selected_clip == Some(clip.id);
-                            let color = if track.kind == TrackKind::Midi {
-                                match track_idx % 3 {
-                                    0 => MIDI_GREEN,
-                                    1 => CLIP_PURPLE,
-                                    _ => ACCENT_DARK,
-                                }
-                            } else { CLIP_PINK };
-                            painter.rect_filled(slot, 8.0,
-                                if is_active { ACCENT_DARK }
-                                else { color });
-                            painter.rect_stroke(slot, 8.0,
-                                Stroke::new(if is_selected { 1.5_f32 } else { 0.7_f32 },
-                                    if is_active { ACCENT_BRIGHT }
-                                    else if is_selected { OFFWHITE }
-                                    else { STUDIO_BORDER }),
+                            let tone = if track.muted { EG_SMOKE }
+                                else if is_active { EG_EMBER }
+                                else { eg_track_color(track.kind, track_idx) };
+                            painter.rect_filled(slot, 2.0,
+                                if is_active { EG_EMBER_LO } else { EG_GRAPHITE });
+                            painter.rect_filled(Rect::from_min_size(slot.min,
+                                Vec2::new(slot.width(), 14.0)),
+                                egui::CornerRadius { nw: 2, ne: 2, sw: 0, se: 0 }, tone);
+                            painter.rect_stroke(slot, 2.0,
+                                Stroke::new(1.0_f32, if is_active { EG_EMBER } else { EG_LINE2 }),
                                 egui::StrokeKind::Inside);
+                            if is_selected {
+                                eg_crop_marks(&painter, slot, EG_EMBER);
+                            }
                             let title = match &clip.kind {
                                 ClipKind::Midi(_) => track.name.clone(),
                                 ClipKind::Audio(audio) => audio.source.file_stem()
@@ -466,23 +465,24 @@ impl Studio {
                             let label = if title.chars().count() > 15 {
                                 format!("{}…", title.chars().take(14).collect::<String>())
                             } else { title };
-                            painter.text(slot.min + Vec2::new(12.0, 8.0),
-                                egui::Align2::LEFT_TOP, label,
-                                FontId::proportional(12.0), OFFWHITE);
-                            painter.text(slot.min + Vec2::new(12.0, 30.0),
-                                egui::Align2::LEFT_TOP,
-                                if is_queued && is_active { "◷ stopping" } else if is_queued { "◷ queued" }
-                                else if is_active && playing { "● looping" }
-                                else if is_active { "● armed" } else { "launch clip" },
-                                FontId::proportional(10.0),
-                                if is_active { ACCENT_BRIGHT }
-                                else { Color32::from_gray(161) });
+                            painter.text(slot.min + Vec2::new(6.0, 7.5),
+                                egui::Align2::LEFT_CENTER, label.to_uppercase(),
+                                eg_mono(9.5), EG_VOID);
+                            let status = if is_queued && is_active { "STOPPING" } else if is_queued { "QUEUED" }
+                                else if is_active && playing { "LOOPING" }
+                                else if is_active { "ARMED" } else { "READY" };
+                            let status_pos = slot.min + Vec2::new(12.0, 30.0);
+                            eg_led(&painter, status_pos, is_active || is_queued,
+                                if is_queued { EG_AMBER } else { EG_EMBER });
+                            painter.text(status_pos + Vec2::new(9.0, 0.0),
+                                egui::Align2::LEFT_CENTER, status, eg_mono(9.0),
+                                if is_active { EG_EMBER_HI } else if is_queued { EG_AMBER } else { EG_ASH });
                             if is_active && playing {
                                 let progress = meters.get(&clip.id).map_or(0.0, |m| m.progress(playhead));
-                                painter.rect_filled(Rect::from_min_size(
-                                    Pos2::new(slot.left() + 6.0, slot.bottom() - 4.0),
-                                    Vec2::new((slot.width() - 12.0) * progress, 2.0)),
-                                    1.0, ACCENT);
+                                let y = slot.bottom() - 5.0;
+                                eg_glow_line(&painter, [Pos2::new(slot.left() + 6.0, y),
+                                    Pos2::new(slot.left() + 6.0 + (slot.width() - 12.0) * progress, y)],
+                                    2.0, EG_EMBER);
                             }
                             let clip_response = ui.interact(slot,
                                 egui::Id::new(("session_select", clip.id)), Sense::click());
@@ -495,21 +495,21 @@ impl Studio {
                                     parent: track.group_id, can_split: false }, &groups,
                                 &mut track_action, &mut clip_action));
                             if ui.put(Rect::from_min_size(Pos2::new(slot.right() - 39.0,
-                                slot.top() + 8.0), Vec2::new(32.0, 34.0)),
-                                egui::Button::new("▶").small())
+                                slot.top() + 18.0), Vec2::new(32.0, 30.0)),
+                                |ui: &mut egui::Ui| eg_key(ui, ("clip-launch", clip.id),
+                                    Vec2::new(32.0, 30.0), "▶", is_active, EgKeyStyle::Primary))
                                 .on_hover_text("Launch this clip in the live engine")
                                 .clicked() {
                                 launch_clip = Some((track.id, clip.id));
                             }
                         } else {
-                            painter.rect_filled(slot, 8.0, INK_1);
-                            painter.rect_stroke(slot, 8.0,
-                                Stroke::new(0.65_f32, GRID_FAINT), egui::StrokeKind::Inside);
+                            painter.rect_stroke(slot, 2.0,
+                                Stroke::new(1.0_f32, EG_LINE), egui::StrokeKind::Inside);
                             {
                                 let title = if track.kind == TrackKind::Midi {
-                                    "＋ New MIDI clip"
+                                    "+ NEW MIDI CLIP"
                                 } else {
-                                    "＋ Import audio"
+                                    "+ IMPORT AUDIO"
                                 };
                                 if ui.put(Rect::from_min_size(
                                     Pos2::new(slot.left() + 9.0, slot.top() + 12.0),
@@ -528,13 +528,16 @@ impl Studio {
                 let bottom = rect.top() + header_h + scenes as f32 * row_h;
                 let master_rect = Rect::from_min_size(Pos2::new(rect.left() + 3.0, bottom + 5.0),
                     Vec2::new(scene_w - 6.0, 53.0));
-                painter.rect_filled(master_rect, 8.0, INK_3);
-                painter.text(master_rect.min + Vec2::new(11.0, 11.0),
-                    egui::Align2::LEFT_TOP, "MASTER",
-                    FontId::proportional(12.0), OFFWHITE);
-                painter.text(master_rect.min + Vec2::new(11.0, 30.0),
-                    egui::Align2::LEFT_TOP, "Stereo", FontId::proportional(10.0),
-                    Color32::from_gray(150));
+                painter.rect_filled(master_rect, 3.0, EG_CARBON);
+                painter.rect_filled(Rect::from_min_size(master_rect.min,
+                    Vec2::new(3.0, master_rect.height())), 0.0, EG_EMBER);
+                painter.text(master_rect.min + Vec2::new(11.0, 9.0),
+                    egui::Align2::LEFT_TOP, "MASTER", eg_display(12.0), EG_BONE);
+                painter.text(master_rect.min + Vec2::new(11.0, 27.0),
+                    egui::Align2::LEFT_TOP, "STEREO", eg_mono(8.5), EG_ASH);
+                eg_segment_meter(&painter, Rect::from_min_size(
+                    master_rect.min + Vec2::new(11.0, 42.0), Vec2::new(scene_w - 28.0, 4.0)),
+                    master_meter, 16, false);
             });
         if let Some((track, clip)) = select {
             self.selected_track = Some(track);

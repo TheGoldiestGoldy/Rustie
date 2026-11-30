@@ -416,27 +416,33 @@ impl Studio {
         }
         if let Some(track) = self.project.track_mut(id) {
             for (index, effect) in track.effects.iter_mut().enumerate() {
-                ui.group(|ui| {
+                eg_panel_frame().show(ui, |ui| {
                     if !editing {
                         ui.disable();
                     }
                     ui.horizontal(|ui| {
-                        let state = if effect.enabled {
-                            "Enabled"
-                        } else {
-                            "Bypassed"
-                        };
-                        changed |= ui
-                            .checkbox(&mut effect.enabled, state)
+                        if eg_key(ui, ("fx-power", id, index), Vec2::new(30.0, 22.0),
+                            "ON", effect.enabled, EgKeyStyle::Toggle)
                             .on_hover_text("Bypass or enable this insert")
-                            .changed();
+                            .clicked()
+                        {
+                            effect.enabled = !effect.enabled;
+                            changed = true;
+                        }
                         ui.label(
-                            egui::RichText::new(effect.kind.label())
-                                .strong()
-                                .color(ACCENT_BRIGHT)
-                                .size(12.0),
+                            egui::RichText::new(format!("{:02}", index + 1))
+                                .font(eg_mono(10.0))
+                                .color(EG_ASH),
                         );
-                        ui.weak(format!("  {:02}", index + 1));
+                        ui.label(
+                            egui::RichText::new(effect.kind.label().to_uppercase())
+                                .font(eg_display(13.0))
+                                .color(if effect.enabled { EG_BONE } else { EG_SMOKE }),
+                        );
+                        if !effect.enabled {
+                            ui.label(egui::RichText::new("BYPASSED")
+                                .font(eg_mono(9.0)).color(EG_SMOKE));
+                        }
                         ui.add_space(5.0);
                         if ui
                             .add_enabled(index > 0, egui::Button::new("Up"))
@@ -462,23 +468,13 @@ impl Studio {
                     });
                     match effect.kind {
                         BuiltinEffectKind::Eq3 => {
-                            ui.horizontal_wrapped(|ui| {
+                            ui.horizontal(|ui| {
                                 for (band, label) in ["LOW", "MID", "HIGH"].iter().enumerate() {
-                                    ui.label(
-                                        egui::RichText::new(*label).size(10.0).color(STUDIO_DIM),
-                                    );
-                                    changed |= ui
-                                        .add(
-                                            egui::Slider::new(
-                                                &mut effect.gains_db[band],
-                                                -24.0..=24.0,
-                                            )
-                                            .step_by(0.5)
-                                            .max_decimals(1)
-                                            .suffix(" dB"),
-                                        )
-                                        .on_hover_text("Gain for this EQ band; 0 dB = neutral")
-                                        .changed();
+                                    let gain = &mut effect.gains_db[band];
+                                    changed |= eg_device_knob(ui, ("eq3", id, index, band), label,
+                                        gain, -24.0..=24.0, 0.0,
+                                        |v| format!("{v:+.1} dB"),
+                                        "Gain for this EQ band; 0 dB = neutral. Double-click resets.");
                                 }
                             });
                         }
@@ -511,30 +507,27 @@ impl Studio {
                             });
                         }
                         BuiltinEffectKind::VocalReverb | BuiltinEffectKind::GuitarReverb => {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.small("Dry / wet");
-                                changed |= ui
-                                    .add(
-                                        egui::Slider::new(&mut effect.wet, 0.0..=1.0)
-                                            .max_decimals(2),
-                                    )
-                                    .on_hover_text("Dry/wet blend")
-                                    .changed();
-                                ui.small("Decay");
-                                changed |= ui
-                                    .add(
-                                        egui::DragValue::new(&mut effect.decay_s)
-                                            .range(0.2..=8.0)
-                                            .speed(0.02)
-                                            .suffix(" s"),
-                                    )
-                                    .on_hover_text("Approximate decay time")
-                                    .changed();
-                                ui.small("Damping");
-                                changed |= ui
-                                    .add(egui::Slider::new(&mut effect.tone, 0.0..=1.0))
-                                    .on_hover_text("Higher values make the reverb tail darker")
-                                    .changed();
+                            let defaults = daw_core::BuiltinEffect::new(effect.kind);
+                            ui.horizontal(|ui| {
+                                let (lcd, _) = ui.allocate_exact_size(Vec2::new(150.0, 58.0), Sense::hover());
+                                let painter = ui.painter_at(lcd);
+                                eg_lcd_backdrop(&painter, lcd);
+                                eg_dot_matrix(&painter, lcd.left_top() + Vec2::new(10.0, 10.0),
+                                    &format!("{:.1}S", effect.decay_s), 3.0, EG_EMBER, true);
+                                eg_dot_matrix(&painter, lcd.left_top() + Vec2::new(10.0, 38.0),
+                                    &format!("MIX {:.0}", effect.wet * 100.0), 1.6, EG_EMBER_HI, false);
+                                eg_scanlines(&painter, lcd);
+                                ui.add_space(6.0);
+                                changed |= eg_device_knob(ui, ("verb-mix", id, index), "MIX",
+                                    &mut effect.wet, 0.0..=1.0, defaults.wet,
+                                    |v| format!("{:.0}%", v * 100.0), "Dry/wet blend. Double-click resets.");
+                                changed |= eg_device_knob(ui, ("verb-decay", id, index), "DECAY",
+                                    &mut effect.decay_s, 0.2..=8.0, defaults.decay_s,
+                                    |v| format!("{v:.1} s"), "Approximate decay time. Double-click resets.");
+                                changed |= eg_device_knob(ui, ("verb-damp", id, index), "DAMP",
+                                    &mut effect.tone, 0.0..=1.0, defaults.tone,
+                                    |v| format!("{:.0}", v * 100.0),
+                                    "Higher values make the reverb tail darker. Double-click resets.");
                             });
                         }
                     }
@@ -676,7 +669,7 @@ mod eq8_interaction_tests {
 
     #[test]
     fn dragging_a_handle_changes_only_that_gain_and_empty_plot_clicks_are_inert() {
-        let ctx = egui::Context::default();
+        let ctx = eg_test_context();
         let mut gains = [0.0; 8];
         let mut render = |events: Vec<egui::Event>| {
             let mut bounds = Rect::NOTHING;
@@ -747,7 +740,7 @@ fn hardware_panel_and_playback_survive_repeated_input_discovery() {
 
     let mut studio = Studio::with_sample_rate(44_100);
     studio.add_audio_track();
-    let ctx = egui::Context::default();
+    let ctx = eg_test_context();
     let _ = ctx.run(egui::RawInput::default(), |ctx| {
         egui::CentralPanel::default().show(ctx, |ui| studio.draw_hardware_controls(ui));
     });
@@ -776,4 +769,39 @@ fn hardware_panel_and_playback_survive_repeated_input_discovery() {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// Labelled dark knob for a device parameter in `range`, with value readout.
+/// Double-click returns to `default`. Returns true when the value changed.
+#[allow(clippy::too_many_arguments)]
+fn eg_device_knob(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    default: f32,
+    format: impl Fn(f32) -> String,
+    hover: &str,
+) -> bool {
+    let (min, max) = (*range.start(), *range.end());
+    let span = (max - min).max(f32::EPSILON);
+    let mut changed = false;
+    ui.push_id(id_salt, |ui| {
+        ui.vertical_centered(|ui| {
+            ui.set_width(58.0);
+            let mut normal = ((*value - min) / span).clamp(0.0, 1.0);
+            let response = eg_knob(ui, &mut normal, 38.0, false).on_hover_text(hover);
+            if response.double_clicked() {
+                *value = default.clamp(min, max);
+                changed = true;
+            } else if response.changed() {
+                *value = (min + normal * span).clamp(min, max);
+                changed = true;
+            }
+            ui.label(egui::RichText::new(format(*value)).font(eg_mono(9.5)).color(EG_BONE));
+            ui.label(egui::RichText::new(label).font(eg_mono(8.5)).color(EG_ASH));
+        });
+    });
+    changed
 }

@@ -534,6 +534,8 @@ pub struct AudioGraph {
     outgoing: Vec<Vec<usize>>,
     topological_order: Vec<usize>,
     scratch: Vec<StereoFrame>,
+    /// Post-fader peak of each node since the last publish. Sized at build time.
+    node_peaks: Vec<f32>,
     master: usize,
 }
 
@@ -546,6 +548,24 @@ impl AudioGraph {
 
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
+    }
+
+    /// Store each node's peak since the last call into `slots` as
+    /// `(node id << 32) | peak bits`, mark unused slots empty, and reset.
+    /// Realtime-safe: no allocation, relaxed atomics only.
+    pub(crate) fn publish_node_peaks(&mut self, slots: &crate::engine::NodePeaks) {
+        let slots = slots.slots();
+        for (index, slot) in slots.iter().enumerate() {
+            let value = match (self.nodes.get(index), self.node_peaks.get_mut(index)) {
+                (Some(node), Some(peak)) => {
+                    let packed = (u64::from(node.id) << 32) | u64::from(peak.to_bits());
+                    *peak = 0.0;
+                    packed
+                }
+                _ => crate::engine::NodePeaks::EMPTY,
+            };
+            slot.store(value, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     pub fn delay_for_route(&self, from: u32, to: u32) -> Option<usize> {
@@ -728,6 +748,10 @@ impl AudioGraph {
             result.left *= node.gain * if node.pan > 0.0 { 1.0 - node.pan } else { 1.0 };
             result.right *= node.gain * if node.pan < 0.0 { 1.0 + node.pan } else { 1.0 };
             self.scratch[index] = result;
+            let peak = result.left.abs().max(result.right.abs());
+            if peak.is_finite() && peak > self.node_peaks[index] {
+                self.node_peaks[index] = peak;
+            }
             for &edge_id in &self.outgoing[index] {
                 let edge = &mut self.edges[edge_id];
                 let signal = edge.delay.process(result.scaled(edge.gain));
@@ -886,6 +910,7 @@ impl GraphBuilder {
         Ok(AudioGraph {
             sample_rate: self.sample_rate,
             scratch: vec![StereoFrame::ZERO; count],
+            node_peaks: vec![0.0; count],
             nodes: self.nodes,
             edges,
             outgoing,
