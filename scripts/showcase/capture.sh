@@ -87,10 +87,32 @@ glide 897 770 1180 930 30
 record_wait
 key space
 
-# Video with sound for the tour site, and a silent GIF for the README.
-ffmpeg -y -loglevel error -i "$SHOWCASE_DIR/tour.mkv" -vf "scale=1540:-2" -c:v libx264 -preset slow -crf 23 \
+# Clean sound. With Rusty's short fixed PulseAudio period, a loaded headless
+# machine drops samples (heard as static) even though the picture is fine.
+# Pulse's default buffer never drops out but adds latency, so record the same
+# playback again that way and line it up with the video's audio.
+pkill -x daw-ui; sleep 1
+export RUSTIE_PULSE_DEFAULT_BUFFER=1
+launch
+seek_bar5
+parec -d null.monitor --format=float32le --channels=2 --rate=44100 >"$SHOWCASE_DIR/clean.f32" &
+PAREC=$!; sleep 0.5
+key space; sleep 38
+kill "$PAREC"; key space
+unset RUSTIE_PULSE_DEFAULT_BUFFER
+
+ffmpeg -y -loglevel error -i "$SHOWCASE_DIR/tour.mkv" -vn -ac 1 -ar 44100 -f f32le "$SHOWCASE_DIR/video-audio.f32"
+ffmpeg -y -loglevel error -f f32le -ar 44100 -ac 2 -i "$SHOWCASE_DIR/clean.f32" -ac 1 -f f32le "$SHOWCASE_DIR/clean-mono.f32"
+SHIFT=$(python3 scripts/showcase/align_audio.py "$SHOWCASE_DIR/video-audio.f32" "$SHOWCASE_DIR/clean-mono.f32")
+echo "clean take lags the video's audio by ${SHIFT}s"
+
+# Video with the clean sound for the tour site, the song, and a silent GIF.
+ffmpeg -y -loglevel error -i "$SHOWCASE_DIR/tour.mkv" -ss "$SHIFT" -f f32le -ar 44100 -ac 2 -i "$SHOWCASE_DIR/clean.f32" \
+  -map 0:v -map 1:a -shortest -vf "scale=1540:-2" -c:v libx264 -preset slow -crf 23 \
   -pix_fmt yuv420p -movflags +faststart -c:a aac -b:a 160k "$OUT/rusty-playing.mp4"
-ffmpeg -y -loglevel error -i "$SHOWCASE_DIR/tour.mkv" -vn -c:a libmp3lame -b:a 192k "$OUT/ember-night.mp3"
+ffmpeg -y -loglevel error -f f32le -ar 44100 -ac 2 -i "$SHOWCASE_DIR/clean.f32" \
+  -af "silenceremove=start_periods=1:start_threshold=-60dB,atrim=0:37,afade=t=out:st=35:d=2" \
+  -c:a libmp3lame -b:a 192k "$OUT/ember-night.mp3"
 ffmpeg -y -loglevel error -i "$SHOWCASE_DIR/tour.mkv" \
   -vf "fps=12,scale=960:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=128:stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle" \
   "$OUT/rusty-playing.gif"
