@@ -499,6 +499,27 @@ def build_group_kits(kit: dict, pool: list[str], group: int | None) -> list[dict
 # ------------------------------------------------------------------ build
 
 
+SFZ_SAMPLE = re.compile(r"sample=(.+?)(?=\s+[A-Za-z_0-9]+=|\s*<|\s*$)")
+
+
+def sfz_missing_samples(sfz: Path) -> str | None:
+    """A short reason when none of the samples an SFZ names exist (an upstream
+    file shipped without its audio), else None. Files using #include or
+    default_path are left for the player to judge."""
+    text = sfz.read_text(errors="replace")
+    if "#include" in text or "default_path" in text:
+        return None
+    names = []
+    for line in text.splitlines():
+        line = line.split("//", 1)[0]
+        names += [m.group(1).strip() for m in SFZ_SAMPLE.finditer(line)]
+    names = [n for n in names if not n.startswith("*")]
+    if not names:
+        return None
+    found = sum((sfz.parent / n.replace("\\", "/")).is_file() for n in names)
+    return None if found else f"0 of {len(names)} sample files present"
+
+
 def match(rel: str, pattern: str) -> bool:
     return fnmatch.fnmatchcase(rel, pattern) or (pattern.startswith("**/") and fnmatch.fnmatchcase(rel, pattern[3:]))
 
@@ -587,10 +608,16 @@ def build_pack(src: dict, tree: Path, content: Path, dedup: dict) -> dict:
             dedup[digest] = asset["id"]
         assets.append(asset)
         audio_rel.append(short)
+    skipped: list[dict] = []
     for rule in spec.get("instruments", []):
         for sfz in sorted(p for p in (staging).rglob("*.sfz")):
             rel = str(sfz.relative_to(staging)).replace(os.sep, "/")
             if match(rel, rule["sfz_glob"]) and not any(i["sfz"] == rel for i in instruments):
+                missing = sfz_missing_samples(sfz)
+                if missing:
+                    skipped.append({"sfz": rel, "reason": f"upstream does not ship its samples ({missing})"})
+                    log(f"{src['id']}: skipping {rel}: samples missing upstream ({missing})")
+                    continue
                 instruments.append({"name": sfz.stem.replace("_", " "), "sfz": rel, "family": rule.get("family", "")})
     kits = build_kits(spec, audio_rel)
     sharealike = "SA" in src["license"]
@@ -633,6 +660,7 @@ def build_pack(src: dict, tree: Path, content: Path, dedup: dict) -> dict:
         "unique_asset_count": len(unique),
         "kits": kits,
         "instruments": instruments,
+        "skipped_instruments": skipped,
         "built": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "tool": f"rusty_content.py {TOOL_VERSION}",
     }
