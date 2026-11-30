@@ -22,7 +22,31 @@ pub struct Project {
     pub metronome_volume: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<crate::session::Session>,
+    /// Arrangement loop bracket. Older projects have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrangement_loop: Option<ArrangementLoop>,
     pub tracks: Vec<Track>,
+}
+
+/// Loop bracket on the Arrangement timeline, in musical time so it follows
+/// tempo changes. Playback wraps from `end` back to `start` while enabled.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ArrangementLoop {
+    pub start: MusicalTime,
+    pub end: MusicalTime,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+}
+
+impl ArrangementLoop {
+    /// A loop is only playable when it spans a positive length.
+    pub fn is_valid(&self) -> bool {
+        self.start.ticks() >= 0 && self.end.ticks() > self.start.ticks()
+    }
+
+    pub fn active(&self) -> bool {
+        self.enabled && self.is_valid()
+    }
 }
 
 fn default_metronome_volume() -> f32 {
@@ -39,6 +63,7 @@ impl Project {
             metronome_enabled: false,
             metronome_volume: default_metronome_volume(),
             session: Some(crate::session::Session::default()),
+            arrangement_loop: None,
             tracks: Vec::new(),
         }
     }
@@ -198,6 +223,112 @@ pub struct Track {
     /// `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instrument: Option<BuiltinInstrument>,
+    /// Arrangement automation lanes. Old projects have none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub automation: Vec<AutomationLane>,
+}
+
+/// Parameters a track automation lane can drive during Arrangement playback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AutomationTarget {
+    /// Track fader gain, the same linear scale as `Track::volume` (0..=2).
+    Volume,
+    /// Track pan, -1 (left) ..= 1 (right).
+    Pan,
+}
+
+impl AutomationTarget {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Volume => "VOLUME",
+            Self::Pan => "PAN",
+        }
+    }
+
+    pub fn range(self) -> (f32, f32) {
+        match self {
+            Self::Volume => (0.0, 2.0),
+            Self::Pan => (-1.0, 1.0),
+        }
+    }
+
+    pub fn clamp(self, value: f32) -> f32 {
+        let (lo, hi) = self.range();
+        if value.is_finite() {
+            value.clamp(lo, hi)
+        } else {
+            lo.max(0.0).min(hi)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AutomationPoint {
+    pub time: MusicalTime,
+    pub value: f32,
+}
+
+/// Breakpoint envelope with straight segments between points. Before the
+/// first point the first value holds, after the last point the last holds.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AutomationLane {
+    pub target: AutomationTarget,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub points: Vec<AutomationPoint>,
+}
+
+impl AutomationLane {
+    pub fn new(target: AutomationTarget) -> Self {
+        Self {
+            target,
+            enabled: true,
+            points: Vec::new(),
+        }
+    }
+
+    /// Insert or replace a point, keeping points sorted by time. Returns its index.
+    pub fn set_point(&mut self, time: MusicalTime, value: f32) -> usize {
+        let value = self.target.clamp(value);
+        let time = MusicalTime::from_ticks(time.ticks().max(0));
+        match self
+            .points
+            .binary_search_by_key(&time.ticks(), |p| p.time.ticks())
+        {
+            Ok(index) => {
+                self.points[index].value = value;
+                index
+            }
+            Err(index) => {
+                self.points.insert(index, AutomationPoint { time, value });
+                index
+            }
+        }
+    }
+
+    /// Restore sort order after a point was dragged in time.
+    pub fn sort(&mut self) {
+        self.points.sort_by_key(|p| p.time.ticks());
+        self.points.dedup_by_key(|p| p.time.ticks());
+    }
+
+    pub fn value_at(&self, time: MusicalTime) -> Option<f32> {
+        let t = time.ticks();
+        let first = self.points.first()?;
+        if t <= first.time.ticks() {
+            return Some(first.value);
+        }
+        for pair in self.points.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            if t <= b.time.ticks() {
+                let span = (b.time.ticks() - a.time.ticks()).max(1) as f32;
+                let f = (t - a.time.ticks()) as f32 / span;
+                return Some(a.value + (b.value - a.value) * f);
+            }
+        }
+        self.points.last().map(|p| p.value)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -250,6 +381,7 @@ impl Track {
             record_input_channels: RecordInputChannels::default(),
             live_clap: None,
             instrument: None,
+            automation: Vec::new(),
         }
     }
 }
@@ -262,6 +394,8 @@ pub enum BuiltinEffectKind {
     Eq8,
     VocalReverb,
     GuitarReverb,
+    /// Feed-forward peak compressor with a gain-reduction meter.
+    Compressor,
 }
 
 impl BuiltinEffectKind {
@@ -271,6 +405,7 @@ impl BuiltinEffectKind {
             Self::Eq8 => "EQ8",
             Self::VocalReverb => "Vocal Reverb",
             Self::GuitarReverb => "Guitar Reverb",
+            Self::Compressor => "COMP",
         }
     }
 }
@@ -288,6 +423,31 @@ pub struct BuiltinEffect {
     pub decay_s: f32,
     #[serde(default = "default_effect_tone")]
     pub tone: f32,
+    /// Compressor threshold in dBFS.
+    #[serde(default = "default_comp_threshold")]
+    pub threshold_db: f32,
+    /// Compressor ratio, N:1.
+    #[serde(default = "default_comp_ratio")]
+    pub ratio: f32,
+    #[serde(default = "default_comp_attack")]
+    pub attack_ms: f32,
+    #[serde(default = "default_comp_release")]
+    pub release_ms: f32,
+    #[serde(default)]
+    pub makeup_db: f32,
+}
+
+fn default_comp_threshold() -> f32 {
+    -18.0
+}
+fn default_comp_ratio() -> f32 {
+    4.0
+}
+fn default_comp_attack() -> f32 {
+    10.0
+}
+fn default_comp_release() -> f32 {
+    120.0
 }
 
 fn default_effect_enabled() -> bool {
@@ -318,6 +478,11 @@ impl BuiltinEffect {
                 _ => 1.8,
             },
             tone: 0.5,
+            threshold_db: default_comp_threshold(),
+            ratio: default_comp_ratio(),
+            attack_ms: default_comp_attack(),
+            release_ms: default_comp_release(),
+            makeup_db: 0.0,
         }
     }
 }

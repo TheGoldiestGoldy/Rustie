@@ -54,7 +54,7 @@ cargo build --locked --release -p daw-ui -p daw-plugin-host
 ./target/release/daw-ui --session
 ```
 
-Build the UI and worker together. For a versioned local app-menu installation from a clean committed checkout, run `./scripts/install-rusty-local.sh`. [Installation](docs/RUSTY_DESKTOP_INSTALL.md) · [First session](docs/GETTING_STARTED.md)
+Build the UI and worker together. For a versioned local app-menu installation from a clean committed checkout, run `./scripts/install-rusty-local.sh`, or `./scripts/bootstrap-rusty.sh` to also install the build packages and Rust first. [Installation](docs/RUSTY_DESKTOP_INSTALL.md) · [First session](docs/GETTING_STARTED.md)
 
 ```bash
 cargo fmt --all -- --check
@@ -84,4 +84,4 @@ The 21 November integration baseline passed **154 tests**, including **eight rea
 
 ## License and distribution
 
-The repository retains its existing **MIT OR Apache-2.0** license declaration and license texts. Complete contributor-rights confirmation and dependency/distribution notices remain release gates. Installed plug-ins, commercial banks, personal songs and microphone recordings are not included. [License/asset notes](docs/LEGAL_AND_ASSETS.md) · [Dependency register](THIRD_PARTY_NOTICES.md)
+Rusty is free software under the **GNU General Public License v3.0 or later** ([`LICENSE`](LICENSE)). You may share and change it, and anyone who distributes a changed version must share its source under the same licence. The owner confirmed contributor rights on 29 November 2026 ([record](docs/CONTRIBUTOR_RIGHTS.md)), and complete dependency notices ship with every install. Installed plug-ins, commercial banks, personal songs and microphone recordings are not included. [License/asset notes](docs/LEGAL_AND_ASSETS.md) · [Dependency register](THIRD_PARTY_NOTICES.md)

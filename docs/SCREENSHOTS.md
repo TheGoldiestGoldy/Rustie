@@ -28,6 +28,18 @@ The channel meters follow the faders (100%, 34% and 22%).
 
 ![Ember/Grid session grid with header-band clip slots and launch keys](screenshots/ember-grid-session.png)
 
+### Loop bracket, automation lanes and piano roll (29 November, stacked PR)
+
+Debug build under Xvfb at 1600x1000, demo project with a loop from bar 2 to bar 6, a volume lane on track 1 and a pan lane on track 2. The loop key in the transport and the toolbar key are lit; the amber bracket sits in the top band of the ruler. The piano roll below uses the light-chassis keyboard, dot grid, bone notes and the root-row highlight.
+
+![Loop bracket, automation lanes and Ember/Grid piano roll](screenshots/ember-grid-loop-automation-piano.png)
+
+### COMP device
+
+The needle rests at 0 because the container has no audio device, so nothing was playing.
+
+![COMP device with gain-reduction needle and five knobs](screenshots/ember-grid-comp.png)
+
 ## 22 November: microphone workflow candidate
 
 The mic agent captured these in a native GUI acceptance run against base `bf52dee0003b` plus its working-tree mic changes. The title's base SHA alone does **not** reproduce that candidate. These captures predate the final combined mic/seek snapshot and are labeled accordingly. The QA media itself is not published.

@@ -84,13 +84,16 @@ impl Studio {
         let mut action: Option<PianoEdit> = None;
         let notes = midi.notes.clone();
 
+        // Ember/Grid toolbar: display-face title, keys for toggles, mono
+        // labels that whisper and values that speak.
         ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new("▥  PIANO ROLL")
-                .strong().size(12.0).color(ACCENT));
-            ui.separator();
-            ui.label(egui::RichText::new("SCALE").size(10.0).weak());
+            ui.label(egui::RichText::new("PIANO ROLL").font(eg_display(13.0)).color(EG_BONE));
+            ui.label(egui::RichText::new(format!("{:02} NOTES", notes.len()))
+                .font(eg_mono(9.5)).color(EG_ASH));
+            ui.add_space(EG_GRID);
+            ui.label(egui::RichText::new("SCALE").font(eg_mono(9.0)).color(EG_ASH));
             egui::ComboBox::from_id_salt("piano_root")
-                .selected_text(PIANO_NAMES[root as usize])
+                .selected_text(egui::RichText::new(PIANO_NAMES[root as usize]).font(eg_mono(11.0)))
                 .width(46.0).show_ui(ui, |ui| {
                     for (i, name) in PIANO_NAMES.iter().enumerate() {
                         if ui.selectable_value(&mut root, i as u8, *name).changed() {
@@ -99,29 +102,41 @@ impl Studio {
                     }
                 });
             egui::ComboBox::from_id_salt("piano_mode")
-                .selected_text(format!("{mode:?}"))
+                .selected_text(egui::RichText::new(format!("{mode:?}").to_uppercase()).font(eg_mono(11.0)))
                 .width(116.0).show_ui(ui, |ui| {
                     for value in ScaleMode::ALL {
                         if ui.selectable_value(&mut mode, value, format!("{value:?}"))
                             .changed() { changed_scale = true; }
                     }
                 });
-            ui.separator();
-            ui.toggle_value(&mut self.scale_highlight, "◈ Highlight");
-            ui.toggle_value(&mut self.fold, "Fold");
-            ui.toggle_value(&mut self.scale_lock, "♮ In key");
-            ui.separator();
-            ui.label("Grid");
-            egui::ComboBox::from_id_salt("piano_grid").selected_text(self.piano_grid.label())
+            ui.add_space(EG_GRID);
+            let key = Vec2::new(78.0, 24.0);
+            if eg_key(ui, "piano-highlight", key, "HIGHLIGHT", self.scale_highlight, EgKeyStyle::Toggle)
+                .on_hover_text("Tint rows in the scale; the root row is ember").clicked() {
+                self.scale_highlight = !self.scale_highlight;
+            }
+            if eg_key(ui, "piano-fold", Vec2::new(54.0, 24.0), "FOLD", self.fold, EgKeyStyle::Toggle)
+                .on_hover_text("Show only the pitches in the scale").clicked() {
+                self.fold = !self.fold;
+            }
+            if eg_key(ui, "piano-in-key", Vec2::new(64.0, 24.0), "IN KEY", self.scale_lock, EgKeyStyle::Toggle)
+                .on_hover_text("Only allow drawing notes in the scale").clicked() {
+                self.scale_lock = !self.scale_lock;
+            }
+            ui.add_space(EG_GRID);
+            ui.label(egui::RichText::new("GRID").font(eg_mono(9.0)).color(EG_ASH));
+            egui::ComboBox::from_id_salt("piano_grid")
+                .selected_text(egui::RichText::new(self.piano_grid.label()).font(eg_mono(11.0)))
                 .width(55.0).show_ui(ui, |ui| {
                     for grid in [PianoGrid::Quarter, PianoGrid::Eighth,
                         PianoGrid::Sixteenth, PianoGrid::ThirtySecond] {
                         ui.selectable_value(&mut self.piano_grid, grid, grid.label());
                     }
                 });
-            ui.label("Length");
+            ui.label(egui::RichText::new("LENGTH").font(eg_mono(9.0)).color(EG_ASH));
             egui::ComboBox::from_id_salt("piano_length")
-                .selected_text(self.piano_note_length.label()).width(55.0)
+                .selected_text(egui::RichText::new(self.piano_note_length.label()).font(eg_mono(11.0)))
+                .width(55.0)
                 .show_ui(ui, |ui| {
                     for grid in [PianoGrid::Quarter, PianoGrid::Eighth,
                         PianoGrid::Sixteenth, PianoGrid::ThirtySecond] {
@@ -140,15 +155,26 @@ impl Studio {
                 }
         }
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Click empty space to draw  ·  Drag notes to move  ·  Drag right edge to resize  ·  Right-click to delete")
-                .size(10.0).color(Color32::from_gray(144)));
+            ui.label(egui::RichText::new("CLICK TO DRAW · DRAG TO MOVE · DRAG RIGHT EDGE TO RESIZE · RIGHT-CLICK DELETES")
+                .font(eg_mono(8.5)).color(EG_SMOKE));
             if let Some(index) = self.piano_selected.filter(|index| *index < notes.len()) {
-                ui.separator();
-                if ui.small_button("Duplicate").clicked() { action = Some(PianoEdit::Duplicate(index)); }
-                if ui.small_button("Delete").clicked() { action = Some(PianoEdit::Delete(index)); }
+                ui.add_space(EG_GRID);
+                let note = notes[index];
+                ui.label(egui::RichText::new(format!("{}{}",
+                    PIANO_NAMES[(note.pitch % 12) as usize], i32::from(note.pitch) / 12 - 1))
+                    .font(eg_mono(11.0)).color(EG_EMBER));
+                if eg_key(ui, "piano-dup", Vec2::new(46.0, 22.0), "DUP", false, EgKeyStyle::Toggle)
+                    .on_hover_text("Duplicate the selected note").clicked() {
+                    action = Some(PianoEdit::Duplicate(index));
+                }
+                if eg_key(ui, "piano-del", Vec2::new(46.0, 22.0), "DEL", false, EgKeyStyle::Toggle)
+                    .on_hover_text("Delete the selected note").clicked() {
+                    action = Some(PianoEdit::Delete(index));
+                }
                 let mut velocity = notes[index].velocity;
+                ui.label(egui::RichText::new("VEL").font(eg_mono(9.0)).color(EG_ASH));
                 if ui.add(egui::Slider::new(&mut velocity, 1..=127)
-                    .text("Velocity").show_value(true)).changed() {
+                    .show_value(true).trailing_fill(true)).changed() {
                     action = Some(PianoEdit::Velocity(index, velocity));
                 }
             }
@@ -162,7 +188,7 @@ impl Studio {
         if hidden > 0 {
             ui.label(egui::RichText::new(format!(
                 "{hidden} notes outside the current fold or MIDI range are hidden, not deleted."
-            )).size(10.0).color(ACCENT_BRIGHT));
+            )).font(eg_mono(9.5)).color(EG_AMBER));
         }
         let bar_ticks = self.bar_ticks().max(1);
         let bar_beats = bar_ticks as f32 / PPQ as f32;
@@ -193,75 +219,105 @@ impl Studio {
                     Vec2::new(width, height), Sense::click()
                 );
                 let painter = ui.painter_at(rect);
-                painter.rect_filled(rect, 0.0, INK_0);
-                painter.rect_filled(
-                    Rect::from_min_size(rect.min, Vec2::new(width, PIANO_RULER_H)),
-                    0.0, INK_2,
-                );
-                painter.text(
-                    rect.min + Vec2::new(9.0, 5.0), egui::Align2::LEFT_TOP,
-                    "NOTE", FontId::proportional(10.0), STUDIO_DIM,
-                );
+                painter.rect_filled(rect, 0.0, EG_VOID);
+                let visible = ui.clip_rect();
+                let cells_per_beat = (PPQ / quantum).max(1);
+                let beat_xs = |from: f32, to: f32| {
+                    let first = ((from - rect.left() - PIANO_KEY_W) / PIANO_PX_PER_BEAT).floor().max(0.0) as usize;
+                    let last = ((to - rect.left() - PIANO_KEY_W) / PIANO_PX_PER_BEAT).ceil().max(0.0) as usize;
+                    (first..=last.min(steps)).map(move |beat| (beat,
+                        rect.left() + PIANO_KEY_W + beat as f32 * PIANO_PX_PER_BEAT))
+                };
                 for (i, &pitch) in rows.iter().enumerate() {
                     let y = rect.top() + PIANO_RULER_H + i as f32 * PIANO_ROW_H;
+                    if y + PIANO_ROW_H < visible.top() || y > visible.bottom() {
+                        continue;
+                    }
                     let key = (pitch % 12) as usize;
                     let is_black = matches!(key, 1 | 3 | 6 | 8 | 10);
                     let in_key = scale.contains_midi_note(pitch);
                     let root_note = (pitch % 12) == scale.root.semitone();
+                    // Black is a material: rows differ by hairlines and a
+                    // barely lifted carbon for black keys, not grey soup.
                     let row_color = if self.scale_highlight && root_note {
-                        Color32::from_rgb(54, 31, 24)
+                        EG_EMBER_LO
                     } else if self.scale_highlight && in_key {
-                        Color32::from_rgb(31, 28, 26)
+                        Color32::from_rgb(17, 13, 11)
                     } else if is_black {
-                        INK_1
+                        EG_CARBON
                     } else {
-                        INK_2
+                        EG_VOID
                     };
                     let row_rect = Rect::from_min_size(
                         Pos2::new(rect.left() + PIANO_KEY_W, y),
-                        Vec2::new(width - PIANO_KEY_W, PIANO_ROW_H - 1.0)
+                        Vec2::new(width - PIANO_KEY_W, PIANO_ROW_H)
                     );
                     painter.rect_filled(row_rect, 0.0, row_color);
+                    // Light-chassis keyboard, like the native devices.
                     let key_rect = Rect::from_min_size(Pos2::new(rect.left(), y),
                         Vec2::new(PIANO_KEY_W - 1.0, PIANO_ROW_H - 1.0));
-                    painter.rect_filled(key_rect, 2.0,
-                        if root_note && self.scale_highlight {
-                            Color32::from_rgb(182, 88, 36)
-                        } else if is_black {
-                            Color32::from_rgb(41, 42, 47)
-                        } else {
-                            Color32::from_rgb(196, 198, 202)
-                        });
+                    if is_black {
+                        painter.rect_filled(key_rect, 0.0, Color32::from_rgb(238, 236, 230));
+                        painter.rect_filled(Rect::from_min_size(key_rect.min,
+                            Vec2::new(PIANO_KEY_W * 0.62, PIANO_ROW_H - 1.0)), 2.0,
+                            Color32::from_rgb(34, 34, 34));
+                    } else {
+                        painter.rect_filled(key_rect, 0.0, Color32::from_rgb(247, 246, 242));
+                    }
+                    if root_note && self.scale_highlight {
+                        painter.rect_filled(Rect::from_min_size(
+                            Pos2::new(key_rect.right() - 4.0, key_rect.top()),
+                            Vec2::new(3.0, key_rect.height())), 0.0, EG_EMBER);
+                    }
                     let label = format!("{}{}", PIANO_NAMES[key], i32::from(pitch) / 12 - 1);
-                    painter.text(Pos2::new(rect.left() + 9.0, y + 2.0),
-                        egui::Align2::LEFT_TOP, label, FontId::monospace(11.0),
-                        if (root_note && self.scale_highlight) || is_black {
-                            STUDIO_TEXT
-                        } else { Color32::from_rgb(51, 52, 58) });
+                    let label_color = if key == 0 { EG_CHASSIS_INK }
+                        else { Color32::from_rgb(160, 157, 150) };
+                    if !is_black {
+                        painter.text(Pos2::new(key_rect.right() - 7.0, y + PIANO_ROW_H * 0.5),
+                            egui::Align2::RIGHT_CENTER, label, eg_mono(9.0), label_color);
+                    }
+                    // Octave boundary gets the stronger hairline.
                     painter.line_segment([
-                        Pos2::new(rect.left(), y + PIANO_ROW_H - 1.0),
-                        Pos2::new(rect.right(), y + PIANO_ROW_H - 1.0)
-                    ], Stroke::new(0.4_f32, Color32::from_rgb(35, 36, 42)));
-                }
-                let cells_per_beat = PPQ / quantum;
-                let num_cells = steps as i64 * cells_per_beat;
-                for cell in 0..=num_cells {
-                    let x = rect.left() + PIANO_KEY_W +
-                        cell as f32 * PIANO_PX_PER_BEAT / cells_per_beat as f32;
-                    let is_beat = cell % cells_per_beat == 0;
+                        Pos2::new(rect.left() + PIANO_KEY_W, y + PIANO_ROW_H - 0.5),
+                        Pos2::new(rect.right(), y + PIANO_ROW_H - 0.5)
+                    ], Stroke::new(1.0_f32, if key == 0 { EG_LINE2 } else { Color32::from_rgb(16, 16, 17) }));
                     painter.line_segment([
-                        Pos2::new(x, rect.top() + PIANO_RULER_H),
-                        Pos2::new(x, rect.bottom())
-                    ], Stroke::new(0.55_f32,
-                        if is_beat { Color32::from_rgb(53, 48, 46) }
-                        else { Color32::from_rgb(32, 32, 36) }));
+                        Pos2::new(rect.left(), y + PIANO_ROW_H - 0.5),
+                        Pos2::new(rect.left() + PIANO_KEY_W - 1.0, y + PIANO_ROW_H - 0.5)
+                    ], Stroke::new(1.0_f32, Color32::from_rgb(189, 186, 178)));
+                    // FX-06 dot grid: grid cells are dots on each row line.
+                    let cell_px = PIANO_PX_PER_BEAT / cells_per_beat as f32;
+                    for (beat, x) in beat_xs(visible.left(), visible.right()) {
+                        for cell in 0..cells_per_beat {
+                            let cx = x + cell as f32 * cell_px;
+                            if cell == 0 && (beat as i64 * PPQ) % bar_ticks == 0 {
+                                continue;
+                            }
+                            painter.circle_filled(Pos2::new(cx, y + PIANO_ROW_H - 0.5),
+                                if cell == 0 { 1.0 } else { 0.6 },
+                                if cell == 0 { EG_SMOKE } else { EG_LINE2 });
+                        }
+                    }
                 }
+                painter.line_segment([Pos2::new(rect.left() + PIANO_KEY_W - 0.5, rect.top()),
+                    Pos2::new(rect.left() + PIANO_KEY_W - 0.5, rect.bottom())],
+                    Stroke::new(1.0_f32, EG_LINE2));
                 for bar in 0..=bars {
                     let x = rect.left() + PIANO_KEY_W +
                         bar as f32 * bar_beats * PIANO_PX_PER_BEAT;
                     painter.line_segment([Pos2::new(x, rect.top() + PIANO_RULER_H),
                         Pos2::new(x, rect.bottom())],
-                        Stroke::new(1.35_f32, Color32::from_rgb(90, 67, 57)));
+                        Stroke::new(1.0_f32, if bar % 4 == 0 { EG_LINE2 } else { EG_LINE }));
+                }
+                // The clip's end is a hard edge; beyond it is dimmed.
+                let clip_end_x = rect.left() + PIANO_KEY_W
+                    + clip.duration.ticks() as f32 / PPQ as f32 * PIANO_PX_PER_BEAT;
+                if clip_end_x < rect.right() {
+                    painter.rect_filled(Rect::from_min_max(
+                        Pos2::new(clip_end_x, rect.top() + PIANO_RULER_H), rect.max), 0.0,
+                        Color32::from_black_alpha(150));
+                    painter.line_segment([Pos2::new(clip_end_x, rect.top() + PIANO_RULER_H),
+                        Pos2::new(clip_end_x, rect.bottom())], Stroke::new(1.0_f32, EG_ASH));
                 }
 
                 for (index, note) in notes.iter().enumerate() {
@@ -305,22 +361,32 @@ impl Studio {
                             note_rect.size())
                     } else { note_rect };
                     let selected = self.piano_selected == Some(index);
-                    painter.rect_filled(preview_rect, 4.0, if note.muted {
-                        Color32::from_gray(71)
-                    } else if selected || hovered {
-                        ACCENT_BRIGHT
+                    // Notes are content (bone); orange only when selected or
+                    // being moved. Velocity sets how bright the body reads.
+                    let strength = 0.45 + 0.55 * f32::from(note.velocity) / 127.0;
+                    let dragging = response.dragged();
+                    let body = if note.muted {
+                        EG_SMOKE
+                    } else if selected || dragging {
+                        EG_EMBER
+                    } else if hovered {
+                        EG_BONE
                     } else {
-                        ACCENT
-                    });
-                    painter.rect_stroke(preview_rect, 4.0,
-                        Stroke::new(1.0_f32, if selected {
-                            STUDIO_TEXT
-                        } else { ACCENT_DARK }),
+                        EG_BONE.gamma_multiply(strength)
+                    };
+                    painter.rect_filled(preview_rect, 2.0, body);
+                    painter.rect_stroke(preview_rect, 2.0, Stroke::new(1.0_f32, EG_VOID),
                         egui::StrokeKind::Inside);
-                    painter.rect_filled(Rect::from_min_size(
-                        Pos2::new(preview_rect.right() - 4.0, preview_rect.top() + 2.0),
-                        Vec2::new(2.0, (preview_rect.height() - 4.0).max(1.0))
-                    ), 1.0, ACCENT_DARK);
+                    // Resize grip: two hairlines at the right edge.
+                    for dx in [3.0, 5.0] {
+                        painter.line_segment([
+                            Pos2::new(preview_rect.right() - dx, preview_rect.top() + 4.0),
+                            Pos2::new(preview_rect.right() - dx, preview_rect.bottom() - 4.0)],
+                            Stroke::new(1.0_f32, Color32::from_black_alpha(140)));
+                    }
+                    if selected && !note.muted {
+                        eg_crop_marks(&painter, preview_rect.expand(2.0), EG_EMBER);
+                    }
                     if response.clicked() { self.piano_selected = Some(index); }
                     if response.secondary_clicked() { action = Some(PianoEdit::Delete(index)); }
                     if response.drag_stopped() {
@@ -347,28 +413,45 @@ impl Studio {
                     Pos2::new(rect.left(), pinned_top),
                     Vec2::new(width, PIANO_RULER_H),
                 );
-                painter.rect_filled(pinned, 0.0, INK_2);
+                painter.rect_filled(pinned, 0.0, EG_CARBON);
                 painter.line_segment([
-                    Pos2::new(pinned.left(), pinned.bottom() - 1.0),
-                    Pos2::new(pinned.right(), pinned.bottom() - 1.0),
-                ], Stroke::new(0.8_f32, STUDIO_BORDER));
-                painter.text(
-                    pinned.min + Vec2::new(9.0, 5.0),
-                    egui::Align2::LEFT_TOP, "NOTE",
-                    FontId::proportional(10.0), STUDIO_DIM,
-                );
+                    Pos2::new(pinned.left(), pinned.bottom() - 0.5),
+                    Pos2::new(pinned.right(), pinned.bottom() - 0.5),
+                ], Stroke::new(1.0_f32, EG_LINE2));
                 for bar in 0..=bars {
                     let x = rect.left() + PIANO_KEY_W
                         + bar as f32 * bar_beats * PIANO_PX_PER_BEAT;
                     if x + 28.0 < ui.clip_rect().left() || x > ui.clip_rect().right() {
                         continue;
                     }
+                    let major = bar % 4 == 0;
+                    painter.line_segment([Pos2::new(x + 0.5, pinned_top + if major { 8.0 } else { 13.0 }),
+                        Pos2::new(x + 0.5, pinned.bottom() - 1.0)],
+                        Stroke::new(1.0_f32, if major { EG_BONE } else { EG_ASH }));
                     painter.text(
-                        Pos2::new(x + 6.0, pinned_top + 5.0),
-                        egui::Align2::LEFT_TOP, format!("{}", bar + 1),
-                        FontId::monospace(11.0), STUDIO_TEXT,
+                        Pos2::new(x + 5.0, pinned_top + PIANO_RULER_H * 0.5),
+                        egui::Align2::LEFT_CENTER, format!("{:02}", bar + 1),
+                        eg_mono(10.0), if major { EG_BONE } else { EG_ASH },
                     );
+                    for beat in 1..bar_beats.round().max(1.0) as usize {
+                        let bx = x + beat as f32 * PIANO_PX_PER_BEAT + 0.5;
+                        painter.line_segment([Pos2::new(bx, pinned.bottom() - 5.0),
+                            Pos2::new(bx, pinned.bottom() - 1.0)], Stroke::new(1.0_f32, EG_SMOKE));
+                    }
                 }
+                // Playhead, when the transport is inside this clip (FX-05).
+                let clip_tick = self.tick_at_frame(self.playhead_frame) - clip.start.ticks();
+                if clip_tick >= 0 && clip_tick <= clip.duration.ticks() {
+                    let px = rect.left() + PIANO_KEY_W + clip_tick as f32 / PPQ as f32 * PIANO_PX_PER_BEAT;
+                    let reduce_motion = ui.ctx().style().animation_time <= 0.0;
+                    eg_playhead(&painter, px, pinned.bottom(), rect.bottom(), self.playing, reduce_motion);
+                    eg_playhead_cap(&painter, px, pinned_top + 3.0);
+                }
+                // Keyboard corner stays black so the key column reads as hardware.
+                let corner = Rect::from_min_size(pinned.min, Vec2::new(PIANO_KEY_W, PIANO_RULER_H));
+                painter.rect_filled(corner, 0.0, EG_VOID);
+                eg_label(&painter, corner.left_center() + Vec2::new(8.0, 0.0),
+                    egui::Align2::LEFT_CENTER, "KEYS", EG_ASH);
 
                 if canvas_response.clicked()
                     && let Some(pos) = canvas_response.interact_pointer_pos() {
@@ -390,11 +473,11 @@ impl Studio {
         let (velocity_rect, _) = ui.allocate_exact_size(
             Vec2::new(panel_w, 52.0), Sense::hover());
         let velocity_painter = ui.painter_at(velocity_rect);
-        velocity_painter.rect_filled(velocity_rect, 6.0, INK_2);
-        velocity_painter.text(
-            velocity_rect.min + Vec2::new(10.0, 8.0),
-            egui::Align2::LEFT_TOP, "VELOCITY",
-            FontId::proportional(10.0), STUDIO_DIM);
+        velocity_painter.rect_filled(velocity_rect, 3.0, EG_CARBON);
+        velocity_painter.rect_stroke(velocity_rect, 3.0, Stroke::new(1.0_f32, EG_LINE),
+            egui::StrokeKind::Inside);
+        eg_label(&velocity_painter, velocity_rect.min + Vec2::new(10.0, 12.0),
+            egui::Align2::LEFT_CENTER, "VELOCITY", EG_ASH);
         let left = velocity_rect.left() + 75.0;
         let right = velocity_rect.right() - 11.0;
         let bottom = velocity_rect.bottom() - 7.0;
@@ -454,20 +537,34 @@ impl Studio {
             let velocity = velocity_preview
                 .filter(|(dragged, _)| *dragged == index)
                 .map_or(note.velocity, |(_, value)| value);
-            let height = (velocity as f32 / 127.0) * VELOCITY_LANE_H;
             let active = self.piano_selected == Some(index)
                 || self.piano_velocity_drag == Some(index);
-            velocity_painter.line_segment([
-                Pos2::new(x, bottom), Pos2::new(x, bottom - height)
-            ], Stroke::new(if active { 3.5_f32 } else { 2.5_f32 },
-                if active { STUDIO_TEXT } else { ACCENT }));
+            // LED ladder (FX-04): 8 segments, top ones amber, lit to velocity.
+            const SEGMENTS: usize = 8;
+            let seg_h = VELOCITY_LANE_H / SEGMENTS as f32;
+            let lit = ((velocity as f32 / 127.0) * SEGMENTS as f32).ceil() as usize;
+            for segment in 0..SEGMENTS {
+                let top = bottom - (segment + 1) as f32 * seg_h;
+                let seg = Rect::from_min_size(Pos2::new(x - 1.5, top + 0.75),
+                    Vec2::new(3.0, seg_h - 1.5));
+                let color = if segment >= lit {
+                    EG_UNLIT
+                } else if active {
+                    EG_BONE
+                } else if segment >= SEGMENTS - 2 {
+                    EG_AMBER
+                } else {
+                    EG_EMBER
+                };
+                velocity_painter.rect_filled(seg, 0.0, color);
+            }
         }
         if self.piano_velocity_drag.is_some()
             && let Some((_, value)) = velocity_preview {
             velocity_painter.text(
                 Pos2::new(velocity_rect.left() + 10.0, velocity_rect.top() + 25.0),
-                egui::Align2::LEFT_TOP, format!("{value}"),
-                FontId::monospace(11.0), ACCENT_BRIGHT);
+                egui::Align2::LEFT_TOP, format!("{value:03}"),
+                eg_mono(11.0), EG_EMBER);
         }
         if !ui.ctx().wants_keyboard_input()
             && ui.input(|input| input.key_pressed(egui::Key::Delete))

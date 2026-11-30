@@ -81,6 +81,21 @@ pub enum EngineCommand {
         node: u32,
         project_frame: u64,
     },
+    /// Arrangement loop bracket. While enabled, the project clock jumps from
+    /// `end` back to `start` on the exact frame it would reach `end`. A
+    /// playhead already at or past `end` plays on without looping. Events
+    /// stay on the unwrapped timeline (`EngineTelemetry::timeline_frame`).
+    SetArrangementLoop {
+        start: u64,
+        end: u64,
+        enabled: bool,
+    },
+    /// Linear pan ramp over exactly duration_frames engine samples.
+    RampPan {
+        node: u32,
+        target_pan: f32,
+        duration_frames: u32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -148,8 +163,16 @@ pub struct EngineTelemetry {
     pub predicted_playback_delay_us: AtomicU64,
     /// Replacement graphs adopted by the callback since the stream opened.
     pub graph_swaps: AtomicU64,
+    /// Unwrapped arrangement clock: like `project_frame`, but keeps counting
+    /// through loop wraps. Arrangement events are scheduled on this timeline.
+    pub timeline_frame: AtomicU64,
+    /// Loop wraps since the stream opened.
+    pub loop_wraps: AtomicU64,
     /// Per-node peaks of the latest callback block, for track meters.
     pub node_peaks: NodePeaks,
+    /// Per-node deepest compressor gain reduction (positive dB) of the latest
+    /// callback block, same packing as `node_peaks`. 0 for nodes without one.
+    pub node_gain_reduction: NodePeaks,
 }
 
 pub struct Controller {
@@ -288,9 +311,16 @@ impl Controller {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RampParam {
+    Gain,
+    Pan,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct GainRamp {
     node: u32,
+    param: RampParam,
     next_gain: f32,
     step: f32,
     target: f32,
@@ -314,6 +344,9 @@ pub struct RenderEngine {
     monitoring: bool,
     arrangement_origin: (u64, u64),
     arrangement_seek_revision: u64,
+    /// `(start, end)` while the Arrangement loop is enabled.
+    loop_range: Option<(u64, u64)>,
+    timeline_frame: u64,
 }
 
 pub fn create_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
@@ -349,6 +382,8 @@ pub fn create_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
         monitoring: false,
         arrangement_origin: (0, 0),
         arrangement_seek_revision: 0,
+        loop_range: None,
+        timeline_frame: 0,
     };
     (controller, engine)
 }
@@ -431,6 +466,7 @@ impl RenderEngine {
                     self.pending_len = keep;
                     self.graph.reset();
                     self.project_frame = project_frame;
+                    self.timeline_frame = project_frame;
                     self.arrangement_origin = (self.engine_frame, project_frame);
                     self.arrangement_seek_revision = revision;
                     continue;
@@ -477,10 +513,11 @@ impl RenderEngine {
                 }
                 EngineCommand::Seek { project_frame } => {
                     self.project_frame = project_frame;
+                    self.timeline_frame = project_frame;
                     self.graph.reset();
                 }
                 EngineCommand::SetGain { node, gain } => {
-                    self.cancel_gain_ramp(node);
+                    self.cancel_ramp(node, RampParam::Gain);
                     self.graph.set_gain(node, gain);
                 }
                 EngineCommand::RampGain {
@@ -488,9 +525,26 @@ impl RenderEngine {
                     target_gain,
                     duration_frames,
                 } => {
-                    self.begin_gain_ramp(node, target_gain, duration_frames);
+                    self.begin_ramp(node, RampParam::Gain, target_gain, duration_frames);
                 }
-                EngineCommand::SetPan { node, pan } => self.graph.set_pan(node, pan),
+                EngineCommand::SetPan { node, pan } => {
+                    self.cancel_ramp(node, RampParam::Pan);
+                    self.graph.set_pan(node, pan);
+                }
+                EngineCommand::RampPan {
+                    node,
+                    target_pan,
+                    duration_frames,
+                } => {
+                    self.begin_ramp(node, RampParam::Pan, target_pan, duration_frames);
+                }
+                EngineCommand::SetArrangementLoop {
+                    start,
+                    end,
+                    enabled,
+                } => {
+                    self.loop_range = (enabled && end > start).then_some((start, end));
+                }
                 EngineCommand::SetRouteGain { from, to, gain } => {
                     self.graph.set_route_gain(from, to, gain);
                 }
@@ -531,29 +585,44 @@ impl RenderEngine {
         }
     }
 
-    fn cancel_gain_ramp(&mut self, node: u32) {
+    fn cancel_ramp(&mut self, node: u32, param: RampParam) {
         for slot in &mut self.gain_ramps {
-            if slot.is_some_and(|ramp| ramp.node == node) {
+            if slot.is_some_and(|ramp| ramp.node == node && ramp.param == param) {
                 *slot = None;
             }
         }
     }
 
-    fn begin_gain_ramp(&mut self, node: u32, target_gain: f32, duration_frames: u32) {
-        self.cancel_gain_ramp(node);
-        let Some(current) = self.graph.gain_of(node) else {
+    fn set_param(&mut self, node: u32, param: RampParam, value: f32) {
+        match param {
+            RampParam::Gain => self.graph.set_gain(node, value),
+            RampParam::Pan => self.graph.set_pan(node, value),
+        }
+    }
+
+    fn begin_ramp(&mut self, node: u32, param: RampParam, target: f32, duration_frames: u32) {
+        self.cancel_ramp(node, param);
+        let current = match param {
+            RampParam::Gain => self.graph.gain_of(node),
+            RampParam::Pan => self.graph.pan_of(node),
+        };
+        let Some(current) = current else {
             return;
         };
-        if !target_gain.is_finite() {
+        if !target.is_finite() {
             return;
         }
-        let target = target_gain.clamp(0.0, 4.0);
+        let target = match param {
+            RampParam::Gain => target.clamp(0.0, 4.0),
+            RampParam::Pan => target.clamp(-1.0, 1.0),
+        };
         if duration_frames == 0 {
-            self.graph.set_gain(node, target);
+            self.set_param(node, param, target);
             return;
         }
         let ramp = GainRamp {
             node,
+            param,
             next_gain: current,
             step: (target - current) / duration_frames as f32,
             target,
@@ -565,21 +634,23 @@ impl RenderEngine {
             self.telemetry
                 .gain_ramp_overflows
                 .fetch_add(1, Ordering::Relaxed);
-            self.graph.set_gain(node, target);
+            self.set_param(node, param, target);
         }
     }
 
     fn advance_gain_ramps(&mut self) {
-        for slot in &mut self.gain_ramps {
-            if let Some(ramp) = slot.as_mut() {
-                if ramp.remaining <= 1 {
-                    self.graph.set_gain(ramp.node, ramp.target);
-                    *slot = None;
-                } else {
-                    ramp.next_gain += ramp.step;
-                    self.graph.set_gain(ramp.node, ramp.next_gain);
-                    ramp.remaining -= 1;
-                }
+        for index in 0..self.gain_ramps.len() {
+            let Some(mut ramp) = self.gain_ramps[index] else {
+                continue;
+            };
+            if ramp.remaining <= 1 {
+                self.set_param(ramp.node, ramp.param, ramp.target);
+                self.gain_ramps[index] = None;
+            } else {
+                ramp.next_gain += ramp.step;
+                self.set_param(ramp.node, ramp.param, ramp.next_gain);
+                ramp.remaining -= 1;
+                self.gain_ramps[index] = Some(ramp);
             }
         }
     }
@@ -590,6 +661,13 @@ impl RenderEngine {
         let sample = if self.playing {
             let result = self.graph.render_frame(self.project_frame);
             self.project_frame = self.project_frame.saturating_add(1);
+            self.timeline_frame = self.timeline_frame.saturating_add(1);
+            if let Some((start, end)) = self.loop_range
+                && self.project_frame == end
+            {
+                self.project_frame = start;
+                self.telemetry.loop_wraps.fetch_add(1, Ordering::Relaxed);
+            }
             result
         } else if self.monitoring {
             self.graph.render_midi_frame(self.project_frame)
@@ -636,13 +714,19 @@ impl RenderEngine {
         self.telemetry
             .current_peak_bits
             .store(peak.to_bits(), Ordering::Relaxed);
-        self.graph.publish_node_peaks(&self.telemetry.node_peaks);
+        self.graph.publish_node_peaks(
+            &self.telemetry.node_peaks,
+            &self.telemetry.node_gain_reduction,
+        );
         self.telemetry
             .rendered_frames
             .store(self.engine_frame, Ordering::Relaxed);
         self.telemetry
             .project_frame
             .store(self.project_frame, Ordering::Relaxed);
+        self.telemetry
+            .timeline_frame
+            .store(self.timeline_frame, Ordering::Relaxed);
         self.telemetry
             .arrangement_seek_revision
             .store(self.arrangement_seek_revision, Ordering::Release);
@@ -684,6 +768,112 @@ mod tests {
             .add_node(NodeSpec::master(10))
             .route(1, 10, 1.0);
         create_engine(builder.build().unwrap())
+    }
+
+    #[test]
+    fn arrangement_loop_wraps_on_the_exact_frame_and_events_follow_the_unwrapped_clock() {
+        // Each source frame carries its own index, so output shows the project frame.
+        let frames: Vec<StereoFrame> = (0..32)
+            .map(|i| StereoFrame {
+                left: i as f32 / 64.0,
+                right: 0.0,
+            })
+            .collect();
+        let mut builder = GraphBuilder::new(48_000);
+        builder
+            .add_node(NodeSpec::audio(
+                1,
+                Source::Samples {
+                    frames: frames.into(),
+                    start_frame: 0,
+                },
+            ))
+            .add_node(NodeSpec::master(10))
+            .route(1, 10, 1.0);
+        let (mut ui, mut engine) = create_engine(builder.build().unwrap());
+        ui.immediate(EngineCommand::SetArrangementLoop {
+            start: 4,
+            end: 8,
+            enabled: true,
+        })
+        .unwrap();
+        ui.seek_arrangement(0, 1).unwrap();
+        ui.immediate(EngineCommand::Play).unwrap();
+        // Unwrapped frame 13 is project frame 5 in the third pass (lap 2).
+        ui.schedule_arrangement(13, EngineCommand::SetGain { node: 1, gain: 0.0 })
+            .unwrap();
+        let mut out = [0.0; 32];
+        engine.process_interleaved(&mut out, 2);
+        let played: Vec<u32> = out
+            .chunks(2)
+            .map(|frame| (frame[0] * 64.0).round() as u32)
+            .collect();
+        assert_eq!(&played[..13], &[0, 1, 2, 3, 4, 5, 6, 7, 4, 5, 6, 7, 4]);
+        assert!(
+            played[13..].iter().all(|&v| v == 0),
+            "gain change at unwrapped 13"
+        );
+        assert_eq!(engine.project_frame(), 4);
+        assert_eq!(ui.telemetry().timeline_frame.load(Ordering::Relaxed), 16);
+        assert_eq!(ui.telemetry().loop_wraps.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn arrangement_loop_is_ignored_past_its_end_and_when_disabled() {
+        let (mut ui, mut engine) = fixture();
+        ui.immediate(EngineCommand::SetArrangementLoop {
+            start: 0,
+            end: 4,
+            enabled: true,
+        })
+        .unwrap();
+        ui.seek_arrangement(6, 1).unwrap();
+        ui.immediate(EngineCommand::Play).unwrap();
+        let mut out = [0.0; 16];
+        engine.process_interleaved(&mut out, 2);
+        assert_eq!(engine.project_frame(), 14);
+        ui.immediate(EngineCommand::SetArrangementLoop {
+            start: 0,
+            end: 20,
+            enabled: false,
+        })
+        .unwrap();
+        for _ in 0..3 {
+            engine.process_interleaved(&mut out, 2);
+        }
+        assert_eq!(engine.project_frame(), 38);
+        assert_eq!(ui.telemetry().loop_wraps.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn pan_ramps_linearly_and_set_pan_cancels_the_ramp() {
+        let (mut ui, mut engine) = fixture();
+        ui.immediate(EngineCommand::RampPan {
+            node: 1,
+            target_pan: 1.0,
+            duration_frames: 4,
+        })
+        .unwrap();
+        let mut out = [0.0; 4];
+        engine.process_interleaved(&mut out, 2);
+        assert!((engine.graph().pan_of(1).unwrap() - 0.5).abs() < 1e-6);
+        engine.process_interleaved(&mut out, 2);
+        assert_eq!(engine.graph().pan_of(1), Some(1.0));
+        ui.immediate(EngineCommand::RampPan {
+            node: 1,
+            target_pan: -1.0,
+            duration_frames: 100,
+        })
+        .unwrap();
+        engine.process_interleaved(&mut out, 2);
+        ui.immediate(EngineCommand::SetPan { node: 1, pan: 0.25 })
+            .unwrap();
+        for _ in 0..10 {
+            engine.process_interleaved(&mut out, 2);
+        }
+        assert_eq!(engine.graph().pan_of(1), Some(0.25));
+        // An independent gain ramp on the same node is untouched by pan commands.
+        assert_eq!(engine.graph().gain_of(1), Some(1.0));
     }
 
     #[test]

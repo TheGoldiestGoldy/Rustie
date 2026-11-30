@@ -24,7 +24,7 @@ impl StereoFrame {
         right: 0.0,
     };
 
-    fn scaled(self, amount: f32) -> Self {
+    pub(crate) fn scaled(self, amount: f32) -> Self {
         Self {
             left: self.left * amount,
             right: self.right * amount,
@@ -553,18 +553,31 @@ impl AudioGraph {
     /// Store each node's peak since the last call into `slots` as
     /// `(node id << 32) | peak bits`, mark unused slots empty, and reset.
     /// Realtime-safe: no allocation, relaxed atomics only.
-    pub(crate) fn publish_node_peaks(&mut self, slots: &crate::engine::NodePeaks) {
+    pub(crate) fn publish_node_peaks(
+        &mut self,
+        slots: &crate::engine::NodePeaks,
+        reduction: &crate::engine::NodePeaks,
+    ) {
         let slots = slots.slots();
+        let reduction = reduction.slots();
         for (index, slot) in slots.iter().enumerate() {
-            let value = match (self.nodes.get(index), self.node_peaks.get_mut(index)) {
+            let (value, gr) = match (self.nodes.get_mut(index), self.node_peaks.get_mut(index)) {
                 (Some(node), Some(peak)) => {
-                    let packed = (u64::from(node.id) << 32) | u64::from(peak.to_bits());
+                    let id = u64::from(node.id) << 32;
+                    let packed = id | u64::from(peak.to_bits());
                     *peak = 0.0;
-                    packed
+                    let gr = node.effects.take_gain_reduction_db();
+                    (packed, id | u64::from(gr.to_bits()))
                 }
-                _ => crate::engine::NodePeaks::EMPTY,
+                _ => (
+                    crate::engine::NodePeaks::EMPTY,
+                    crate::engine::NodePeaks::EMPTY,
+                ),
             };
             slot.store(value, std::sync::atomic::Ordering::Relaxed);
+            if let Some(gr_slot) = reduction.get(index) {
+                gr_slot.store(gr, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
 
@@ -582,6 +595,13 @@ impl AudioGraph {
             .iter()
             .find(|node| node.id == id)
             .map(|node| node.gain)
+    }
+
+    pub fn pan_of(&self, id: u32) -> Option<f32> {
+        self.nodes
+            .iter()
+            .find(|node| node.id == id)
+            .map(|node| node.pan)
     }
 
     pub fn set_gain(&mut self, id: u32, gain: f32) {

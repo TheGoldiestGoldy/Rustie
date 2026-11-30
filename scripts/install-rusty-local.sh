@@ -33,8 +33,8 @@ if [[ ! -d "$DEST" ]]; then
   install -m 0755 "$BIN/daw-ui" "$STAGE/rusty"
   install -m 0755 "$BIN/daw-plugin-host" "$STAGE/rusty-plugin-host"
   # Legal notices travel with every installed build.
-  install -m 0644 LICENSE-MIT LICENSE-APACHE THIRD_PARTY_LICENSES.txt THIRD_PARTY_NOTICES.md "$STAGE/"
-  (cd "$STAGE" && sha256sum rusty rusty-plugin-host LICENSE-MIT LICENSE-APACHE \
+  install -m 0644 LICENSE THIRD_PARTY_LICENSES.txt THIRD_PARTY_NOTICES.md "$STAGE/"
+  (cd "$STAGE" && sha256sum rusty rusty-plugin-host LICENSE \
     THIRD_PARTY_LICENSES.txt THIRD_PARTY_NOTICES.md > SHA256SUMS)
   test "$("$STAGE/rusty" --version)" = "$ACTUAL"
   mv -- "$STAGE" "$DEST"
@@ -79,6 +79,11 @@ for legacy in slate-studio.desktop rustie-ux-review.desktop; do
   fi
 done
 APPS="$HOME/.local/share/applications"
+# App icon (original artwork in assets/icons). Installed by name so the menu entry can use Icon=rusty.
+ICONS="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor"
+install -D -m 0644 assets/icons/rusty.svg "$ICONS/scalable/apps/rusty.svg"
+install -D -m 0644 assets/icons/rusty-256.png "$ICONS/256x256/apps/rusty.png"
+command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t "$ICONS" || true
 cat > "$APPS/rusty.desktop" <<DESKTOP_EOF
 [Desktop Entry]
 Type=Application
@@ -87,7 +92,7 @@ GenericName=Digital Audio Workstation
 Comment=$ACTUAL | Native Linux DAW
 Exec=$HOME/.local/bin/rusty
 TryExec=$HOME/.local/bin/rusty
-Icon=multimedia-volume-control
+Icon=rusty
 Terminal=false
 Categories=AudioVideo;Audio;Music;
 StartupNotify=true
@@ -101,7 +106,7 @@ GenericName=Digital Audio Workstation
 Comment=Legacy shortcut, launches the current Rusty build
 Exec=$HOME/.local/bin/rusty
 TryExec=$HOME/.local/bin/rusty
-Icon=multimedia-volume-control
+Icon=rusty
 Terminal=false
 NoDisplay=true
 Categories=AudioVideo;Audio;Music;
@@ -116,7 +121,7 @@ Name=Rusty (UX Review)
 Comment=Opens the saved review song with the current Rusty build
 Exec=$HOME/.local/bin/rusty --project "$REVIEW_PROJECT"
 TryExec=$HOME/.local/bin/rusty
-Icon=applications-multimedia
+Icon=rusty
 Terminal=false
 Categories=AudioVideo;Audio;Music;
 StartupNotify=true
@@ -128,7 +133,7 @@ Name=Rusty (legacy UX Review shortcut)
 Comment=Legacy shortcut, uses current Rusty binary
 Exec=$HOME/.local/bin/rusty --project "$REVIEW_PROJECT"
 TryExec=$HOME/.local/bin/rusty
-Icon=applications-multimedia
+Icon=rusty
 Terminal=false
 NoDisplay=true
 Categories=AudioVideo;Audio;Music;

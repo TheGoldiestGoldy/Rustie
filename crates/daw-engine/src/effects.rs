@@ -23,6 +23,9 @@ impl EffectRack {
                 BuiltinEffectKind::VocalReverb | BuiltinEffectKind::GuitarReverb => {
                     EffectUnit::Reverb(Reverb::new(spec, sample_rate))
                 }
+                BuiltinEffectKind::Compressor => {
+                    EffectUnit::Compressor(Compressor::new(spec, sample_rate))
+                }
             })
             .collect();
         Self { units }
@@ -66,6 +69,26 @@ impl EffectRack {
             unit.reset();
         }
     }
+
+    /// Deepest compressor gain reduction (positive dB) since the last call,
+    /// then restart the measurement. 0 when the rack has no compressor.
+    /// Realtime-safe: reads and clears plain fields.
+    pub fn take_gain_reduction_db(&mut self) -> f32 {
+        let mut deepest = 0.0_f32;
+        for unit in &mut self.units {
+            if let EffectUnit::Compressor(comp) = unit {
+                deepest = deepest.max(comp.peak_reduction_db);
+                comp.peak_reduction_db = 0.0;
+            }
+        }
+        deepest
+    }
+
+    pub fn has_compressor(&self) -> bool {
+        self.units
+            .iter()
+            .any(|unit| matches!(unit, EffectUnit::Compressor(_)))
+    }
 }
 
 #[derive(Debug)]
@@ -73,6 +96,7 @@ enum EffectUnit {
     Eq3(Eq3),
     Eq8(Eq8),
     Reverb(Reverb),
+    Compressor(Compressor),
     Live(Box<LivePluginEffect>),
 }
 
@@ -82,6 +106,7 @@ impl EffectUnit {
             Self::Eq3(eq) => eq.process(frame),
             Self::Eq8(eq) => eq.process(frame),
             Self::Reverb(reverb) => reverb.process(frame),
+            Self::Compressor(comp) => comp.process(frame),
             Self::Live(plugin) => plugin.process(frame),
         }
     }
@@ -90,6 +115,7 @@ impl EffectUnit {
             Self::Eq3(eq) => eq.reset(),
             Self::Eq8(eq) => eq.reset(),
             Self::Reverb(reverb) => reverb.reset(),
+            Self::Compressor(comp) => comp.reset(),
             Self::Live(plugin) => plugin.reset(),
         }
     }
@@ -330,6 +356,104 @@ impl Reverb {
     }
 }
 
+/// Static gain computer shared by the DSP and the UI's transfer-curve drawing.
+/// Returns gain reduction in positive dB for an input level in dBFS, with a
+/// 6 dB soft knee centred on the threshold.
+pub fn compressor_reduction_db(input_db: f32, threshold_db: f32, ratio: f32) -> f32 {
+    const KNEE_DB: f32 = 6.0;
+    let slope = 1.0 - 1.0 / ratio.max(1.0);
+    let over = input_db - threshold_db;
+    if over <= -KNEE_DB / 2.0 {
+        0.0
+    } else if over >= KNEE_DB / 2.0 {
+        over * slope
+    } else {
+        let x = over + KNEE_DB / 2.0;
+        slope * x * x / (2.0 * KNEE_DB)
+    }
+}
+
+/// Clamp compressor parameters to the ranges the device exposes.
+pub fn compressor_settings(spec: &BuiltinEffect) -> (f32, f32, f32, f32, f32) {
+    (
+        finite_or(spec.threshold_db, -18.0).clamp(-60.0, 0.0),
+        finite_or(spec.ratio, 4.0).clamp(1.0, 20.0),
+        finite_or(spec.attack_ms, 10.0).clamp(0.1, 200.0),
+        finite_or(spec.release_ms, 120.0).clamp(5.0, 2000.0),
+        finite_or(spec.makeup_db, 0.0).clamp(0.0, 24.0),
+    )
+}
+
+fn finite_or(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() { value } else { fallback }
+}
+
+/// Feed-forward stereo-linked peak compressor. The detector follows the
+/// louder channel so the stereo image does not shift under reduction.
+#[derive(Debug)]
+struct Compressor {
+    threshold_db: f32,
+    ratio: f32,
+    attack: f32,
+    release: f32,
+    makeup: f32,
+    /// Smoothed gain reduction in positive dB.
+    reduction_db: f32,
+    /// Deepest reduction since the meter last read it.
+    peak_reduction_db: f32,
+}
+
+impl Compressor {
+    fn new(spec: &BuiltinEffect, rate: u32) -> Self {
+        let (threshold_db, ratio, attack_ms, release_ms, makeup_db) = compressor_settings(spec);
+        let coefficient = |ms: f32| {
+            (-1.0 / (ms * 0.001 * rate.max(1) as f32))
+                .exp()
+                .clamp(0.0, 0.999_999)
+        };
+        Self {
+            threshold_db,
+            ratio,
+            attack: coefficient(attack_ms),
+            release: coefficient(release_ms),
+            makeup: 10_f32.powf(makeup_db / 20.0),
+            reduction_db: 0.0,
+            peak_reduction_db: 0.0,
+        }
+    }
+
+    fn process(&mut self, frame: StereoFrame) -> StereoFrame {
+        let level = frame.left.abs().max(frame.right.abs());
+        let input_db = if level > 1e-6 {
+            20.0 * level.log10()
+        } else {
+            -120.0
+        };
+        let target = compressor_reduction_db(input_db, self.threshold_db, self.ratio);
+        let coefficient = if target > self.reduction_db {
+            self.attack
+        } else {
+            self.release
+        };
+        self.reduction_db = target + (self.reduction_db - target) * coefficient;
+        if self.reduction_db < 1e-6 {
+            self.reduction_db = 0.0;
+        }
+        self.peak_reduction_db = self.peak_reduction_db.max(self.reduction_db);
+        let gain = if self.reduction_db > 0.0 {
+            10_f32.powf(-self.reduction_db / 20.0) * self.makeup
+        } else {
+            self.makeup
+        };
+        frame.scaled(gain)
+    }
+
+    fn reset(&mut self) {
+        self.reduction_db = 0.0;
+        self.peak_reduction_db = 0.0;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -374,6 +498,81 @@ mod tests {
         assert!((eq8_response_db(&db, 700.0, 48_000) - 12.0).abs() < 0.05);
         db[4] = -9.5;
         assert!((eq8_response_db(&db, 700.0, 48_000) + 9.5).abs() < 0.05);
+    }
+
+    fn sine_rms(rack: &mut EffectRack, amplitude: f32, frames: usize) -> f32 {
+        let mut sum = 0.0;
+        let mut counted = 0;
+        for i in 0..frames {
+            let x = (std::f32::consts::TAU * 220.0 * i as f32 / 48_000.0).sin() * amplitude;
+            let y = rack.process(StereoFrame { left: x, right: x }).left;
+            if i > frames / 2 {
+                sum += y * y;
+                counted += 1;
+            }
+        }
+        (sum / counted as f32).sqrt()
+    }
+
+    #[test]
+    fn compressor_reduces_loud_signal_by_the_ratio_and_meters_it() {
+        let mut settings = spec(BuiltinEffectKind::Compressor);
+        settings.threshold_db = -20.0;
+        settings.ratio = 4.0;
+        settings.attack_ms = 1.0;
+        settings.release_ms = 50.0;
+        let mut rack = EffectRack::prepare(&[settings.clone()], 48_000);
+        assert!(rack.has_compressor());
+        // A 0 dBFS peak sine is 20 dB over: 4:1 leaves 5 dB over, so ~15 dB GR.
+        let out = sine_rms(&mut rack, 1.0, 48_000);
+        let input_rms = 1.0 / 2_f32.sqrt();
+        let reduction = 20.0 * (input_rms / out).log10();
+        assert!(
+            (12.0..17.0).contains(&reduction),
+            "expected about 15 dB of reduction, got {reduction}"
+        );
+        let metered = rack.take_gain_reduction_db();
+        assert!((14.0..16.0).contains(&metered), "meter read {metered}");
+        assert_eq!(rack.take_gain_reduction_db(), 0.0, "meter restarts");
+
+        // Quiet material below the knee passes untouched.
+        let mut quiet = EffectRack::prepare(&[settings.clone()], 48_000);
+        let out = sine_rms(&mut quiet, 0.01, 20_000);
+        assert!((out - 0.01 / 2_f32.sqrt()).abs() < 1e-4);
+        assert_eq!(quiet.take_gain_reduction_db(), 0.0);
+
+        // Makeup gain is applied after reduction.
+        settings.makeup_db = 6.0;
+        let mut made_up = EffectRack::prepare(&[settings], 48_000);
+        let out = sine_rms(&mut made_up, 0.01, 20_000);
+        assert!((out / (0.01 / 2_f32.sqrt()) - 10_f32.powf(6.0 / 20.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn compressor_gain_computer_has_a_soft_knee_and_rejects_bad_settings() {
+        assert_eq!(compressor_reduction_db(-40.0, -20.0, 4.0), 0.0);
+        assert!((compressor_reduction_db(0.0, -20.0, 4.0) - 15.0).abs() < 1e-4);
+        let at_threshold = compressor_reduction_db(-20.0, -20.0, 4.0);
+        assert!(at_threshold > 0.0 && at_threshold < 1.0);
+        assert_eq!(compressor_reduction_db(0.0, -20.0, 1.0), 0.0);
+        let mut broken = spec(BuiltinEffectKind::Compressor);
+        broken.ratio = f32::NAN;
+        broken.attack_ms = -5.0;
+        broken.threshold_db = f32::INFINITY;
+        let (threshold, ratio, attack, _, _) = compressor_settings(&broken);
+        assert_eq!((threshold, ratio), (-18.0, 4.0));
+        assert!(attack > 0.0);
+        let mut rack = EffectRack::prepare(&[broken], 48_000);
+        for _ in 0..1000 {
+            assert!(
+                rack.process(StereoFrame {
+                    left: 0.9,
+                    right: -0.9
+                })
+                .left
+                .is_finite()
+            );
+        }
     }
 
     #[test]
