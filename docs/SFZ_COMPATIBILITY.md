@@ -33,7 +33,7 @@ silently**: the device panel lists every ignored opcode with how often it appear
 | Choke | `group`/`polyphony_group`, `off_by`, `off_mode` | Supported |
 | Keyswitches | `sw_last`, `sw_lokey`, `sw_hikey`, `sw_default` | Supported |
 | Sustain pedal | `locc64`/`hicc64`, `on_locc64`/`on_hicc64` (pedal noises), CC64 hold | Supported |
-| Labels | `sw_label`, `group_label`, `region_label`, `master_label`, `global_label` | Accepted (names only, no effect on sound) |
+| Labels | `sw_label`, `group_label`, `region_label`, `master_label`, `global_label`, `label_ccN` | Accepted (names only, no effect on sound) |
 | Envelope mode | `ampeg_dynamic` | Accepted: envelopes never follow controllers here, so it changes nothing |
 | Polyphony | `polyphony` (instrument-wide, 8-144 voices) | Supported |
 | Other CC conditions | `locc N`/`hicc N` for controllers other than 64 | Approximate: the region plays as if the controller were at its default, and the panel says so |

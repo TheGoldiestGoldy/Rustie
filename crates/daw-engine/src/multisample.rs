@@ -183,6 +183,94 @@ fn wav_loop_points(path: &Path) -> Option<(u64, u64)> {
 
 /// Decode a sample file to interleaved i16 at its own rate.
 pub fn decode_zone_sample(path: &Path) -> Result<ZoneSample, String> {
+    decode_with_symphonia(path).or_else(|error| {
+        let is_wav = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+        if is_wav {
+            decode_plain_wav(path).map_err(|_| error)
+        } else {
+            Err(error)
+        }
+    })
+}
+
+/// Fallback for WAV files with a non-standard header that symphonia rejects
+/// (for example a 20-byte PCM `fmt ` chunk, common in VCSL). Reads PCM
+/// 8/16/24/32-bit and 32/64-bit float, mono or more channels (first two kept).
+fn decode_plain_wav(path: &Path) -> Result<ZoneSample, String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("not a RIFF WAVE file".into());
+    }
+    let u16_at = |i: usize| u16::from_le_bytes([bytes[i], bytes[i + 1]]);
+    let u32_at =
+        |i: usize| u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+    let mut fmt: Option<(u16, usize, u32, usize)> = None;
+    let mut data: Option<&[u8]> = None;
+    let mut i = 12;
+    while i + 8 <= bytes.len() {
+        let id = &bytes[i..i + 4];
+        let size = u32_at(i + 4) as usize;
+        let body = &bytes[i + 8..(i + 8 + size).min(bytes.len())];
+        if id == b"fmt " && body.len() >= 16 {
+            let mut tag = u16_at(i + 8);
+            if tag == 0xFFFE && body.len() >= 26 {
+                tag = u16_at(i + 8 + 24);
+            }
+            fmt = Some((
+                tag,
+                u16_at(i + 10) as usize,
+                u32_at(i + 12),
+                u16_at(i + 22) as usize,
+            ));
+        } else if id == b"data" {
+            data = Some(body);
+        }
+        i += 8 + size + (size & 1);
+    }
+    let (tag, file_channels, rate, bits) = fmt.ok_or("no fmt chunk")?;
+    let data = data.ok_or("no data chunk")?;
+    if file_channels == 0 || rate == 0 || bits == 0 || bits % 8 != 0 {
+        return Err("unsupported WAV format".into());
+    }
+    let width = bits / 8;
+    let channels = file_channels.min(2);
+    let to_f32 = |s: &[u8]| -> Option<f32> {
+        Some(match (tag, width) {
+            (1, 1) => (f32::from(s[0]) - 128.0) / 128.0,
+            (1, 2) => f32::from(i16::from_le_bytes([s[0], s[1]])) / 32768.0,
+            (1, 3) => (i32::from_le_bytes([0, s[0], s[1], s[2]]) >> 8) as f32 / 8_388_608.0,
+            (1, 4) => i32::from_le_bytes([s[0], s[1], s[2], s[3]]) as f32 / 2_147_483_648.0,
+            (3, 4) => f32::from_le_bytes([s[0], s[1], s[2], s[3]]),
+            (3, 8) => f64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]) as f32,
+            _ => return None,
+        })
+    };
+    let frame_bytes = width * file_channels;
+    let frames = data.len() / frame_bytes;
+    if frames == 0 || frames > MAX_SAMPLE_FRAMES {
+        return Err("no audio or sample too long".into());
+    }
+    let mut out = Vec::with_capacity(frames * channels);
+    for frame in data.chunks_exact(frame_bytes) {
+        for ch in 0..channels {
+            let v = to_f32(&frame[ch * width..(ch + 1) * width])
+                .ok_or("unsupported WAV sample format")?;
+            out.push((v.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+        }
+    }
+    Ok(ZoneSample {
+        path: path.to_path_buf(),
+        data: out.into(),
+        channels,
+        rate,
+        frames,
+        file_loop: wav_loop_points(path),
+    })
+}
+
+fn decode_with_symphonia(path: &Path) -> Result<ZoneSample, String> {
     let file = File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
@@ -217,7 +305,7 @@ pub fn decode_zone_sample(path: &Path) -> Result<ZoneSample, String> {
             {
                 break;
             }
-            Err(error) => return Err(error.to_string()),
+            Err(error) => return Err(format!("{}: {error}", path.display())),
         };
         if packet.track_id() != track_id {
             continue;
@@ -361,9 +449,12 @@ pub fn load_multisample(
     }
     if set.zones.is_empty() {
         return Err(format!(
-            "{}: no playable regions ({} samples missing)",
+            "{}: no playable regions ({} samples missing{})",
             sfz_path.display(),
-            set.missing.len()
+            set.missing.len(),
+            set.missing
+                .first()
+                .map_or(String::new(), |first| format!(", first: {first}"))
         ));
     }
     set.sw_range = parsed.sw_lokey.zip(parsed.sw_hikey);
@@ -1089,6 +1180,38 @@ mod tests {
             inst.note_off(60);
         }
         assert_eq!(peaks, vec![8_000, 16_000, 8_000, 16_000]);
+    }
+
+    #[test]
+    fn wav_with_long_pcm_fmt_chunk_decodes() {
+        // 20-byte fmt chunk (cbSize = 2), which symphonia rejects.
+        let mut wav = Vec::new();
+        let samples: [i16; 4] = [0, 16_384, -16_384, 32_767];
+        let data: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(4 + 28 + 8 + data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&20_u32.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1_u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&44_100_u32.to_le_bytes());
+        wav.extend_from_slice(&88_200_u32.to_le_bytes());
+        wav.extend_from_slice(&2_u16.to_le_bytes());
+        wav.extend_from_slice(&16_u16.to_le_bytes());
+        wav.extend_from_slice(&[0, 0, 0, 0]);
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&data);
+        let path = std::env::temp_dir().join(format!("rusty-fmt20-{}.wav", std::process::id()));
+        std::fs::write(&path, &wav).unwrap();
+        let sample = decode_zone_sample(&path);
+        std::fs::remove_file(&path).unwrap();
+        let sample = sample.unwrap();
+        assert_eq!(
+            (sample.channels, sample.rate, sample.frames),
+            (1, 44_100, 4)
+        );
+        assert_eq!(sample.data[1], 16_384);
     }
 
     #[test]

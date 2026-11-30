@@ -551,7 +551,12 @@ fn parse_expanded(text: &str) -> SfzInstrument {
                     "default_path" => default_path = value.replace('\\', "/"),
                     "octave_offset" => octave_offset = value.parse().unwrap_or(0),
                     "note_offset" => note_offset = value.parse().unwrap_or(0),
-                    other if other.starts_with("set_cc") || other.starts_with("label_cc") => {
+                    "sw_lokey" | "sw_hikey" | "sw_default" | "polyphony" => {
+                        whole_file(&mut inst, name, value);
+                    }
+                    // Knob names for a host UI; no effect on sound.
+                    other if other.starts_with("label_cc") => {}
+                    other if other.starts_with("set_cc") => {
                         *inst.unsupported.entry(other.to_string()).or_default() += 1;
                     }
                     other => {
@@ -560,6 +565,13 @@ fn parse_expanded(text: &str) -> SfzInstrument {
                         }
                     }
                 },
+                Level::Global | Level::Master | Level::Group
+                    if matches!(name, "sw_lokey" | "sw_hikey" | "sw_default" | "polyphony") =>
+                {
+                    // Instrument-wide even when written in a header that a
+                    // later header of the same kind replaces.
+                    whole_file(&mut inst, name, value);
+                }
                 Level::Global => levels[1].push((name.into(), value.into())),
                 Level::Master => levels[2].push((name.into(), value.into())),
                 Level::Group => levels[3].push((name.into(), value.into())),
@@ -580,18 +592,10 @@ fn parse_expanded(text: &str) -> SfzInstrument {
             &mut inst,
         );
     }
-    // Header-level keyswitch and polyphony settings apply to the whole file.
-    for (name, value) in levels.iter().flatten() {
-        match name.as_str() {
-            "sw_lokey" => inst.sw_lokey = parse_note(value),
-            "sw_hikey" => inst.sw_hikey = parse_note(value),
-            "sw_default" => inst.sw_default = parse_note(value),
-            "polyphony" => inst.polyphony = value.parse().ok(),
-            _ => {}
-        }
-    }
     for (name, count) in used_opcodes {
-        let known = SUPPORTED_OPCODES.contains(&name.as_str()) || name.starts_with("amp_velcurve_");
+        let known = SUPPORTED_OPCODES.contains(&name.as_str())
+            || name.starts_with("amp_velcurve_")
+            || name.starts_with("label_cc");
         if !known && !inst.unsupported.contains_key(&name) {
             inst.unsupported.insert(name, count);
         }
@@ -601,6 +605,28 @@ fn parse_expanded(text: &str) -> SfzInstrument {
             .push("Some regions depend on MIDI controllers other than the sustain pedal; they play as if the controller were at its default.".into());
     }
     inst
+}
+
+fn whole_file(inst: &mut SfzInstrument, name: &str, value: &str) {
+    match name {
+        "sw_lokey" => {
+            if let Some(n) = parse_note(value) {
+                inst.sw_lokey = Some(inst.sw_lokey.map_or(n, |old| old.min(n)));
+            }
+        }
+        "sw_hikey" => {
+            if let Some(n) = parse_note(value) {
+                inst.sw_hikey = Some(inst.sw_hikey.map_or(n, |old| old.max(n)));
+            }
+        }
+        "sw_default" => {
+            if inst.sw_default.is_none() {
+                inst.sw_default = parse_note(value);
+            }
+        }
+        "polyphony" => inst.polyphony = value.parse().ok(),
+        _ => {}
+    }
 }
 
 fn apply(
@@ -782,6 +808,17 @@ mod tests {
         assert_eq!(inst.regions.len(), 1, "generator regions are skipped");
         assert_eq!(inst.regions[0].sample, "kick.wav");
         assert_eq!(inst.unsupported.get("cutoff"), Some(&1));
+    }
+
+    #[test]
+    fn keyswitch_default_in_an_earlier_group_is_kept() {
+        let inst = parse(
+            "<control> label_cc7=Vol <group> sw_lokey=c2 sw_hikey=d#2 sw_default=c2 sw_last=c2 \
+             <region> sample=a.wav <group> sw_last=d2 <region> sample=b.wav",
+        );
+        assert_eq!(inst.sw_default, Some(36));
+        assert_eq!((inst.sw_lokey, inst.sw_hikey), (Some(36), Some(39)));
+        assert!(inst.unsupported.is_empty(), "{:?}", inst.unsupported);
     }
 
     #[test]
