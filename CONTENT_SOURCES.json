@@ -669,6 +669,227 @@
           }
         ]
       }
+    },
+    {
+      "id": "karoryfer-fashionbass",
+      "name": "Fashionbass",
+      "publisher": "Karoryfer Samples",
+      "homepage": "https://github.com/sfzinstruments/karoryfer.fashionbass",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "license_evidence": {
+        "file": "LICENSE",
+        "must_contain": [
+          "CC0 1.0 Universal"
+        ]
+      },
+      "license_note": "The LICENSE file in the pinned commit is CC0 1.0; the older readme's 'royalty-free' wording is consistent with it.",
+      "fetch": {
+        "type": "git",
+        "url": "https://github.com/sfzinstruments/karoryfer.fashionbass",
+        "commit": "0703973b300a6bacb837602be9b588ab64732a72",
+        "paths": [
+          "LICENSE",
+          "readme.txt",
+          "fashionbass.sfz",
+          "fashionbass_clean.sfz",
+          "fashionbass_shifty.sfz",
+          "fashionbass_unison.sfz",
+          "noises",
+          "notes",
+          "release"
+        ]
+      },
+      "tier": "expansion",
+      "status": "approved",
+      "pack": {
+        "id": "karoryfer-fashionbass",
+        "name": "Fashionbass",
+        "category": "Rustie Bass & Guitars",
+        "description": "Killer KB-Simmony bass, five velocity layers, three round robins, release samples and string noises.",
+        "attribution": "Fashionbass by Karoryfer Samples (D. Smolken) (https://github.com/sfzinstruments/karoryfer.fashionbass), CC0 1.0.",
+        "assets": [
+          {
+            "glob": "**/*.wav",
+            "kind": "zone",
+            "family": "Bass"
+          },
+          {
+            "glob": "**/*.flac",
+            "kind": "zone",
+            "family": "Bass"
+          }
+        ],
+        "instruments": [
+          {
+            "sfz_glob": "*.sfz",
+            "family": "Bass"
+          }
+        ]
+      }
+    },
+    {
+      "id": "karoryfer-growlybass",
+      "name": "Growlybass",
+      "publisher": "Karoryfer Samples",
+      "homepage": "https://github.com/sfzinstruments/karoryfer.growlybass",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "license_evidence": {
+        "file": "LICENSE",
+        "must_contain": [
+          "CC0 1.0 Universal"
+        ]
+      },
+      "license_note": "The LICENSE file in the pinned commit is CC0 1.0; the older readme's 'royalty-free' wording is consistent with it.",
+      "fetch": {
+        "type": "git",
+        "url": "https://github.com/sfzinstruments/karoryfer.growlybass",
+        "commit": "4f483268fc66b5a6d5781d421c0d11b8d08d3fc6",
+        "paths": [
+          "LICENSE",
+          "readme.txt",
+          "*.sfz",
+          "release",
+          "scrape",
+          "staccato",
+          "sustain"
+        ]
+      },
+      "tier": "expansion",
+      "status": "approved",
+      "pack": {
+        "id": "karoryfer-growlybass",
+        "name": "Growlybass",
+        "category": "Rustie Bass & Guitars",
+        "description": "Squier Jazz Bass: sustained, staccato and release samples in seven mappings.",
+        "attribution": "Growlybass by Karoryfer Samples (D. Smolken) (https://github.com/sfzinstruments/karoryfer.growlybass), CC0 1.0.",
+        "assets": [
+          {
+            "glob": "**/*.wav",
+            "kind": "zone",
+            "family": "Bass"
+          },
+          {
+            "glob": "**/*.flac",
+            "kind": "zone",
+            "family": "Bass"
+          }
+        ],
+        "instruments": [
+          {
+            "sfz_glob": "*.sfz",
+            "family": "Bass"
+          }
+        ]
+      }
+    },
+    {
+      "id": "karoryfer-swagbass",
+      "name": "Swagbass",
+      "publisher": "Karoryfer Samples",
+      "homepage": "https://github.com/sfzinstruments/karoryfer.swagbass",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "license_evidence": {
+        "file": "LICENSE",
+        "must_contain": [
+          "CC0 1.0 Universal"
+        ]
+      },
+      "license_note": "The LICENSE file in the pinned commit is CC0 1.0; the older readme's 'royalty-free' wording is consistent with it.",
+      "fetch": {
+        "type": "git",
+        "url": "https://github.com/sfzinstruments/karoryfer.swagbass",
+        "commit": "9d10fcae71af1975988ddecd5af1c95d372c7355",
+        "paths": [
+          "LICENSE",
+          "readme.txt",
+          "*.sfz",
+          "noises",
+          "notes",
+          "release"
+        ]
+      },
+      "tier": "expansion",
+      "status": "approved",
+      "pack": {
+        "id": "karoryfer-swagbass",
+        "name": "Swagbass",
+        "category": "Rustie Bass & Guitars",
+        "description": "Flatwound bass with release samples and noises; open-string variants.",
+        "attribution": "Swagbass by Karoryfer Samples (D. Smolken) (https://github.com/sfzinstruments/karoryfer.swagbass), CC0 1.0.",
+        "assets": [
+          {
+            "glob": "**/*.wav",
+            "kind": "zone",
+            "family": "Bass"
+          },
+          {
+            "glob": "**/*.flac",
+            "kind": "zone",
+            "family": "Bass"
+          }
+        ],
+        "instruments": [
+          {
+            "sfz_glob": "*.sfz",
+            "family": "Bass"
+          }
+        ]
+      }
+    },
+    {
+      "id": "ganjo",
+      "name": "Ganjo",
+      "publisher": "itsclipping",
+      "homepage": "https://github.com/sfzinstruments/ganjo",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "license_evidence": {
+        "file": "LICENSE.md",
+        "must_contain": [
+          "CC0 1.0 Universal"
+        ]
+      },
+      "fetch": {
+        "type": "git",
+        "url": "https://github.com/sfzinstruments/ganjo",
+        "commit": "ccff5cd5cd3b513873a48994c07724d9d3c39e1c",
+        "paths": [
+          "LICENSE.md",
+          "README.md",
+          "ganjo.sfz",
+          "Common"
+        ]
+      },
+      "tier": "expansion",
+      "status": "approved",
+      "pack": {
+        "id": "ganjo",
+        "name": "Ganjo",
+        "category": "Rustie Bass & Guitars",
+        "description": "Six-string guitar banjo recorded, edited and mapped by itsclipping.",
+        "attribution": "Ganjo by itsclipping (https://github.com/sfzinstruments/ganjo), CC0 1.0.",
+        "assets": [
+          {
+            "glob": "**/*.wav",
+            "kind": "zone",
+            "family": "Guitar"
+          },
+          {
+            "glob": "**/*.flac",
+            "kind": "zone",
+            "family": "Guitar"
+          }
+        ],
+        "instruments": [
+          {
+            "sfz_glob": "*.sfz",
+            "family": "Guitar"
+          }
+        ]
+      }
     }
   ]
 }

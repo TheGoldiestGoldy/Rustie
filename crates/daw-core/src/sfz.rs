@@ -77,6 +77,8 @@ pub const SUPPORTED_OPCODES: &[&str] = &[
     // Only matters when envelope times follow a controller, which Rusty's
     // envelopes never do, so the result is the same either way.
     "ampeg_dynamic",
+    "bend_up",
+    "bend_down",
     "lochan",
     "hichan",
     "on_locc64",
@@ -160,6 +162,9 @@ pub struct SfzRegion {
     pub locc64: u8,
     pub hicc64: u8,
     /// MIDI channel range, 1..=16.
+    /// Pitch-bend range in cents up and down (`bend_down` is negative).
+    pub bend_up: f32,
+    pub bend_down: f32,
     pub lochan: u8,
     pub hichan: u8,
     /// Region is triggered by the sustain pedal moving into this range
@@ -217,6 +222,8 @@ impl Default for SfzRegion {
             sw_last: None,
             locc64: 0,
             hicc64: 127,
+            bend_up: 200.0,
+            bend_down: -200.0,
             lochan: 1,
             hichan: 16,
             on_cc64: None,
@@ -681,6 +688,8 @@ fn apply(
         "pitch_random" => r.pitch_random = f().max(0.0),
         "rt_decay" => r.rt_decay = f().max(0.0),
         "sw_last" => r.sw_last = note(value),
+        "bend_up" => r.bend_up = f(),
+        "bend_down" => r.bend_down = f(),
         "lochan" => r.lochan = vel().clamp(1, 16),
         "hichan" => r.hichan = vel().clamp(1, 16),
         "on_locc64" => r.on_cc64 = Some((vel(), r.on_cc64.map_or(127, |c| c.1))),

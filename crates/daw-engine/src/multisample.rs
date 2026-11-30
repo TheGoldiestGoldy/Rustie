@@ -737,14 +737,19 @@ impl Instrument for MultiSamplerInstrument {
         let set = Arc::clone(&self.set);
         let gain_target =
             MultiSamplerShared::get(&self.shared.gain) * self.volume * self.expression;
-        let bend_ratio = 2.0_f64.powf(f64::from(self.bend) / 12.0);
+        let bend = f64::from(self.bend);
         let smooth = self.smooth;
         left.fill(0.0);
         right.fill(0.0);
         for voice in self.voices.iter_mut().filter(|v| v.active) {
             let zone = &set.zones[voice.zone as usize];
             let sample = &set.samples[zone.sample];
-            let step = voice.base_step * bend_ratio;
+            let range = if bend >= 0.0 {
+                zone.region.bend_up
+            } else {
+                -zone.region.bend_down
+            };
+            let step = voice.base_step * 2.0_f64.powf(bend * f64::from(range) / 1200.0);
             for (out_l, out_r) in left.iter_mut().zip(right.iter_mut()) {
                 match voice.stage {
                     Stage::Delay => {
@@ -893,7 +898,8 @@ impl Instrument for MultiSamplerInstrument {
     }
 
     fn pitch_bend(&mut self, value: u16) {
-        self.bend = (f32::from(value.min(16_383)) - 8192.0) / 8192.0 * 2.0;
+        // -1..=1; each region scales it by its own bend_up / bend_down.
+        self.bend = (f32::from(value.min(16_383)) - 8192.0) / 8192.0;
     }
 
     fn control_change(&mut self, controller: u8, value: u8) {

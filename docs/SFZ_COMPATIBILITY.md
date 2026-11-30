@@ -24,7 +24,7 @@ silently**: the device panel lists every ignored opcode with how often it appear
 | Mapping | `sample`, `key`, `lokey`, `hikey`, `pitch_keycenter`, `lovel`, `hivel` | Supported |
 | MIDI channel | `lochan`, `hichan` | Supported. A track plays MIDI channel 1, so regions for channels 2-16 only are left out at load and reported |
 | Velocity | `amp_veltrack`, `amp_velcurve_N`, `xfin_lovel/hivel`, `xfout_lovel/hivel` (equal-power) | Supported |
-| Pitch | `tune`/`pitch`, `transpose`, `pitch_keytrack`, `pitch_random`, pitch bend ±2 semitones | Supported |
+| Pitch | `tune`/`pitch`, `transpose`, `pitch_keytrack`, `pitch_random`, `bend_up`/`bend_down` (default ±2 semitones) | Supported |
 | Level and pan | `volume`/`gain`, `amplitude`, `pan`, `amp_random`, CC7 volume, CC11 expression | Supported |
 | Envelope | `ampeg_delay`, `ampeg_attack`, `ampeg_hold`, `ampeg_decay`, `ampeg_sustain`, `ampeg_release` | Supported |
 | Playback | `offset`, `end`, `loop_mode`/`loopmode` (no_loop, one_shot, loop_continuous, loop_sustain), `loop_start`/`loop_end`, WAV `smpl` loops | Supported |
