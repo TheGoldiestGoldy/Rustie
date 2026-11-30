@@ -300,6 +300,7 @@ impl Studio {
         let fader_height = (ui.available_height() - 150.0).clamp(92.0, 218.0);
         // A console has tall, separate channel strips. In a narrow window,
         // the strips scroll horizontally *without* squeezing their contents.
+        let mut strip_drop: Option<(u64, LibraryItem)> = None;
         egui::ScrollArea::both()
             .id_salt("mixer_channel_strips")
             .scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR |
@@ -315,7 +316,7 @@ impl Studio {
                         let group_id = track.group_id;
                         let color = eg_track_color(kind, index);
                         let meter = meters.get(&id).copied().unwrap_or_default();
-                        egui::Frame::new()
+                        let strip = egui::Frame::new()
                             .fill(if selected == Some(id) { EG_EMBER_LO } else { EG_CARBON })
                             .stroke(Stroke::new(1.0_f32, if selected == Some(id) {
                                 EG_EMBER
@@ -401,7 +402,10 @@ impl Studio {
                                     } else if is_group { "BUS → MASTER" }
                                     else { "→ MASTER" }).font(eg_mono(8.5)).color(EG_SMOKE));
                                 });
-                            });
+                            }).response.rect;
+                        if let Some(item) = library_drop_on(ui, strip, Some(kind)) {
+                            strip_drop = Some((id, item));
+                        }
                     }
                     egui::Frame::new()
                         .fill(EG_CARBON)
@@ -441,6 +445,7 @@ impl Studio {
         if let Some(id) = select { self.selected_track = Some(id); }
         if changed { self.volume_changed(self.selected_track.unwrap_or(0)); }
         if let Some(action) = action { self.apply_track_action(action); }
+        if let Some((id, item)) = strip_drop { self.apply_library_drop(Some(id), item); }
     }
 
 }

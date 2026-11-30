@@ -624,7 +624,8 @@ fn eg_list_row(
     selected: bool,
     enabled: bool,
 ) -> egui::Response {
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    // Rows can be clicked (add to the selected track) or dragged onto a track.
+    let sense = if enabled { Sense::click_and_drag() } else { Sense::hover() };
     let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), sense);
     if !ui.is_rect_visible(rect) {
         return response;
