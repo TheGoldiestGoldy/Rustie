@@ -368,6 +368,7 @@ impl Boot {
             self.seq.start(stage, now);
             self.detail(stage, "NEGOTIATING SAMPLE RATE");
             let backend = self.studio.backend;
+            let buffer_frames = self.studio.buffer_frames;
             let (sender, receiver) = mpsc::channel();
             let spawned = std::thread::Builder::new()
                 .name("rusty-boot-audio".into())
@@ -383,6 +384,7 @@ impl Boot {
                             let config = DriverConfig {
                                 sample_rate: rate,
                                 backend_preference: backend,
+                                buffer_frames,
                                 ..DriverConfig::default()
                             };
                             AudioDriver::start(graph, &config)
@@ -416,7 +418,10 @@ impl Boot {
         }
         for message in messages {
             match message {
-                AudioBootMessage::Rate(rate) => self.accept_rate(rate),
+                AudioBootMessage::Rate(rate) => {
+                    self.studio.audio_health.server_rate = Some(rate);
+                    self.accept_rate(rate);
+                }
                 AudioBootMessage::Driver(Ok(driver)) => {
                     let text = format!(
                         "{} · {} KHZ · WAITING FOR BUFFERS",
@@ -429,6 +434,7 @@ impl Boot {
                         backend: self.studio.backend,
                         parked_at: Instant::now(),
                         callbacks_at_park: 0,
+                        buffer_frames: self.studio.buffer_frames,
                     });
                     self.studio.output_warm_attempted = true;
                     self.seq.advance(stage, 0.6);

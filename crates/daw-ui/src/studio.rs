@@ -141,6 +141,9 @@ pub struct Studio {
     scope_history: std::collections::VecDeque<f32>,
     output_warm_attempted: bool,
     backend: Backend,
+    /// Output buffer size in frames (Audio / MIDI devices).
+    buffer_frames: u32,
+    audio_health: AudioHealthState,
     show_devices: bool,
     device_tab: DeviceTab,
     capture_devices: Option<(Instant, Result<Vec<CaptureSource>, String>)>,
@@ -553,6 +556,12 @@ impl Studio {
             // Desktop PulseAudio usually owns the physical audio interface;
             // direct ALSA often opens a discovered but busy device.
             backend: Backend::PulseAudio,
+            buffer_frames: if cfg!(test) {
+                128
+            } else {
+                load_buffer_frames(&audio_buffer_path())
+            },
+            audio_health: AudioHealthState::default(),
             show_devices: false,
             device_tab: DeviceTab::Hardware,
             capture_devices: None,
@@ -1423,7 +1432,7 @@ impl Studio {
         // Rusty was open, recompile and resample all cached media at the new
         // rate before starting the next playback stream.
         if self.backend == Backend::PulseAudio && self.recorder.is_none() {
-            let rate = Self::negotiate_sample_rate();
+            let rate = self.play_sample_rate();
             if rate != self.sample_rate {
                 self.sample_rate = rate;
                 self.media.clear();
@@ -1449,11 +1458,7 @@ impl Studio {
             self.playing = false;
             return;
         };
-        let config = DriverConfig {
-            sample_rate: self.sample_rate,
-            backend_preference: self.backend,
-            ..DriverConfig::default()
-        };
+        let config = self.driver_config();
         let acquired = self.acquire_driver(graph, &config);
         let Some(mut driver) = self.apply_error(acquired) else {
             self.playing = false;
@@ -2106,9 +2111,10 @@ impl Studio {
         self.device_editor_compact(ui);
     }
 
-    fn footer(&self, ctx: &egui::Context) {
+    fn footer(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
+                self.audio_health_footer(ui);
                 if let Some(error) = &self.error {
                     ui.colored_label(Color32::from_rgb(255, 149, 141), format!("⚠ {error}"));
                 } else {
@@ -2144,6 +2150,7 @@ impl eframe::App for Studio {
             self.warm_output_once();
         }
         self.collect_retired_graphs();
+        self.poll_audio_health(ctx);
         self.meters_need_repaint = false;
         self.update_track_meters(ctx.input(|input| input.stable_dt).min(0.1));
         if self.meters_need_repaint {
@@ -2611,6 +2618,7 @@ include!("theme.rs");
 include!("studio_track_management.rs");
 include!("studio_clip_management.rs");
 include!("studio_history.rs");
+include!("studio_audio_health.rs");
 include!("studio_persistence.rs");
 include!("studio_views.rs");
 include!("studio_browser.rs");

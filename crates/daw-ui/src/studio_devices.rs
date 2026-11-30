@@ -84,6 +84,8 @@ impl Studio {
     }
 
     fn draw_hardware_controls(&mut self, ui: &mut egui::Ui) {
+        self.audio_output_controls(ui);
+        ui.add_space(8.0);
         let recording_active = self.recorder.is_some();
         ui.label(
             egui::RichText::new("AUDIO RECORDING")

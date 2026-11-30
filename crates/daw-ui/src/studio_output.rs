@@ -12,6 +12,7 @@ struct ParkedDriver {
     backend: Backend,
     parked_at: Instant,
     callbacks_at_park: u64,
+    buffer_frames: u32,
 }
 
 impl Studio {
@@ -30,6 +31,7 @@ impl Studio {
             backend: self.backend,
             parked_at: Instant::now(),
             callbacks_at_park,
+            buffer_frames: self.buffer_frames,
         });
     }
 
@@ -51,7 +53,12 @@ impl Studio {
             let callbacks = parked.driver.telemetry().callbacks.load(Ordering::Relaxed);
             let alive = callbacks > parked.callbacks_at_park
                 || parked.parked_at.elapsed() < Duration::from_millis(250);
+            let health = &parked.driver.telemetry().health;
+            let healthy = !health.panicked.load(Ordering::Relaxed)
+                && !health.device_lost.load(Ordering::Relaxed);
             if alive
+                && healthy
+                && parked.buffer_frames == config.buffer_frames
                 && parked.backend == config.backend_preference
                 && parked.driver.info().sample_rate == config.sample_rate
             {
@@ -75,7 +82,7 @@ impl Studio {
             return;
         }
         if self.backend == Backend::PulseAudio {
-            let rate = Self::negotiate_sample_rate();
+            let rate = self.play_sample_rate();
             if rate != self.sample_rate {
                 self.sample_rate = rate;
                 self.media.clear();
@@ -86,11 +93,7 @@ impl Studio {
         let Ok(graph) = builder.build() else {
             return;
         };
-        let config = DriverConfig {
-            sample_rate: self.sample_rate,
-            backend_preference: self.backend,
-            ..DriverConfig::default()
-        };
+        let config = self.driver_config();
         // Best effort: if no device is available the first Play reports it.
         if let Ok(driver) = AudioDriver::start(graph, &config) {
             self.parked_driver = Some(ParkedDriver {
@@ -98,6 +101,7 @@ impl Studio {
                 backend: self.backend,
                 parked_at: Instant::now(),
                 callbacks_at_park: 0,
+                buffer_frames: self.buffer_frames,
             });
         }
     }
