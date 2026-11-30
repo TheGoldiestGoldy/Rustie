@@ -1,9 +1,22 @@
-// Bounded, document-level undo/redo for metadata, clip and note edits.
-// A continuous slider/drag or text-entry gesture creates ONE history entry
-// when pointer and text focus are released, not one entry per repaint.
-// Every entry also stores the editor selection at that moment, so undoing a
-// delete restores the deleted clip instead of leaving a dangling selection.
-const HISTORY_LIMIT: usize = 64;
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Document-level undo/redo for every project edit.
+//
+// History is a list of `ProjectSnapshot`s. A snapshot shares each track
+// (behind an `Arc`) with the previous one unless that track changed, so 100
+// small edits on a big project store the big project once plus the edited
+// tracks. The live project is compared with the last snapshot only at check
+// points (a frame with input, a released gesture, or every 250 ms while
+// something else edits it), never on idle frames, and the comparison
+// allocates nothing unless a track really changed.
+//
+// A continuous slider/drag or text-entry gesture still creates ONE entry
+// when pointer and text focus are released. Every entry stores the editor
+// selection, so undoing a delete restores the deleted clip.
+//
+// History depth is bounded by memory (HISTORY_MEMORY_LIMIT), not by count.
+const HISTORY_MEMORY_LIMIT: usize = 256 * 1024 * 1024;
+/// How often a frame without input still checks for programmatic edits.
+const HISTORY_IDLE_CHECK: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct EditorSelection {
@@ -15,71 +28,125 @@ struct EditorSelection {
 
 #[derive(Clone)]
 struct HistorySnapshot {
-    project: Project,
+    project: ProjectSnapshot,
     selection: EditorSelection,
+    /// Approximate memory this entry holds that its neighbour does not.
+    bytes: usize,
 }
 
 struct ProjectHistory {
-    last: Project,
+    last: ProjectSnapshot,
     last_selection: EditorSelection,
     pending: Option<HistorySnapshot>,
-    undo: Vec<HistorySnapshot>,
+    undo: std::collections::VecDeque<HistorySnapshot>,
     redo: Vec<HistorySnapshot>,
+    bytes: usize,
+    memory_limit: usize,
+    /// Bumped on every detected edit, undo and redo. Saves and autosaves
+    /// compare revisions instead of whole projects.
+    revision: u64,
+    checked: Instant,
 }
 
 impl ProjectHistory {
     fn new(project: &Project) -> Self {
-        Self { last: project.clone(), last_selection: EditorSelection::default(),
-            pending: None, undo: Vec::new(), redo: Vec::new() }
+        Self { last: ProjectSnapshot::new(project), last_selection: EditorSelection::default(),
+            pending: None, undo: Default::default(), redo: Vec::new(), bytes: 0,
+            memory_limit: HISTORY_MEMORY_LIMIT, revision: 0, checked: Instant::now() }
     }
 
-    /// Observe once per frame. Selection-only changes never create history;
-    /// they only update the selection that the next edit will restore.
-    fn observe(&mut self, project: &Project, selection: EditorSelection, gesture_active: bool) {
-        if self.last != *project {
+    /// Bring `last` up to date with the live project. The first change
+    /// after a commit remembers the state it started from.
+    fn sync(&mut self, project: &mut Project) {
+        self.checked = Instant::now();
+        if let Some(next) = self.last.next(project) {
             if self.pending.is_none() {
                 self.pending = Some(HistorySnapshot {
                     project: self.last.clone(),
                     selection: self.last_selection.clone(),
+                    bytes: 0,
                 });
             }
-            self.last = project.clone();
+            self.last = next;
+            self.revision += 1;
         }
+    }
+
+    /// Per-frame entry point: checks only when a check could find something.
+    fn observe_frame(&mut self, project: &mut Project, selection: EditorSelection,
+        gesture_active: bool, had_input: bool) {
+        if had_input || self.pending.is_some() && !gesture_active
+            || self.checked.elapsed() >= HISTORY_IDLE_CHECK {
+            self.observe(project, selection, gesture_active);
+        }
+    }
+
+    /// Selection-only changes never create history; they only update the
+    /// selection that the next edit will restore.
+    fn observe(&mut self, project: &mut Project, selection: EditorSelection, gesture_active: bool) {
+        self.sync(project);
         self.last_selection = selection;
-        if !gesture_active { self.commit(project); }
+        if !gesture_active { self.commit(); }
     }
 
-    fn commit(&mut self, project: &Project) {
-        if let Some(before) = self.pending.take()
-            && before.project != *project {
-            self.undo.push(before);
-            self.redo.clear();
-            if self.undo.len() > HISTORY_LIMIT { self.undo.remove(0); }
+    fn commit(&mut self) {
+        let Some(mut before) = self.pending.take() else { return };
+        // A gesture that ends where it started leaves no entry.
+        if self.last.same_as(&before.project) { return; }
+        before.bytes = before.project.unshared_bytes(Some(&self.last));
+        self.push_undo(before);
+        self.redo.clear();
+    }
+
+    fn push_undo(&mut self, entry: HistorySnapshot) {
+        self.bytes += entry.bytes;
+        self.undo.push_back(entry);
+        while self.bytes > self.memory_limit && self.undo.len() > 1 {
+            let dropped = self.undo.pop_front().expect("len > 1");
+            self.bytes -= dropped.bytes;
         }
     }
 
+    fn step(&mut self, project: &mut Project, selection: EditorSelection, redo: bool)
+        -> Option<EditorSelection> {
+        self.observe(project, selection.clone(), false);
+        let target = if redo { self.redo.pop()? } else {
+            let entry = self.undo.pop_back()?;
+            self.bytes -= entry.bytes;
+            entry
+        };
+        let current = HistorySnapshot {
+            bytes: self.last.unshared_bytes(Some(&target.project)),
+            project: self.last.clone(),
+            selection,
+        };
+        if redo { self.push_undo(current); } else { self.redo.push(current); }
+        target.project.restore_into(project, &self.last);
+        self.last = target.project;
+        self.last_selection = target.selection.clone();
+        self.revision += 1;
+        Some(target.selection)
+    }
+
+    #[cfg(test)]
     fn undo(&mut self, project: &mut Project, selection: EditorSelection)
         -> Option<EditorSelection> {
-        self.observe(project, selection.clone(), false);
-        let previous = self.undo.pop()?;
-        self.redo.push(HistorySnapshot { project: project.clone(), selection });
-        *project = previous.project;
-        self.last = project.clone();
-        self.last_selection = previous.selection.clone();
-        Some(previous.selection)
+        self.step(project, selection, false)
     }
 
+    #[cfg(test)]
     fn redo(&mut self, project: &mut Project, selection: EditorSelection)
         -> Option<EditorSelection> {
-        self.observe(project, selection.clone(), false);
-        let next = self.redo.pop()?;
-        self.undo.push(HistorySnapshot { project: project.clone(), selection });
-        if self.undo.len() > HISTORY_LIMIT { self.undo.remove(0); }
-        *project = next.project;
-        self.last = project.clone();
-        self.last_selection = next.selection.clone();
-        Some(next.selection)
+        self.step(project, selection, true)
     }
+
+    /// An up-to-date shared copy for a background save.
+    fn snapshot(&mut self, project: &mut Project) -> ProjectSnapshot {
+        self.sync(project);
+        self.last.clone()
+    }
+
+    fn revision(&self) -> u64 { self.revision }
 
     fn can_undo(&self) -> bool {
         !self.undo.is_empty() || self.pending.is_some()
@@ -126,8 +193,7 @@ impl Studio {
             return;
         }
         let selection = self.editor_selection();
-        let restored = if redo { self.history.redo(&mut self.project, selection) }
-            else { self.history.undo(&mut self.project, selection) };
+        let restored = self.history.step(&mut self.project, selection, redo);
         let Some(restored) = restored else { return };
         self.restore_editor_selection(restored);
         self.session_active.retain(|track,clip|
@@ -135,6 +201,7 @@ impl Studio {
         self.dirty = true;
         self.status = if redo {"Redid project edit".into()} else {"Undid project edit".into()};
         self.sync_native_handles();
+        // TODO(agent1): apply the minimal live graph edit instead of a rebuild.
         self.restart_for_edit();
     }
 }
@@ -155,11 +222,11 @@ mod history_tests {
         let unchanged = EditorSelection::default();
         for value in [0.5,0.6,0.7,0.8,0.9] {
             project.tracks[0].volume=value;
-            history.observe(&project, unchanged.clone(), true);
+            history.observe(&mut project, unchanged.clone(), true);
         }
         assert!(history.can_undo());
         assert_eq!(history.undo_len(),0,"drag should not create many undo entries");
-        history.observe(&project, unchanged.clone(), false);
+        history.observe(&mut project, unchanged.clone(), false);
         assert_eq!(history.undo_len(),1);
         assert!(history.undo(&mut project, unchanged.clone()).is_some());
         assert!((project.tracks[0].volume-1.0).abs()<0.0001);
@@ -167,7 +234,7 @@ mod history_tests {
         assert!(history.redo(&mut project, unchanged.clone()).is_some());
         assert!((project.tracks[0].volume-0.9).abs()<0.0001);
         project.tracks[0].name="New singer".into();
-        history.observe(&project, unchanged.clone(), false);
+        history.observe(&mut project, unchanged.clone(), false);
         assert!(!history.can_redo(),"new edit must invalidate redo history");
     }
 
@@ -189,10 +256,10 @@ mod history_tests {
         let mut history = ProjectHistory::new(&project);
         let before = selection(1, 2, Some(0));
         // A normal frame records the pre-edit selection before the gesture.
-        history.observe(&project, before.clone(), false);
+        history.observe(&mut project, before.clone(), false);
         project.tracks[0].clips[0].duration = MusicalTime::from_ticks(PPQ * 2);
         let after = selection(1, 2, Some(0));
-        history.observe(&project, after.clone(), false);
+        history.observe(&mut project, after.clone(), false);
         let restored = history.undo(&mut project, after.clone()).unwrap();
         assert_eq!(restored, before);
         assert_eq!(restored.clip, Some(2));
@@ -202,10 +269,10 @@ mod history_tests {
 
     #[test]
     fn selection_only_changes_do_not_create_history_entries() {
-        let project = Project::new("No edits", Tempo::default());
+        let mut project = Project::new("No edits", Tempo::default());
         let mut history = ProjectHistory::new(&project);
-        history.observe(&project, selection(9, 9, Some(3)), false);
-        history.observe(&project, selection(10, 11, None), false);
+        history.observe(&mut project, selection(9, 9, Some(3)), false);
+        history.observe(&mut project, selection(10, 11, None), false);
         assert_eq!(history.undo_len(), 0);
         assert!(!history.can_undo());
     }
@@ -217,9 +284,9 @@ mod history_tests {
         let mut history = ProjectHistory::new(&project);
         let nothing = EditorSelection::default();
         project.tracks.push(Track::new(2, "B", TrackKind::Midi));
-        history.observe(&project, nothing.clone(), false);
+        history.observe(&mut project, nothing.clone(), false);
         project.tracks.push(Track::new(3, "C", TrackKind::Midi));
-        history.observe(&project, nothing.clone(), false);
+        history.observe(&mut project, nothing.clone(), false);
         assert_eq!(history.undo_len(), 2);
         history.undo(&mut project, nothing.clone());
         assert_eq!(project.tracks.len(), 2);
@@ -228,16 +295,21 @@ mod history_tests {
     }
 
     #[test]
-    fn history_is_bounded() {
+    fn history_is_bounded_by_memory_not_by_count() {
         let mut project = Project::new("Bounded", Tempo::default());
         project.tracks.push(Track::new(1, "A", TrackKind::Midi));
         let mut history = ProjectHistory::new(&project);
         let nothing = EditorSelection::default();
-        for value in 0..(HISTORY_LIMIT + 12) {
-            project.tracks[0].volume = value as f32 / 100.0;
-            history.observe(&project, nothing.clone(), false);
+        for value in 0..200 {
+            project.tracks[0].volume = value as f32 / 1000.0;
+            history.observe(&mut project, nothing.clone(), false);
         }
-        assert_eq!(history.undo_len(), HISTORY_LIMIT);
+        assert_eq!(history.undo_len(), 200, "64 was the old count limit");
+        history.memory_limit = history.bytes / 2;
+        project.tracks[0].volume = 0.9;
+        history.observe(&mut project, nothing.clone(), false);
+        assert!(history.bytes <= history.memory_limit);
+        assert!(history.undo_len() < 120);
     }
 
     #[test]

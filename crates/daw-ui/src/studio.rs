@@ -13,7 +13,7 @@ use daw_core::{
     DRUM_RACK_BANK, DrumPad, DrumRackState, InstrumentCategory, InstrumentPreset, MidiClip,
     MidiNote, MusicalTime, PPQ, PRESETS, PitchClass, Project, SAMPLER_BANK, SampleRef,
     SamplerState, ScaleDefinition, ScaleMode, Tempo, TimeSignature, Track, TrackKind,
-    resolve_preset,
+    ProjectSnapshot, load_project_bytes, resolve_preset,
 };
 use daw_engine::{
     ArrangementSchedule, AudioDriver, DriverConfig, DrumRackHandle, DrumRackInstrument,
@@ -128,7 +128,15 @@ fn bar_ticks_for(signature: TimeSignature) -> i64 {
 pub struct Studio {
     project: Project,
     history: ProjectHistory,
-    last_autosaved_project: Project,
+    /// History revision last written to an autosave.
+    autosaved_revision: u64,
+    /// A save running on a background thread.
+    save_job: Option<SaveJob>,
+    /// Set when the open file came from a newer Rusty: Save refuses to
+    /// overwrite it (Save As still works).
+    read_only: Option<String>,
+    /// Autosaves offered by File → Recover, newest first.
+    recover_list: Option<Vec<AutosaveEntry>>,
     last_autosave: Instant,
     autosave_job: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
     media: HashMap<PathBuf, PreparedAudio>,
@@ -538,7 +546,10 @@ impl Studio {
         let next_id = project.next_object_id().unwrap();
         let mut studio = Self {
             history: ProjectHistory::new(&project),
-            last_autosaved_project: project.clone(),
+            autosaved_revision: 0,
+            save_job: None,
+            read_only: None,
+            recover_list: None,
             last_autosave: Instant::now(),
             autosave_job: None,
             project,
@@ -1752,6 +1763,14 @@ impl Studio {
             self.error = Some("Finish the WAV take before saving so its finalized file and clip are included in the project.".into());
             return;
         }
+        if self.save_job.is_some() {
+            self.status = "Still saving…".into();
+            return;
+        }
+        if !save_as && self.project_path.is_some() && let Some(reason) = &self.read_only {
+            self.error = Some(format!("{reason} Save did not overwrite it."));
+            return;
+        }
         let path = if save_as || self.project_path.is_none() {
             Self::pick_path(true, false)
         } else {
@@ -1759,14 +1778,7 @@ impl Studio {
         };
         let Some(path) = path else { return };
         self.capture_live_plugin_states(None);
-        let content = serde_json::to_vec_pretty(&self.project)
-            .map_err(|e| format!("Serialize project: {e}"))
-            .and_then(|content| atomic_save_project(&path, &content));
-        if self.apply_error(content).is_some() {
-            self.project_path = Some(path.clone());
-            self.status = format!("Saved {}", path.display());
-            self.dirty = false;
-        }
+        self.start_save(path);
     }
 
     fn open_project(&mut self) {
@@ -1787,8 +1799,8 @@ impl Studio {
                 Some("Finish and save the current WAV take before opening another project.".into());
             return;
         }
-        let project = match Self::read_project_file(&path) {
-            Ok(project) => project,
+        let (project, read_only) = match Self::read_project_file(&path) {
+            Ok(loaded) => loaded,
             Err(error) => {
                 self.status = "Operation failed".into();
                 self.error = Some(error);
@@ -1808,19 +1820,25 @@ impl Studio {
             }
         }
         self.install_project(path, project, media, missing);
+        if let Some(reason) = read_only {
+            self.error = Some(reason.clone());
+            self.read_only = Some(reason);
+        }
     }
 
     /// Read, parse and validate a project file without touching the Studio.
-    fn read_project_file(path: &Path) -> Result<Project, String> {
+    fn read_project_file(path: &Path) -> Result<(Project, Option<String>), String> {
         let bytes = fs::read(path).map_err(|e| e.to_string())?;
-        let mut project: Project = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let loaded = load_project_bytes(&bytes)?;
+        let read_only = loaded.read_only;
+        let mut project = loaded.project;
         project
             .prepare_session()
             .map_err(|error| format!("Invalid Session project: {error}"))?;
         project
             .validate_groups()
             .map_err(|error| format!("Invalid project group routing: {error}"))?;
-        Ok(project)
+        Ok((project, read_only))
     }
 
     /// Every audio file a project references, each once.
@@ -1851,7 +1869,8 @@ impl Studio {
         self.error = None;
         self.stop_playback();
         self.history = ProjectHistory::new(&project);
-        self.last_autosaved_project = project.clone();
+        self.autosaved_revision = self.history.revision();
+        self.read_only = None;
         self.last_autosave = Instant::now();
         self.project = project;
         self.instrument_tones.clear();
@@ -2339,7 +2358,9 @@ impl eframe::App for Studio {
         self.poll_plugin_job();
         self.poll_plugin_scan();
         self.poll_mix_export();
+        self.poll_save(ctx);
         self.poll_autosave(ctx);
+        self.recover_window(ctx);
         self.poll_midi_events();
         self.poll_soundfont_loads();
         for handle in self.soundfont_handles.values_mut() {
@@ -2536,8 +2557,9 @@ impl eframe::App for Studio {
         }
         let gesture_active = ctx.input(|i| i.pointer.any_down()) || ctx.wants_keyboard_input();
         let selection = self.editor_selection();
+        let had_input = ctx.input(|i| !i.events.is_empty() || i.pointer.any_released());
         self.history
-            .observe(&self.project, selection, gesture_active);
+            .observe_frame(&mut self.project, selection, gesture_active, had_input);
         // A pointer release outside every panel can leave a preview behind.
         // Dropping the stale preview never applies an uncommitted edit.
         if !ctx.input(|i| i.pointer.any_down()) {

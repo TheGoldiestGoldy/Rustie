@@ -244,6 +244,8 @@ struct LoadedProject {
     project: Project,
     media: HashMap<PathBuf, PreparedAudio>,
     missing: Vec<String>,
+    /// Why the file opened read-only (saved by a newer Rusty).
+    read_only: Option<String>,
 }
 
 /// Decoded-file counter shared with the project worker for the detail line.
@@ -613,6 +615,10 @@ impl Boot {
             let missing = loaded.missing.len();
             self.studio
                 .install_project(loaded.path, loaded.project, loaded.media, loaded.missing);
+            if let Some(reason) = loaded.read_only {
+                self.studio.error = Some(reason.clone());
+                self.studio.read_only = Some(reason);
+            }
             self.detail(
                 stage,
                 if missing == 0 {
@@ -880,7 +886,7 @@ fn load_project_for_boot(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
-    let project =
+    let (project, read_only) =
         Studio::read_project_file(&path).map_err(|error| format!("Could not open {name}: {error}"))?;
     let sources = Studio::project_audio_sources(&project);
     counter.total.store(sources.len(), Ordering::Relaxed);
@@ -896,6 +902,7 @@ fn load_project_for_boot(
         counter.done.fetch_add(1, Ordering::Relaxed);
     }
     Ok(LoadedProject {
+        read_only,
         path,
         project,
         media,
@@ -1154,6 +1161,8 @@ impl eframe::App for RustyApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // A Save still running on its thread finishes before the app quits.
+        if let AppPhase::Running(studio) = &mut self.phase { studio.wait_for_save(); }
         if let Some(size) = self.last_size {
             let path = window_size_path();
             if let Some(parent) = path.parent() {

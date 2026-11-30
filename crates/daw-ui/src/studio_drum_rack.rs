@@ -1037,9 +1037,9 @@ mod drum_rack_ui_tests {
         let track_id = studio.selected_track.unwrap();
         let _ = studio.compiled_graph_with_live(false);
         let selection = studio.editor_selection();
-        studio.history.observe(&studio.project, selection.clone(), false);
+        studio.history.observe(&mut studio.project, selection.clone(), false);
         studio.edit_drum_rack(track_id, false, |rack| rack.pads[0].gain = 0.25);
-        studio.history.observe(&studio.project, selection, false);
+        studio.history.observe(&mut studio.project, selection, false);
         assert_eq!(studio.drum_rack_handles[&track_id].params().pads[0].gain, 0.25);
         studio.history_step(false);
         assert_eq!(studio.drum_rack_handles[&track_id].params().pads[0].gain, 1.0);

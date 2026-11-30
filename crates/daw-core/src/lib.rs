@@ -14,6 +14,7 @@ pub mod plugin_state;
 pub mod sampler;
 pub mod scales;
 pub mod session;
+pub mod snapshot;
 pub mod time;
 
 pub use commands::{Command, CommandError, RenameProject, UndoStack};
@@ -46,4 +47,5 @@ pub use plugin_state::{
 };
 pub use sampler::SamplerState;
 pub use scales::{PitchClass, ScaleDefinition, ScaleMode};
+pub use snapshot::ProjectSnapshot;
 pub use time::{MusicalTime, PPQ, Tempo, TempoMap, TimeError, TimeSignature};
