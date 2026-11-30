@@ -1,0 +1,67 @@
+# Factory sound library: acquisition report
+
+Status on 2026-11-30. Every number below was measured; anything not measured yet says so.
+Packs were downloaded and built on the maintainer's Linux PC (16 cores, 31 GB RAM) with
+`tools/content/rusty_content.py`; instrument figures come from `rusty-sfz-check` on the same PC.
+
+## Installed packs
+
+| Pack | Licence | Sounds | Kits | SFZ instruments | Installed size |
+|---|---|---:|---:|---:|---:|
+| Meta Nylon Guitar | CC0 1.0 | 348 | 0 | 1 | 550 MB |
+| Meta Piano | CC0 1.0 | 352 | 0 | 1 | 892 MB |
+| Meta Steel Guitar | CC0 1.0 | 375 | 0 | 1 | 845 MB |
+| Octal Samples: house-core | CC0 1.0 | 42 | 3 | 0 | 2 MB |
+| Oculus Audio Pack 1 | CC BY 4.0 | 508 | 0 | 0 | 416 MB |
+| Phazite Sounds | CC0 1.0 | 85 | 2 | 0 | 10 MB |
+| Salamander Drumkit | CC BY-SA 3.0 | 536 | 0 | 8 | 502 MB |
+| Salamander Grand Piano V3 | CC BY 3.0 | 641 | 0 | 2 | 1,961 MB |
+| Stargate DAW Sample Pack | CC0 1.0 | 348 | 11 | 0 | 271 MB |
+| **Total** | | **3,235** (3,231 unique) | **16** | **13** | **5.45 GB** |
+
+Unique sounds by licence: CC0 1,546 · CC BY 4.0 508 · CC BY 3.0 641 · CC BY-SA 3.0 536.
+54 sounds are tagged as loops. Fetching and building all nine packs took about 6 minutes;
+the download cache (`~/.local/share/rusty/content-work`) holds 9.1 GB.
+
+## Instruments (rusty-sfz-check, 48 kHz)
+
+| Instrument | Regions loaded | Decoded memory | Load time | Render speed | Peak voices | Ignored opcodes |
+|---|---:|---:|---:|---:|---:|---|
+| Meta Piano | 352 | 591 MB | 331 ms | 323× realtime | 16 | none |
+| Meta Nylon Guitar | 264 ¹ | 135 MB | 88 ms | 241× | 16 | none |
+| Meta Steel Guitar | 135 ¹ | 212 MB | 133 ms | 884× | 5 | none |
+| Salamander Grand Piano V3 | 641 | 1,307 MB | 682 ms | 163× | 30 | none |
+| Salamander Grand Piano V3 (retuned) | 641 | 1,307 MB | 719 ms | 164× | 30 | none |
+| Salamander Drumkit, ALL | 532 | 332 MB | 182 ms | 269× | 16 | none |
+| Salamander Drumkit, crashes/FX | 90 | 93 MB | 56 ms | 297× | 15 | none |
+| Salamander Drumkit, ride | 51 | 84 MB | 48 ms | 1,439× | 1 | none |
+
+¹ The guitars also ship per-string layers on MIDI channels 2-7 (696 and 378 regions). A
+track plays channel 1, so those layers are not loaded; the device panel says so.
+
+The single-drum Salamander files (hi-hat, toms, kick, snare) load without errors; their
+render figures are being re-measured with the key sweep added to `rusty-sfz-check`.
+
+## Real-time safety
+
+`crates/daw-engine/tests/rt_no_alloc.rs` plays notes, the sustain pedal, pedal-noise regions
+and release triggers through the MULTI-SAMPLER under an allocation trap; it passes. Samples
+are decoded on a loader thread before the instrument is handed to the audio thread.
+
+## Browser
+
+In a 475-sound test library the Factory index loaded in 1 ms (shown under the list). A unit
+test searches a synthetic 20,000-sound index. The full 3,235-sound index time on the PC has
+not been measured yet.
+
+## Sources rejected or excluded
+
+| Source | Decision | Reason |
+|---|---|---|
+| Octal Samples `samples/cymbals` | Excluded | Derived from an Unlicense drum kit; a software licence is not accepted for audio |
+
+## Not yet fetched
+
+VCSL, VSCO 2 CE, Karoryfer libraries, DrumGizmo kits, FreePats, OLPC sound library and
+Virtuosity Drums are next. Each is checked against the policy in
+[`FACTORY_CONTENT_LICENSES.md`](../FACTORY_CONTENT_LICENSES.md) before it is added.

@@ -4,7 +4,7 @@
 //!     rusty-sfz-check INSTRUMENT.sfz [--render out.wav] [--json]
 //!
 //! The phrase is a velocity sweep on middle C, a C major chord held with the
-//! sustain pedal, and a fast repeated note (round robins). It measures load
+//! sustain pedal, a fast repeated note (round robins), then each mapped key once. It measures load
 //! time, decoded memory and render speed, so performance can be compared
 //! between instruments and builds.
 
@@ -67,8 +67,24 @@ fn main() {
         events.push((s(6.0 + i as f32 * 0.12), [0x90, 62, 100]));
         events.push((s(6.08 + i as f32 * 0.12), [0x80, 62, 0]));
     }
+    // Then every mapped key once, so single-drum and narrow instruments that
+    // ignore the phrase above are still heard (at most 48 keys).
+    let mut keys: Vec<u8> = set
+        .zones
+        .iter()
+        .filter(|z| z.region.on_cc64.is_none())
+        .flat_map(|z| z.region.lokey..=z.region.hikey.min(127))
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let step = keys.len().div_ceil(48).max(1);
+    let sweep: Vec<u8> = keys.into_iter().step_by(step).collect();
+    for (i, key) in sweep.iter().enumerate() {
+        events.push((s(8.5 + i as f32 * 0.1), [0x90, *key, 100]));
+        events.push((s(8.58 + i as f32 * 0.1), [0x80, *key, 0]));
+    }
     events.sort_by_key(|e| e.0);
-    let total = s(8.5);
+    let total = s(9.5 + sweep.len() as f32 * 0.1);
     let block = 256;
     let mut left = vec![0.0_f32; block];
     let mut right = vec![0.0_f32; block];

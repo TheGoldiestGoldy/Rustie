@@ -66,10 +66,8 @@ pub const SUPPORTED_OPCODES: &[&str] = &[
     "locc64",
     "hicc64",
     "polyphony",
-    "note_polyphony",
     "octave_offset",
     "note_offset",
-    "set_cc64",
     "lochan",
     "hichan",
     "on_locc64",
@@ -537,7 +535,6 @@ fn parse_expanded(text: &str) -> SfzInstrument {
                     "default_path" => default_path = value.replace('\\', "/"),
                     "octave_offset" => octave_offset = value.parse().unwrap_or(0),
                     "note_offset" => note_offset = value.parse().unwrap_or(0),
-                    "set_cc64" => {}
                     other if other.starts_with("set_cc") || other.starts_with("label_cc") => {
                         *inst.unsupported.entry(other.to_string()).or_default() += 1;
                     }
@@ -681,7 +678,7 @@ fn apply(
         "on_hicc64" => r.on_cc64 = Some((r.on_cc64.map_or(0, |c| c.0), vel())),
         "locc64" => r.locc64 = vel(),
         "hicc64" => r.hicc64 = vel(),
-        "sw_lokey" | "sw_hikey" | "sw_default" | "polyphony" | "note_polyphony" => {}
+        "sw_lokey" | "sw_hikey" | "sw_default" | "polyphony" => {}
         other if other.starts_with("amp_velcurve_") => {
             if let Ok(v) = other["amp_velcurve_".len()..].parse::<u8>() {
                 r.velcurve.retain(|p| p.0 != v);
