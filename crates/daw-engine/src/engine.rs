@@ -18,6 +18,8 @@ pub const COMMAND_RING_CAPACITY: usize = 1024;
 pub const MAX_PENDING_COMMANDS: usize = 1024;
 const MAX_GAIN_RAMPS: usize = 64;
 const GRAPH_SWAP_CAPACITY: usize = 2;
+/// Crossfade length for live graph swaps (about 5 ms at 48 kHz).
+pub const LIVE_SWAP_FADE_FRAMES: u32 = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum EngineCommand {
@@ -176,6 +178,9 @@ pub struct EngineTelemetry {
     /// Per-node loudest sidechain key level (linear peak after key gain and
     /// HPF) of the latest block, same packing. 0 for nodes without a key.
     pub node_key_level: NodePeaks,
+    /// Project frame at which the latest live graph swap was adopted; the
+    /// timeline was rebased there (see `Controller::replace_graph_live`).
+    pub live_swap_frame: AtomicU64,
 }
 
 pub struct Controller {
@@ -282,6 +287,31 @@ impl Controller {
         Ok(())
     }
 
+    /// Swap in `graph` while playing, without stopping the transport. The
+    /// callback crossfades from the old graph over `LIVE_SWAP_FADE_FRAMES`,
+    /// keeps the play state, position and loop, drops queued arrangement
+    /// events (the caller reschedules from the rebase point) and publishes
+    /// `revision` as the arrangement seek revision once adopted, with the
+    /// rebase frame in `EngineTelemetry::live_swap_frame`. Commands already
+    /// queued stay valid (the epoch is unchanged), so node ids must keep
+    /// their meaning across the swap.
+    pub fn replace_graph_live(
+        &mut self,
+        mut graph: AudioGraph,
+        revision: u64,
+    ) -> Result<(), Box<AudioGraph>> {
+        self.collect_retired();
+        graph.live_swap = Some(revision);
+        self.graphs
+            .push(Box::new(graph))
+            .map_err(|error| match error {
+                rtrb::PushError::Full(mut graph) => {
+                    graph.live_swap = None;
+                    graph
+                }
+            })
+    }
+
     /// Drop graphs the callback has released. Cheap; call from the UI loop.
     pub fn collect_retired(&mut self) -> usize {
         let mut dropped = 0;
@@ -350,6 +380,9 @@ pub struct RenderEngine {
     /// `(start, end)` while the Arrangement loop is enabled.
     loop_range: Option<(u64, u64)>,
     timeline_frame: u64,
+    /// The graph being faded out after a live swap, and frames left.
+    fading: Option<Box<AudioGraph>>,
+    fade_left: u32,
 }
 
 pub fn create_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
@@ -385,6 +418,8 @@ pub fn create_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
         monitoring: false,
         arrangement_origin: (0, 0),
         arrangement_seek_revision: 0,
+        fading: None,
+        fade_left: 0,
         loop_range: None,
         timeline_frame: 0,
     };
@@ -412,8 +447,28 @@ impl RenderEngine {
     /// the old box goes back to the control thread through `retired`.
     fn adopt_replacement_graph(&mut self) {
         // Only take a new graph when the old one is guaranteed a return slot.
-        while self.retired.slots() > 0 {
-            let Ok(next) = self.graphs.pop() else { break };
+        // While a live swap is still fading, the faded graph holds that slot.
+        while self.retired.slots() > 0 && self.fading.is_none() {
+            let Ok(mut next) = self.graphs.pop() else {
+                break;
+            };
+            if let Some(revision) = next.live_swap.take() {
+                let old = std::mem::replace(&mut self.graph, next);
+                self.fading = Some(old);
+                self.fade_left = LIVE_SWAP_FADE_FRAMES;
+                self.drop_arrangement_pending();
+                self.gain_ramps.fill(None);
+                // Rebase the arrangement clock here so the caller can
+                // reschedule from one known point, loops included.
+                self.timeline_frame = self.project_frame;
+                self.arrangement_origin = (self.engine_frame, self.project_frame);
+                self.arrangement_seek_revision = revision;
+                self.telemetry
+                    .live_swap_frame
+                    .store(self.project_frame, Ordering::Relaxed);
+                self.telemetry.graph_swaps.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             let old = std::mem::replace(&mut self.graph, next);
             if let Err(rtrb::PushError::Full(old)) = self.retired.push(old) {
                 // Unreachable given the slot check; leak rather than free here.
@@ -426,6 +481,44 @@ impl RenderEngine {
             self.playing = false;
             self.monitoring = false;
             self.telemetry.graph_swaps.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Remove queued arrangement events in place (no allocation).
+    fn drop_arrangement_pending(&mut self) {
+        let mut keep = 0;
+        for index in 0..self.pending_len {
+            if self.pending[index].is_some_and(|pending| !pending.arrangement) {
+                self.pending[keep] = self.pending[index];
+                keep += 1;
+            }
+        }
+        self.pending[keep..self.pending_len].fill(None);
+        self.pending_len = keep;
+    }
+
+    /// Mix the fading graph's frame into `sample` and retire it at the end.
+    fn crossfade(
+        &mut self,
+        sample: StereoFrame,
+        render_old: impl FnOnce(&mut AudioGraph) -> StereoFrame,
+    ) -> StereoFrame {
+        let Some(old) = self.fading.as_mut() else {
+            return sample;
+        };
+        let previous = render_old(old);
+        let t = self.fade_left as f32 / LIVE_SWAP_FADE_FRAMES as f32;
+        self.fade_left -= 1;
+        if self.fade_left == 0
+            && let Some(old) = self.fading.take()
+            && let Err(rtrb::PushError::Full(old)) = self.retired.push(old)
+        {
+            // Unreachable: adoption reserved this slot.
+            std::mem::forget(old);
+        }
+        StereoFrame {
+            left: sample.left * (1.0 - t) + previous.left * t,
+            right: sample.right * (1.0 - t) + previous.right * t,
         }
     }
 
@@ -662,7 +755,9 @@ impl RenderEngine {
         self.dispatch_due();
         self.advance_gain_ramps();
         let sample = if self.playing {
-            let result = self.graph.render_frame(self.project_frame);
+            let frame = self.project_frame;
+            let result = self.graph.render_frame(frame);
+            let result = self.crossfade(result, |old| old.render_frame(frame));
             self.project_frame = self.project_frame.saturating_add(1);
             self.timeline_frame = self.timeline_frame.saturating_add(1);
             if let Some((start, end)) = self.loop_range
@@ -673,8 +768,15 @@ impl RenderEngine {
             }
             result
         } else if self.monitoring {
-            self.graph.render_midi_frame(self.project_frame)
+            let frame = self.project_frame;
+            let result = self.graph.render_midi_frame(frame);
+            self.crossfade(result, |old| old.render_midi_frame(frame))
         } else {
+            // Stopped mid-fade: nothing to blend, finish the fade.
+            if self.fading.is_some() {
+                self.fade_left = 1;
+                let _ = self.crossfade(StereoFrame::ZERO, |_| StereoFrame::ZERO);
+            }
             StereoFrame::ZERO
         };
         self.engine_frame = self.engine_frame.saturating_add(1);

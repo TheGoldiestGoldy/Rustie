@@ -882,3 +882,33 @@ fn controller_lanes_bend_and_mod_render_and_reset_without_allocating() {
         assert_no_alloc(|| engine.process_interleaved(&mut block, 2));
     }
 }
+
+#[test]
+fn live_graph_swap_adoption_crossfade_and_retirement_do_not_allocate() {
+    let tone = |gain: f32| {
+        let mut builder = GraphBuilder::new(48_000);
+        let mut node = NodeSpec::audio(
+            1,
+            Source::Tone {
+                frequency_hz: 330.0,
+                phase: 0.0,
+            },
+        );
+        node.gain = gain;
+        builder.add_node(node).add_node(NodeSpec::master(2));
+        builder.route(1, 2, 1.0);
+        builder.build().unwrap()
+    };
+    let (mut controller, mut engine) = create_engine(tone(0.5));
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut output = [0.0_f32; 256];
+    engine.process_interleaved(&mut output, 2);
+    assert!(controller.replace_graph_live(tone(0.3), 1).is_ok());
+    assert_no_alloc(|| {
+        // Adoption, a full crossfade and the retirement push.
+        for _ in 0..8 {
+            engine.process_interleaved(&mut output, 2);
+        }
+    });
+    assert_eq!(controller.collect_retired(), 1);
+}

@@ -643,6 +643,10 @@ pub struct AudioGraph {
     /// Post-fader peak of each node since the last publish. Sized at build time.
     node_peaks: Vec<f32>,
     master: usize,
+    /// Set by `Controller::replace_graph_live`: adopt without stopping the
+    /// transport, crossfading from the old graph. Carries the arrangement
+    /// revision the UI uses to recognise the rebase point.
+    pub(crate) live_swap: Option<u64>,
 }
 
 impl AudioGraph {
@@ -1114,6 +1118,7 @@ impl GraphBuilder {
             keys,
             topological_order: order,
             master,
+            live_swap: None,
         })
     }
 }

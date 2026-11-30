@@ -197,6 +197,9 @@ pub struct Studio {
     seek_preview_frame: Option<u64>,
     arrangement_seek_revision: u64,
     pending_arrangement_seek: Option<u64>,
+    /// A live graph swap was sent and not yet adopted; MIDI scheduling
+    /// waits for its rebase point.
+    live_swap_pending: bool,
     arrangement_plain_press: bool,
     playing: bool,
     watchdog_last_callbacks: u64,
@@ -601,6 +604,7 @@ impl Studio {
             seek_preview_frame: None,
             arrangement_seek_revision: 0,
             pending_arrangement_seek: None,
+            live_swap_pending: false,
             arrangement_plain_press: false,
             playing: false,
             watchdog_last_callbacks: 0,
@@ -1415,6 +1419,7 @@ impl Studio {
     }
 
     fn start_playback_with_sources(&mut self, select_first_scene: bool) {
+        self.live_swap_pending = false;
         self.playback_view = self.view;
         self.midi_reset_routing();
         self.park_driver();
@@ -1534,7 +1539,20 @@ impl Studio {
         self.start_midi_monitor();
     }
 
+    /// Apply a project edit to the sound. While the Arrangement plays, the
+    /// new graph is swapped in live (short crossfade, transport keeps
+    /// running, see `studio_live_edit.rs`); otherwise the stream restarts.
     fn restart_for_edit(&mut self) {
+        if self.playing && self.recorder.is_none() && self.live_rebuild() {
+            return;
+        }
+        self.restart_stream();
+    }
+
+    /// Stop, rebuild and restart playback. Needed when the stream itself
+    /// changes (backend, rate) or while recording-related routing changes,
+    /// where the take's clock must not be rebased.
+    fn restart_stream(&mut self) {
         if self.recorder.is_some() {
             self.error = Some("Finish the microphone take before rebuilding playback; restarting the output clock would misalign the recording.".into());
             return;
@@ -1557,6 +1575,9 @@ impl Studio {
         }
         if self.playback_view == View::Session {
             self.sync_session_active();
+            return;
+        }
+        if self.live_swap_pending {
             return;
         }
         let Some(driver) = self.driver.as_mut() else {
@@ -2396,6 +2417,16 @@ impl eframe::App for Studio {
                     .load(Ordering::Relaxed);
                 let seek_rendered = telemetry.arrangement_seek_revision.load(Ordering::Acquire)
                     == self.arrangement_seek_revision;
+                if seek_rendered && self.live_swap_pending {
+                    // The live swap was adopted: reschedule MIDI from the
+                    // rebase point with the edited schedule.
+                    self.live_swap_pending = false;
+                    let frame = telemetry.live_swap_frame.load(Ordering::Relaxed);
+                    let cursor =
+                        ScheduleCursor::new(&self.schedule, frame, self.playback_loop_frames());
+                    self.play_project_start = frame;
+                    self.schedule_cursor = Some(cursor);
+                }
                 if self.playback_view != View::Arrangement || seek_rendered {
                     self.pending_arrangement_seek = None;
                     if self.playback_view == View::Arrangement {
@@ -2611,6 +2642,7 @@ include!("theme.rs");
 include!("studio_track_management.rs");
 include!("studio_clip_management.rs");
 include!("studio_history.rs");
+include!("studio_live_edit.rs");
 include!("studio_persistence.rs");
 include!("studio_views.rs");
 include!("studio_browser.rs");

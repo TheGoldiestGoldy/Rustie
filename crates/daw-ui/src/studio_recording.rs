@@ -803,7 +803,8 @@ impl Studio {
         if self.input_monitor_enabled {
             self.pending_monitor = Some((track_id, Arc::clone(&monitor)));
             if self.playing {
-                self.restart_for_edit();
+                // Full restart: the take's clock must start from a fresh stream.
+                self.restart_stream();
                 if !self.playing {
                     self.pending_monitor = None;
                     self.error = Some("Cannot route the selected input monitor before recording".into());

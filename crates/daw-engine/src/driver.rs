@@ -211,6 +211,19 @@ impl AudioDriver {
         self.controller.replace_graph(graph)
     }
 
+    /// Swap in a new graph while playing (see `Controller::replace_graph_live`).
+    /// Returns the graph when the rate differs or the swap ring is full.
+    pub fn replace_graph_live(
+        &mut self,
+        graph: AudioGraph,
+        revision: u64,
+    ) -> Result<(), Box<AudioGraph>> {
+        if graph.sample_rate() != self.info.sample_rate {
+            return Err(Box::new(graph));
+        }
+        self.controller.replace_graph_live(graph, revision)
+    }
+
     pub fn stop(self) {}
 }
 
