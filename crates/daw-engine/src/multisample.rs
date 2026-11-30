@@ -75,6 +75,8 @@ pub struct MultiSampleSet {
     attack_by_key: Vec<Vec<u32>>,
     /// Release-trigger zone indices per MIDI key.
     release_by_key: Vec<Vec<u32>>,
+    /// Zones triggered by the sustain pedal (`on_locc64`/`on_hicc64`).
+    pedal_zones: Vec<u32>,
     pub sw_range: Option<(u8, u8)>,
     pub sw_default: Option<u8>,
     pub polyphony: usize,
@@ -95,8 +97,13 @@ impl MultiSampleSet {
     fn index(&mut self) {
         self.attack_by_key = vec![Vec::new(); 128];
         self.release_by_key = vec![Vec::new(); 128];
+        self.pedal_zones.clear();
         for (index, zone) in self.zones.iter().enumerate() {
             let r = &zone.region;
+            if r.on_cc64.is_some() {
+                self.pedal_zones.push(index as u32);
+                continue;
+            }
             for key in r.lokey..=r.hikey.min(127) {
                 let list = if r.trigger == Trigger::Release {
                     &mut self.release_by_key
@@ -276,7 +283,18 @@ pub fn load_multisample(
     let text = std::fs::read_to_string(sfz_path)
         .map_err(|error| format!("{}: {error}", sfz_path.display()))?;
     let mut include = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
-    let parsed = parse_sfz(&text, &mut include).map_err(|e| e.to_string())?;
+    let mut parsed = parse_sfz(&text, &mut include).map_err(|e| e.to_string())?;
+    // A Rusty track is one MIDI channel, so regions that only answer other
+    // channels (per-string layers of a guitar, say) can never play. Leave them
+    // out rather than decode audio nobody hears, and say so.
+    let before = parsed.regions.len();
+    parsed.regions.retain(|r| r.lochan <= 1 && r.hichan >= 1);
+    let skipped = before - parsed.regions.len();
+    if skipped > 0 {
+        parsed.approximations.push(format!(
+            "{skipped} regions answer only MIDI channels 2-16; tracks play channel 1, so they are not loaded"
+        ));
+    }
     let canonical_boundary = boundary.and_then(|b| b.canonicalize().ok());
     let mut paths: Vec<String> = parsed.regions.iter().map(|r| r.sample.clone()).collect();
     paths.sort();
@@ -657,6 +675,9 @@ impl MultiSamplerInstrument {
 
     fn velocity_amp(&self, r: &SfzRegion, velocity: u8) -> f32 {
         let sens = MultiSamplerShared::get(&self.shared.velocity_sens);
+        if let Some(curve) = r.velcurve_gain(velocity) {
+            return 1.0 + (curve - 1.0) * sens;
+        }
         let track = (r.amp_veltrack / 100.0) * sens;
         let v = f32::from(velocity.max(1)) / 127.0;
         if track >= 0.0 {
@@ -881,7 +902,9 @@ impl Instrument for MultiSamplerInstrument {
             7 => self.volume = normal * normal,
             11 => self.expression = normal * normal,
             64 => {
+                let previous = self.cc64;
                 self.cc64 = value;
+                self.pedal_noise(previous, value);
                 let down = value >= 64;
                 if self.pedal && !down {
                     for voice in self.voices.iter_mut().filter(|v| v.active && v.pedal) {
@@ -931,6 +954,40 @@ impl Instrument for MultiSamplerInstrument {
 }
 
 impl MultiSamplerInstrument {
+    /// Start the pedal-noise regions whose `on_locc64..=on_hicc64` range the
+    /// pedal has just moved into.
+    fn pedal_noise(&mut self, previous: u8, value: u8) {
+        let set = Arc::clone(&self.set);
+        let rand = self.random();
+        for &zone in &set.pedal_zones {
+            let r = &set.zones[zone as usize].region;
+            let Some((lo, hi)) = r.on_cc64 else { continue };
+            let inside = |v: u8| (lo..=hi).contains(&v);
+            if !inside(value) || inside(previous) {
+                continue;
+            }
+            if rand < r.lorand || (r.hirand < 1.0 && rand >= r.hirand) {
+                continue;
+            }
+            let note = r.pitch_keycenter.min(127);
+            let velocity = 100;
+            let Some(xfade) = r.velocity_gain(velocity) else {
+                continue;
+            };
+            let amp = xfade * self.velocity_amp(r, velocity);
+            self.start_zone(zone, note, amp);
+            if let Some(voice) = self
+                .voices
+                .iter_mut()
+                .filter(|v| v.active && v.zone == zone)
+                .max_by_key(|v| v.age)
+            {
+                voice.held = false;
+                voice.one_shot = true;
+            }
+        }
+    }
+
     /// Frames rendered so far; release triggers use it for `rt_decay`.
     fn clock_frames(&self) -> u64 {
         self.frames_rendered
@@ -1022,6 +1079,36 @@ mod tests {
             inst.note_off(60);
         }
         assert_eq!(peaks, vec![8_000, 16_000, 8_000, 16_000]);
+    }
+
+    #[test]
+    fn pedal_noise_and_velocity_curve() {
+        let mut inst = instrument(
+            vec![
+                (region("key=60 amp_velcurve_1=0.5 amp_velcurve_127=0.5"), 0),
+                (region("on_locc64=64 on_hicc64=127 amp_veltrack=0"), 1),
+            ],
+            vec![tone(48_000, 48_000, 16_000), tone(4_800, 48_000, 16_000)],
+        );
+        inst.note_on(60, 127);
+        let peak = render(&mut inst, 2_048);
+        assert!(
+            (peak - 0.5 * 16_000.0 / 32_768.0).abs() < 0.03,
+            "curve sets level, got {peak}"
+        );
+        assert_eq!(
+            inst.active_voices(),
+            1,
+            "pedal regions do not play from keys"
+        );
+        inst.control_change(64, 127);
+        assert_eq!(inst.active_voices(), 2, "pedal down plays the pedal noise");
+        inst.control_change(64, 100);
+        assert_eq!(
+            inst.active_voices(),
+            2,
+            "moving within the range does not retrigger"
+        );
     }
 
     #[test]

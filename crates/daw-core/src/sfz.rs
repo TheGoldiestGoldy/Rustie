@@ -70,6 +70,10 @@ pub const SUPPORTED_OPCODES: &[&str] = &[
     "octave_offset",
     "note_offset",
     "set_cc64",
+    "lochan",
+    "hichan",
+    "on_locc64",
+    "on_hicc64",
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -148,6 +152,15 @@ pub struct SfzRegion {
     pub sw_last: Option<u8>,
     pub locc64: u8,
     pub hicc64: u8,
+    /// MIDI channel range, 1..=16.
+    pub lochan: u8,
+    pub hichan: u8,
+    /// Region is triggered by the sustain pedal moving into this range
+    /// (pedal noises), not by a key.
+    pub on_cc64: Option<(u8, u8)>,
+    /// `amp_velcurve_N` points (velocity, gain 0..=1); replaces
+    /// `amp_veltrack` when present.
+    pub velcurve: Vec<(u8, f32)>,
     /// Region uses a condition Rusty cannot evaluate; it plays as if the
     /// condition were met. Listed in `SfzInstrument::approximations`.
     pub approximate: bool,
@@ -197,12 +210,43 @@ impl Default for SfzRegion {
             sw_last: None,
             locc64: 0,
             hicc64: 127,
+            lochan: 1,
+            hichan: 16,
+            on_cc64: None,
+            velcurve: Vec::new(),
             approximate: false,
         }
     }
 }
 
 impl SfzRegion {
+    /// Level for `vel` from the `amp_velcurve_N` points, if the region has any.
+    /// Unset ends default to 0 at velocity 0 and 1 at velocity 127.
+    pub fn velcurve_gain(&self, vel: u8) -> Option<f32> {
+        let first = *self.velcurve.first()?;
+        let last = *self.velcurve.last()?;
+        // Implicit end points: (0, 0) and (127, 1), unless the SFZ sets them.
+        let mut prev = if first.0 > 0 { (0_u8, 0.0_f32) } else { first };
+        let points = self
+            .velcurve
+            .iter()
+            .copied()
+            .chain((last.0 < 127).then_some((127, 1.0)));
+        for point in points {
+            if vel <= point.0 {
+                let span = point.0.saturating_sub(prev.0);
+                let t = if span == 0 {
+                    1.0
+                } else {
+                    f32::from(vel.saturating_sub(prev.0)) / f32::from(span)
+                };
+                return Some(prev.1 + (point.1 - prev.1) * t);
+            }
+            prev = point;
+        }
+        Some(prev.1)
+    }
+
     /// Whether velocity `vel` (1..=127) selects this region, and its
     /// velocity-crossfade gain (equal power).
     pub fn velocity_gain(&self, vel: u8) -> Option<f32> {
@@ -534,7 +578,7 @@ fn parse_expanded(text: &str) -> SfzInstrument {
         }
     }
     for (name, count) in used_opcodes {
-        let known = SUPPORTED_OPCODES.contains(&name.as_str());
+        let known = SUPPORTED_OPCODES.contains(&name.as_str()) || name.starts_with("amp_velcurve_");
         if !known && !inst.unsupported.contains_key(&name) {
             inst.unsupported.insert(name, count);
         }
@@ -631,9 +675,20 @@ fn apply(
         "pitch_random" => r.pitch_random = f().max(0.0),
         "rt_decay" => r.rt_decay = f().max(0.0),
         "sw_last" => r.sw_last = note(value),
+        "lochan" => r.lochan = vel().clamp(1, 16),
+        "hichan" => r.hichan = vel().clamp(1, 16),
+        "on_locc64" => r.on_cc64 = Some((vel(), r.on_cc64.map_or(127, |c| c.1))),
+        "on_hicc64" => r.on_cc64 = Some((r.on_cc64.map_or(0, |c| c.0), vel())),
         "locc64" => r.locc64 = vel(),
         "hicc64" => r.hicc64 = vel(),
         "sw_lokey" | "sw_hikey" | "sw_default" | "polyphony" | "note_polyphony" => {}
+        other if other.starts_with("amp_velcurve_") => {
+            if let Ok(v) = other["amp_velcurve_".len()..].parse::<u8>() {
+                r.velcurve.retain(|p| p.0 != v);
+                r.velcurve.push((v.min(127), f().clamp(0.0, 1.0)));
+                r.velcurve.sort_by_key(|p| p.0);
+            }
+        }
         // Other opcodes are counted as unsupported in parse_expanded. A CC
         // condition Rusty cannot evaluate marks the region as approximate.
         other => {
@@ -712,6 +767,21 @@ mod tests {
         assert_eq!(inst.regions.len(), 1, "generator regions are skipped");
         assert_eq!(inst.regions[0].sample, "kick.wav");
         assert_eq!(inst.unsupported.get("cutoff"), Some(&1));
+    }
+
+    #[test]
+    fn velocity_curves_channels_and_pedal_triggers() {
+        let inst = parse(
+            "<master> lochan=2 hichan=2 <group> lovel=1 hivel=48 amp_velcurve_1=0.708 amp_velcurve_48=1 \
+             <region> sample=a.wav <region> sample=p.wav on_locc64=64 on_hicc64=127",
+        );
+        let r = &inst.regions[0];
+        assert_eq!((r.lochan, r.hichan), (2, 2));
+        assert!((r.velcurve_gain(1).unwrap() - 0.708).abs() < 1e-6);
+        assert!((r.velcurve_gain(48).unwrap() - 1.0).abs() < 1e-6);
+        assert!(r.velcurve_gain(24).unwrap() > 0.708);
+        assert_eq!(inst.regions[1].on_cc64, Some((64, 127)));
+        assert!(inst.unsupported.is_empty(), "{:?}", inst.unsupported);
     }
 
     #[test]

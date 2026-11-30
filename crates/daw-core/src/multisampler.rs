@@ -23,8 +23,9 @@ pub struct MultiSamplerState {
     /// Display name, e.g. "Meta Piano".
     #[serde(default)]
     pub name: String,
-    /// Output gain, linear 0..=2.
-    #[serde(default = "one")]
+    /// Output gain, linear 0..=2. Starts about 3 dB down: sampled pianos
+    /// played as chords peak above full scale at unity.
+    #[serde(default = "default_gain")]
     pub gain: f32,
     /// Transpose in semitones, -24..=24.
     #[serde(default)]
@@ -37,12 +38,18 @@ pub struct MultiSamplerState {
     pub velocity_sens: f32,
 }
 
+pub const DEFAULT_GAIN: f32 = 0.7;
+
+fn default_gain() -> f32 {
+    DEFAULT_GAIN
+}
+
 impl Default for MultiSamplerState {
     fn default() -> Self {
         Self {
             sfz: None,
             name: String::new(),
-            gain: 1.0,
+            gain: DEFAULT_GAIN,
             tune_st: 0.0,
             release_scale: 1.0,
             velocity_sens: 1.0,
