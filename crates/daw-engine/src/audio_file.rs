@@ -171,10 +171,11 @@ pub fn resample_band_limited(
     let mut position = 0;
     // Keep feeding (zeros after the end) until the delayed tail is out.
     while output.len() < frames + delay {
-        for index in 0..chunk_in {
+        let (left, right) = wave_in.split_at_mut(1);
+        for (index, (l, r)) in left[0].iter_mut().zip(right[0].iter_mut()).enumerate() {
             let frame = input.get(position + index).copied().unwrap_or_default();
-            wave_in[0][index] = frame.left;
-            wave_in[1][index] = frame.right;
+            *l = frame.left;
+            *r = frame.right;
         }
         position += chunk_in;
         resampler
