@@ -882,3 +882,49 @@ fn controller_lanes_bend_and_mod_render_and_reset_without_allocating() {
         assert_no_alloc(|| engine.process_interleaved(&mut block, 2));
     }
 }
+
+#[test]
+fn multisampler_notes_pedal_and_release_triggers_are_allocation_free() {
+    use daw_engine::multisample::{
+        MultiSampleSet, MultiSamplerInstrument, MultiSamplerShared, ZoneSample,
+    };
+    use std::sync::Arc;
+    let parsed = daw_core::sfz::parse_sfz(
+        "<region> sample=a.wav lokey=0 hikey=127 seq_length=2 seq_position=1\n\
+         <region> sample=a.wav lokey=0 hikey=127 seq_length=2 seq_position=2 group=1 off_by=1\n\
+         <region> sample=a.wav lokey=0 hikey=127 trigger=release rt_decay=3",
+        &mut |_| None,
+    )
+    .unwrap();
+    let sample = ZoneSample {
+        path: "a.wav".into(),
+        data: vec![1000_i16; 2 * 48_000].into(),
+        channels: 2,
+        rate: 44_100,
+        frames: 48_000,
+        file_loop: Some((100, 40_000)),
+    };
+    let regions = parsed.regions.into_iter().map(|r| (r, 0)).collect();
+    let set = Arc::new(MultiSampleSet::from_parts("t", regions, vec![sample]));
+    let shared = MultiSamplerShared::new(&daw_core::MultiSamplerState::default());
+    let mut inst = MultiSamplerInstrument::new(48_000, set, shared);
+    let mut l = vec![0.0; 512];
+    let mut r = vec![0.0; 512];
+    assert_no_alloc(|| {
+        for round in 0..3 {
+            inst.control_change(64, if round == 1 { 127 } else { 0 });
+            for note in 30..100 {
+                inst.note_on(note, 20 + note);
+            }
+            inst.render(&mut l, &mut r);
+            for note in 30..100 {
+                inst.note_off(note);
+            }
+            inst.control_change(64, 0);
+            inst.pitch_bend(10_000);
+            inst.render(&mut l, &mut r);
+        }
+        inst.all_notes_off();
+        inst.reset();
+    });
+}

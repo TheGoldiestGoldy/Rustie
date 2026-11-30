@@ -10,6 +10,7 @@ description = "Pure musical time, scale, project, and edit primitives for a nati
 serde.workspace = true
 # Standard MIDI File import/export (Unlicense).
 midly = { version = "0.5.3", default-features = false, features = ["std"] }
+serde_json = "1"
 
 [dev-dependencies]
 serde_json = "1"
