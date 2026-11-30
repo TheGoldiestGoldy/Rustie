@@ -24,6 +24,8 @@ core.*
 *.mp3
 *.ogg
 *.m4a
+# The tour site's previews and drum-kit voices are published media.
+!site/media/**/*.mp3
 *.als
 *.rpp
 *.project.json

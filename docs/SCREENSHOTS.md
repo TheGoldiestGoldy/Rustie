@@ -24,6 +24,10 @@ Debug build under Xvfb at 1540x940 with no audio device, so no pad LEDs are lit.
 
 ![SAMPLER device with start, end and loop markers, knob rows and keyboard](screenshots/ember-grid-sampler.png)
 
+## 30 November: launch captures (README and tour site)
+
+The images, GIF, video and song in [`site/media/`](../site/media) come from a release build of `claude/project-thread-1lmm40` at `7c38d5c` (wave 1 plus the built-in instruments), captured by [`scripts/showcase/capture.sh`](../scripts/showcase/capture.sh). The script generates the *Ember Night* showcase project with `cargo run -p daw-engine --example showcase_project`, runs Rusty under Xvfb at 2x scale with a PulseAudio null sink, drives it with xdotool, and records the null sink's monitor, so the sound in `rusty-playing.mp4` and `ember-night.mp3` is the engine's real output. Re-run the script to refresh them; coordinates assume the default window size.
+
 ## 29 November: Ember/Grid redesign
 
 These are debug builds of branch `claude/project-thread-3mmu64`, captured under Xvfb at 1600x1000. They play the built-in demo through a PulseAudio null sink, so no speakers were involved. The meters show real engine peaks. Nothing in them is mocked.

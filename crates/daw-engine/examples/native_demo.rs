@@ -5,6 +5,10 @@
 //! Writes one 16-bit stereo 48 kHz file per device (a chord progression on
 //! three presets) and one per factory drum kit (a two-bar beat). Nothing
 //! touches an audio device.
+//!
+//! `cargo run -p daw-engine --example native_demo -- OUT_DIR --one-shots`
+//! instead writes every factory drum voice as its own one-shot WAV, named
+//! `<kit>/<voice>.wav` (used by the web tour's playable pads).
 
 use std::{fs, io::Write, path::Path};
 
@@ -21,6 +25,19 @@ fn main() -> std::io::Result<()> {
         .unwrap_or_else(|| "native-demo".into());
     let out = Path::new(&out);
     fs::create_dir_all(out)?;
+    if std::env::args().any(|arg| arg == "--one-shots") {
+        for kit in factory_kits() {
+            let dir = out.join(slug(kit.name));
+            fs::create_dir_all(&dir)?;
+            for &(voice, _) in kit.voices {
+                let frames = render_factory_voice(kit.name, voice, RATE).unwrap_or_default();
+                let name = dir.join(format!("{}.wav", slug(voice)));
+                write_wav(&name, &frames)?;
+                println!("{}", name.display());
+            }
+        }
+        return Ok(());
+    }
     for kind in NativeKind::ALL {
         let mut frames = Vec::new();
         for preset in kind.presets().iter().take(3) {
@@ -159,4 +176,8 @@ fn write_wav(path: &Path, frames: &[StereoFrame]) -> std::io::Result<f32> {
     }
     file.write_all(&bytes)?;
     Ok(peak)
+}
+
+fn slug(name: &str) -> String {
+    name.to_lowercase().replace(' ', "-")
 }

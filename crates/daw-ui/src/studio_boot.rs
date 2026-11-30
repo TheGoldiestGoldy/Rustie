@@ -11,6 +11,9 @@ use std::sync::atomic::AtomicUsize;
 const BOOT_WINDOW_SIZE: Vec2 = Vec2::new(420.0, 140.0);
 const MAIN_WINDOW_SIZE: Vec2 = Vec2::new(1540.0, 940.0);
 const MAIN_WINDOW_MIN: Vec2 = Vec2::new(980.0, 640.0);
+/// The loading window stays up at least this long, so it reads as a
+/// loading screen rather than a flicker before the DAW opens.
+const BOOT_MIN_VISIBLE: Duration = Duration::from_millis(1500);
 /// SoundFonts larger than this are not preloaded as the default bank; they
 /// still load on first use, so a huge bank never holds up every launch.
 const BOOT_PRELOAD_SOUNDFONT_LIMIT: u64 = 256 * 1024 * 1024;
@@ -269,6 +272,8 @@ struct Boot {
     /// Decoded project waiting for SoundFont discovery before install.
     project_waiting: Option<LoadedProject>,
     ready_painted: bool,
+    /// When the loading window first painted.
+    shown_at: Option<Instant>,
 }
 
 fn spawn_boot_worker<T: Send + 'static>(
@@ -322,6 +327,7 @@ impl Boot {
             project_counter: Arc::default(),
             project_waiting: None,
             ready_painted: false,
+            shown_at: None,
         };
         boot.seq.start(BootStage::Fonts, Instant::now());
         boot.details[BootStage::Fonts.index()] = "ARCHIVO · IBM PLEX MONO".into();
@@ -763,6 +769,7 @@ impl Boot {
     /// Paint the loading window. Returns true once the app may open.
     fn ui(&mut self, ctx: &egui::Context) -> bool {
         let now = Instant::now();
+        let shown_at = *self.shown_at.get_or_insert(now);
         if self.frames >= 1 {
             // Fonts were handed to egui at creation and are on screen by now.
             self.seq.finish(BootStage::Fonts);
@@ -781,11 +788,9 @@ impl Boot {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(EG_VOID))
             .show(ctx, |ui| {
+                // No drag-to-move: the loading window stays put until the
+                // DAW replaces it.
                 let rect = ui.max_rect();
-                let drag = ui.interact(rect, egui::Id::new("boot_drag"), Sense::click_and_drag());
-                if drag.drag_started() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                }
                 let painter = ui.painter().clone();
                 paint_boot_window(
                     &painter,
@@ -833,12 +838,14 @@ impl Boot {
         }
         self.frames += 1;
         if self.seq.is_ready() {
-            // Show the full bar for one painted frame, then open.
-            if self.ready_painted {
+            // Show the full bar for at least one painted frame and keep the
+            // window up for BOOT_MIN_VISIBLE in total, then open.
+            let visible_for = now.saturating_duration_since(shown_at);
+            if self.ready_painted && visible_for >= BOOT_MIN_VISIBLE {
                 return true;
             }
             self.ready_painted = true;
-            ctx.request_repaint();
+            ctx.request_repaint_after(BOOT_MIN_VISIBLE.saturating_sub(visible_for));
         } else {
             // Workers report through channels; poll at a calm 30 Hz.
             ctx.request_repaint_after(Duration::from_millis(33));
@@ -1073,6 +1080,11 @@ fn open_main_window(ctx: &egui::Context) {
         None => size,
     };
     use egui::ViewportCommand as Cmd;
+    // The loading window is fixed-size. On Wayland, winit keeps that size as
+    // the maximum even after resizing is turned back on, and a minimum above
+    // the maximum is a protocol error that kills the app (GNOME: "Invalid
+    // min/max size"). Clear the maximum before anything else.
+    ctx.send_viewport_cmd(Cmd::MaxInnerSize(Vec2::INFINITY));
     ctx.send_viewport_cmd(Cmd::Resizable(true));
     ctx.send_viewport_cmd(Cmd::Decorations(true));
     ctx.send_viewport_cmd(Cmd::InnerSize(size));
@@ -1275,6 +1287,23 @@ mod boot_tests {
         );
         assert_eq!(parse_window_size("wide", None), None);
         assert_eq!(parse_window_size("NaN 900", None), None);
+    }
+
+    #[test]
+    fn main_window_clears_the_loading_maximum_before_raising_the_minimum() {
+        let ctx = egui::Context::default();
+        let output = ctx.run(egui::RawInput::default(), open_main_window);
+        let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+        let position = |wanted: fn(&egui::ViewportCommand) -> bool| {
+            commands.iter().position(wanted).expect("command sent")
+        };
+        let clear_max = position(|c| {
+            matches!(c, egui::ViewportCommand::MaxInnerSize(s) if *s == Vec2::INFINITY)
+        });
+        let resizable = position(|c| matches!(c, egui::ViewportCommand::Resizable(true)));
+        let min = position(|c| matches!(c, egui::ViewportCommand::MinInnerSize(_)));
+        // Wayland rejects min > max; the loading window left max at 420x140.
+        assert!(clear_max < resizable && clear_max < min, "{commands:?}");
     }
 
     #[test]

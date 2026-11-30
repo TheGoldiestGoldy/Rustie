@@ -723,6 +723,7 @@ dependencies = [
  "libc",
  "rtrb 0.4.1",
  "rustysynth",
+ "serde_json",
  "symphonia",
  "zbus",
 ]
