@@ -68,6 +68,21 @@ fn load_native_sample(sample: &SampleRef, rate: u32) -> Result<NativeSample, Str
             }
             Err(error) => return Err(format!("{}: {error}", path.display())),
         },
+        SampleRef::Content { pack, path } => {
+            let Some(file) = sample.file_path() else {
+                return Err(format!("Unsafe factory path: {pack}/{path}"));
+            };
+            match decode_to_source(&file, rate, 0) {
+                Ok(Source::Samples { frames, .. }) => frames,
+                Ok(_) => return Err("decoder returned no sample data".into()),
+                Err(daw_engine::AudioLoadError::Io(error))
+                    if error.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    return Err(format!("Factory pack missing: {pack} ({path}). Install the pack to restore it."));
+                }
+                Err(error) => return Err(format!("{pack}/{path}: {error}")),
+            }
+        }
         SampleRef::Factory { kit, voice } => {
             daw_engine::drum_synth::render_factory_voice(kit, voice, rate)
                 .ok_or_else(|| format!("Factory voice not found: {kit} / {voice}"))?
@@ -357,10 +372,15 @@ fn chassis_knob(
 
 /// Drop zone for a Library sample: outlines `rect` in ember while a sample
 /// hovers it and returns the path on release.
-fn library_sample_drop_on(ui: &egui::Ui, rect: Rect) -> Option<PathBuf> {
+fn library_sample_drop_on(ui: &egui::Ui, rect: Rect) -> Option<SampleRef> {
     let ctx = ui.ctx();
     let item = egui::DragAndDrop::payload::<LibraryItem>(ctx)?;
-    let LibraryItem::Sample(path) = &*item else { return None };
+    let sample = match &*item {
+        LibraryItem::Sample(path) => SampleRef::File { path: path.clone() },
+        // Factory sounds are saved by pack and path, not by machine path.
+        LibraryItem::FactorySample(pack, path, _) => SampleRef::Content { pack: pack.clone(), path: path.clone() },
+        _ => return None,
+    };
     let pointer = ctx.input(|input| input.pointer.latest_pos())?;
     if !rect.contains(pointer) || !ui.clip_rect().contains(pointer) {
         return None;
@@ -372,9 +392,8 @@ fn library_sample_drop_on(ui: &egui::Ui, rect: Rect) -> Option<PathBuf> {
         egui::StrokeKind::Outside,
     );
     if ctx.input(|input| input.pointer.any_released()) {
-        let path = path.clone();
         egui::DragAndDrop::take_payload::<LibraryItem>(ctx);
-        return Some(path);
+        return Some(sample);
     }
     None
 }
@@ -428,6 +447,7 @@ enum NativeKind {
     DrumRack,
     Sampler,
     Lnf1,
+    Multi,
 }
 
 impl Studio {
@@ -435,6 +455,7 @@ impl Studio {
         let track = self.project.tracks.iter().find(|track| track.id == track_id)?;
         match track.instrument.as_ref()?.bank.as_str() {
             DRUM_RACK_BANK => Some(NativeKind::DrumRack),
+            MULTISAMPLER_BANK => Some(NativeKind::Multi),
             SAMPLER_BANK => Some(NativeKind::Sampler),
             LNF1_INSTRUMENT_BANK => Some(NativeKind::Lnf1),
             _ => None,
@@ -528,6 +549,7 @@ impl Studio {
         let instrument = match bank {
             DRUM_RACK_BANK => BuiltinInstrument::drum_rack(default_drum_rack()),
             SAMPLER_BANK => BuiltinInstrument::sampler(SamplerState::default()),
+            MULTISAMPLER_BANK => BuiltinInstrument::multisampler(MultiSamplerState::default()),
             _ => BuiltinInstrument::lnf1(*daw_engine::Lnf1Params::default().values()),
         };
         if let Some(track) = self.project.track_mut(track_id) {
@@ -604,6 +626,7 @@ impl Studio {
                 Some(NativeKind::DrumRack) => self.draw_drum_rack_device(ui, track_id),
                 Some(NativeKind::Sampler) => self.draw_sampler_device(ui, track_id),
                 Some(NativeKind::Lnf1) => self.draw_lnf1_device(ui),
+                Some(NativeKind::Multi) => self.draw_multisampler_device(ui, track_id),
                 None => {
                     ui.label(
                         egui::RichText::new("NO NATIVE DEVICE ON THIS TRACK")
@@ -746,8 +769,8 @@ impl Studio {
                             ui.close();
                         }
                     });
-                    if let Some(path) = library_sample_drop_on(ui, rect) {
-                        new_sample = Some((pad, Some(SampleRef::File { path })));
+                    if let Some(sample) = library_sample_drop_on(ui, rect) {
+                        new_sample = Some((pad, Some(sample)));
                         select = Some(pad);
                     }
                     let painter = ui.painter_at(rect.expand(4.0));
@@ -830,6 +853,7 @@ impl Studio {
                         Some((sample, NativeSampleStatus::Ready)) => match sample {
                             SampleRef::Factory { kit, .. } => format!("FACTORY · {}", kit.to_uppercase()),
                             SampleRef::File { .. } => format!("{:.2} S", length_s.unwrap_or(0.0)),
+                            SampleRef::Content { pack, .. } => format!("{} · {:.2} S", pack.to_uppercase(), length_s.unwrap_or(0.0)),
                         },
                     };
                     let caption: String = caption.chars().take(52).collect();

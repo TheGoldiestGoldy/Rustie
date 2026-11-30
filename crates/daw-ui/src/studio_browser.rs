@@ -136,6 +136,7 @@ impl Studio {
                 ui.add_space(12.0);
 
                 let counts = [
+                    self.factory.library.as_ref().map(|l| l.asset_count()),
                     None,
                     Some(BUILTIN_EFFECTS.len()),
                     Some(self.plugin_paths.len()),
@@ -144,6 +145,7 @@ impl Studio {
                     None,
                 ];
                 let sections = [
+                    (BrowserSection::Factory, "Factory", "the factory sound library"),
                     (BrowserSection::Instruments, "Instr", "Instruments"),
                     (BrowserSection::Effects, "FX", "Effects"),
                     (BrowserSection::Plugins, "Plug", "Plugins"),
@@ -151,10 +153,10 @@ impl Studio {
                     (BrowserSection::Places, "Places", "Places"),
                     (BrowserSection::All, "All", "All content"),
                 ];
-                // Six category tiles on a 3 x 2 grid.
+                // Seven category tiles on a 4 x 2 grid.
                 let gap = 4.0;
-                let tile_w = ((ui.available_width() - 2.0 * gap) / 3.0).floor();
-                for row in sections.chunks(3).zip(counts.chunks(3)) {
+                let tile_w = ((ui.available_width() - 3.0 * gap) / 4.0).floor();
+                for row in sections.chunks(4).zip(counts.chunks(4)) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
                         for ((value, short, title), count) in row.0.iter().zip(row.1) {
@@ -191,6 +193,10 @@ impl Studio {
                 ui.add_space(10.0);
 
                 let section = self.browser_section;
+                if section == BrowserSection::Factory {
+                    self.factory_browser(ui, &query);
+                    return;
+                }
                 let show_instruments = matches!(section,
                     BrowserSection::All | BrowserSection::Instruments);
                 let show_fx = matches!(section, BrowserSection::All | BrowserSection::Effects);
@@ -216,7 +222,10 @@ impl Studio {
                             // Native devices first: they need no SoundFont.
                             for device in daw_core::NATIVE_DEVICES {
                                 // PNO-1, EPN-1, SYN-1 and FM-1 are listed above.
-                                if daw_engine::NativeKind::from_bank(device.bank).is_some() {
+                                // MULTI-SAMPLER instruments are loaded from the Factory section.
+                                if daw_engine::NativeKind::from_bank(device.bank).is_some()
+                                    || device.bank == MULTISAMPLER_BANK
+                                {
                                     continue;
                                 }
                                 if !format!("{} {}", device.name, device.summary).to_lowercase().contains(&query) {
