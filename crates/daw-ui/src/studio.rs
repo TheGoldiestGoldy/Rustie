@@ -51,9 +51,9 @@ enum View {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Detail {
     Clip,
-    /// The selected MIDI track's native instrument (DRUM RACK, SAMPLER, LNF-1).
-    Device,
-    Fx,
+    /// Everything on the selected track's channel, in signal order: the
+    /// instrument (or input), then each effect and plug-in insert.
+    Channel,
     Mixer,
 }
 
@@ -143,6 +143,7 @@ pub struct Studio {
     output_warm_attempted: bool,
     backend: Backend,
     show_devices: bool,
+    plugin_windows: PluginWindows,
     device_tab: DeviceTab,
     capture_devices: Option<(Instant, Result<Vec<CaptureSource>, String>)>,
     /// Background PulseAudio input discovery; the UI thread never blocks on it.
@@ -559,6 +560,7 @@ impl Studio {
             // direct ALSA often opens a discovered but busy device.
             backend: Backend::PulseAudio,
             show_devices: false,
+            plugin_windows: PluginWindows::default(),
             device_tab: DeviceTab::Hardware,
             capture_devices: None,
             capture_refresh: None,
@@ -1982,7 +1984,7 @@ impl Studio {
                 self.detail_rect = ui.max_rect();
                 help_region(ui, ui.max_rect(), match self.detail {
                     Detail::Clip => "EDITOR",
-                    Detail::Fx | Detail::Device => "DEVICE",
+                    Detail::Channel => "CHANNEL",
                     Detail::Mixer => "MIXER",
                 });
                 let (grip, grip_response) = ui.allocate_exact_size(
@@ -2006,22 +2008,20 @@ impl Studio {
                     ui.label(egui::RichText::new("EDITOR").strong().size(11.0).color(ACCENT));
                     ui.selectable_value(&mut self.detail, Detail::Clip, "PIANO ROLL / CLIP")
                         .help("CLIP EDITOR", "Edit the selected clip's notes or audio.");
-                    ui.selectable_value(&mut self.detail, Detail::Device, "DEVICE")
-                        .help("DEVICE", "The selected MIDI track's native instrument: DRUM RACK, SAMPLER or LNF-1.");
-                    ui.selectable_value(&mut self.detail, Detail::Fx, "FX CHAIN")
-                        .help("FX CHAIN", "Effects and plug-in inserts on the selected track.");
+                    ui.selectable_value(&mut self.detail, Detail::Channel, "CHANNEL")
+                        .help("CHANNEL", "What is on the selected track, in signal order: its instrument or input, then its effects and plug-ins. Add more from the Library.");
                     ui.selectable_value(&mut self.detail, Detail::Mixer, "MIXER")
                         .help("MIXER", "Faders, pan, mute and solo for every track.");
 
                     ui.separator();
-                    if self.detail == Detail::Fx {
+                    if self.detail == Detail::Channel {
                         ui.weak("Track");
                     } else if let Some((track, _)) = self.selected_clip_pair() {
                         ui.label(&track.name).help("CLIP TRACK", "The track that holds the clip being edited.");
                     } else {
                         ui.weak("Select a clip");
                     }
-                    if self.detail == Detail::Fx {
+                    if self.detail == Detail::Channel {
                         self.device_track_selector(ui);
                     }
                 });
@@ -2030,33 +2030,8 @@ impl Studio {
                     self.mixer_editor(ui);
                     return;
                 }
-                if self.detail == Detail::Device {
-                    self.native_device_panel(ui);
-                    return;
-                }
-                if self.detail == Detail::Fx {
-                    let zone = ui.available_rect_before_wrap();
-                    let kind = self.selected_track.and_then(|id| self.project.tracks.iter()
-                        .find(|track| track.id == id)).map(|track| track.kind);
-                    if let Some(item) = library_drop_on(ui, zone, kind) {
-                        let target = self.selected_track;
-                        if target.is_some() {
-                            self.apply_library_drop(target, item);
-                        } else {
-                            self.status = "Select a track for this FX chain first".into();
-                        }
-                    }
-                    egui::ScrollArea::vertical()
-                        .id_salt("detail_fx_scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            self.draw_effect_chain(ui);
-                            ui.separator();
-                            egui::CollapsingHeader::new("PLUG-IN INSERT (CLAP / VST3)")
-                                .id_salt("detail_fx_plugins")
-                                .default_open(false)
-                                .show(ui, |ui| self.plugin_device_ui(ui));
-                        });
+                if self.detail == Detail::Channel {
+                    self.channel_panel(ui);
                     return;
                 }
                 let selection = self.selected_clip_pair().map(|(track, clip)| (
@@ -2078,21 +2053,14 @@ impl Studio {
                         });
                         if let Some(track) = empty_audio {
                             let id = track.id;
-                            let input_name = track.record_input.as_deref()
-                                .unwrap_or("Auto — first physical input");
-                            let input_channels = track.record_input_channels.label();
-                            let input_button = format!("{input_name} · {input_channels} · Choose input");
                             ui.vertical_centered(|ui| {
                                 ui.heading("Empty audio track");
-                                ui.label("Choose this track's input, then record or import audio.");
-                                if ui
-                                    .button(input_button)
-                                    .help("INPUT", "Open Audio / MIDI devices to choose this track's input.")
-                                    .clicked()
-                                {
-                                    self.device_tab = DeviceTab::Hardware;
-                                    self.show_devices = true;
-                                }
+                                ui.label("Pick this track's input, arm ● to hear it, then record or import audio.");
+                                ui.horizontal(|ui| {
+                                    ui.add_space((ui.available_width() / 2.0 - 40.0).max(0.0));
+                                    ui.label(egui::RichText::new("INPUT").size(10.0).color(STUDIO_DIM));
+                                    self.track_input_dropdown(ui, id);
+                                });
                                 if ui.button("＋ Import WAV / FLAC / MP3…")
                                     .help("IMPORT", "Add an audio file to this track.").clicked()
                                     && let Some(path) = Self::pick_path(false, true) {
@@ -2314,9 +2282,8 @@ impl eframe::App for Studio {
         if shortcuts.1 && !ctx.wants_keyboard_input() {
             if shortcuts.2 {
                 self.detail = match self.detail {
-                    Detail::Clip => Detail::Device,
-                    Detail::Device => Detail::Fx,
-                    Detail::Fx => Detail::Mixer,
+                    Detail::Clip => Detail::Channel,
+                    Detail::Channel => Detail::Mixer,
                     Detail::Mixer => Detail::Clip,
                 };
             } else {
@@ -2538,6 +2505,7 @@ impl eframe::App for Studio {
                 self.show_devices = false;
             }
         }
+        self.plugin_windows_ui(ctx);
         if !self.show_devices
             && let Some(note) = self.keyboard_mouse_note.take()
         {
@@ -2661,6 +2629,9 @@ include!("studio_library_dnd.rs");
 include!("studio_sidechain.rs");
 include!("studio_boot.rs");
 include!("studio_groove.rs");
+include!("studio_input_picker.rs");
+include!("studio_plugins_menu.rs");
+include!("studio_channel.rs");
 
 #[cfg(test)]
 mod sample_rate_selection_tests {

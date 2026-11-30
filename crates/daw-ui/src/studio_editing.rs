@@ -612,7 +612,7 @@ mod editing_tests {
         let dragged = frame(&mut studio, vec![]);
         assert!(dragged > original + 120.0, "drag did not shrink the panel: {original} -> {dragged}");
         studio.selected_clip = Some(clip_id);
-        for detail in [Detail::Clip, Detail::Fx, Detail::Mixer, Detail::Clip] {
+        for detail in [Detail::Clip, Detail::Channel, Detail::Mixer, Detail::Clip] {
             studio.detail = detail;
             for _ in 0..20 {
                 let top = frame(&mut studio, vec![]);

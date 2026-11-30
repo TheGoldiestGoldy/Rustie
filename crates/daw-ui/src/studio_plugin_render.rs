@@ -202,6 +202,33 @@ impl Studio {
         }
     }
 
+    /// Worker state of a track's live insert: bypassed, missing, failed,
+    /// running (with fallback blocks) or idle.
+    fn live_insert_status(&self, ui: &mut egui::Ui, id: u64, saved: &ClapLiveInsert, midi_track: bool) {
+        if !saved.enabled {
+            ui.weak("Bypassed");
+        } else if !saved.bundle.exists() {
+            ui.colored_label(SUNSET, "Assigned bundle missing");
+        } else if let Some(error) = self.live_plugin_errors.get(&id) {
+            ui.colored_label(SUNSET, "Plug-in activation failed").help("ERROR", error);
+        } else if self.driver.is_none() {
+            ui.weak("Assigned · engine idle");
+        } else if let Some(runtimes) = self.live_plugin_runtimes.get(&id) {
+            let stopped = runtimes.iter().filter(|runtime| runtime.bridge.is_finished()).count();
+            let missed: u64 = runtimes.iter()
+                .map(|runtime| runtime.missed_blocks.load(Ordering::Relaxed)).sum();
+            if stopped == 0 {
+                ui.small(format!("Worker active · {missed} fallback blocks"));
+            } else {
+                ui.colored_label(SUNSET, format!("{stopped} plug-in worker(s) stopped · {missed} fallback blocks"));
+            }
+            ui.weak(if midi_track { "Fallback: silence" } else { "Fallback: dry audio" });
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        } else {
+            ui.weak("Assigned · worker is idle");
+        }
+    }
+
     fn plugin_device_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("NATIVE PLUG-INS")
@@ -342,28 +369,7 @@ impl Studio {
                     .help("POWER", "Bypass or enable the plug-in. Its settings are kept.").clicked() {
                     live_action = Some("toggle");
                 }
-                if !saved.enabled {
-                    ui.weak("Bypassed");
-                } else if !saved.bundle.exists() {
-                    ui.colored_label(SUNSET, "Assigned bundle missing");
-                } else if let Some(error) = self.live_plugin_errors.get(&id) {
-                    ui.colored_label(SUNSET, "Plug-in activation failed").help("ERROR", error);
-                } else if self.driver.is_none() {
-                    ui.weak("Assigned · engine idle");
-                } else if let Some(runtimes) = self.live_plugin_runtimes.get(&id) {
-                    let stopped = runtimes.iter().filter(|runtime| runtime.bridge.is_finished()).count();
-                    let missed: u64 = runtimes.iter()
-                        .map(|runtime| runtime.missed_blocks.load(Ordering::Relaxed)).sum();
-                    if stopped == 0 {
-                        ui.small(format!("Worker active · {missed} fallback blocks"));
-                    } else {
-                        ui.colored_label(SUNSET, format!("{stopped} plug-in worker(s) stopped · {missed} fallback blocks"));
-                    }
-                    ui.weak(if midi_track { "Fallback: silence" } else { "Fallback: dry audio" });
-                    ui.ctx().request_repaint_after(Duration::from_millis(250));
-                } else {
-                    ui.weak("Assigned · worker is idle");
-                }
+                self.live_insert_status(ui, id, saved, midi_track);
                 ui.small(if saved.state.is_some() { "Project contains native state" } else { "No native state saved" });
             } else {
                 ui.weak(if midi_track { "No live CLAP/VST3 instrument on selected MIDI track" }

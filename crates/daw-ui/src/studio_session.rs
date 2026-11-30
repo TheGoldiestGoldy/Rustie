@@ -244,6 +244,9 @@ impl Studio {
         let mut append_midi = None;
         let mut append_audio = None;
         let mut track_action = None;
+        let input_devices = self.input_devices_snapshot();
+        let recording_track = self.recorder.as_ref().map(|take| take.track_id);
+        let mut input_pick: Option<(u64, InputChoice)> = None;
         let mut clip_action = None;
         let groups = self.project.tracks.iter()
             .filter(|t| t.kind == TrackKind::Group)
@@ -394,6 +397,16 @@ impl Studio {
                         stop_track = Some(track.id);
                     }
                     if track.kind == TrackKind::Audio {
+                        let view = TrackInputView::of(track);
+                        ui.put(Rect::from_min_size(
+                            header.min + Vec2::new(track_w - 106.0, 25.0), Vec2::new(33.0, 22.0)),
+                            |ui: &mut egui::Ui| {
+                                if let Some(choice) = input_dropdown(ui, ("session-input", track_id),
+                                    &view, input_devices.as_ref(), recording_track != Some(track_id)) {
+                                    input_pick = Some((track_id, choice));
+                                }
+                                ui.allocate_response(Vec2::ZERO, Sense::hover())
+                            });
                         let active_take = take.as_ref().filter(|take| take.track_id == track.id);
                         let meter_rect = Rect::from_min_size(header.min + Vec2::new(12.0, 77.0),
                             Vec2::new(header.width() - 24.0, 17.0));
@@ -574,6 +587,7 @@ impl Studio {
             self.import_audio_cell(track, Some(scene), path);
         }
         if let Some(action) = track_action { self.apply_track_action(action); }
+        if let Some((id, choice)) = input_pick { self.apply_track_input(id, choice); }
         if let Some(action) = clip_action { self.apply_clip_action(action); }
     }
 }

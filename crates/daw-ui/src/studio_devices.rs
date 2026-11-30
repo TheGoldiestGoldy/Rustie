@@ -46,7 +46,7 @@ impl Studio {
             track.effects.push(BuiltinEffect::new(kind));
             self.dirty = true;
             self.fx_rebuild_pending = true;
-            self.detail = Detail::Fx;
+            self.detail = Detail::Channel;
         } else if self.selected_track.is_none() {
             self.status = "Select a track first, or drag the effect onto one".into();
         } else if self.recorder.is_none() && self.midi_take.is_none() {
@@ -330,29 +330,6 @@ impl Studio {
             ui.weak(
                 "These effects precede the live instrument. Use a group for effects on its output.",
             );
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                egui::RichText::new("ADD DEVICE")
-                    .size(10.0)
-                    .color(STUDIO_DIM),
-            );
-            for kind in BUILTIN_EFFECTS {
-                if ui
-                    .add_enabled(self.can_add_effect(), egui::Button::new(kind.label()))
-                    .help("ADD DEVICE", effect_description(kind))
-                    .on_disabled_hover_text(
-                        "Select a track with fewer than eight inserts and finish any active take.",
-                    )
-                    .clicked()
-                {
-                    self.add_builtin_effect(kind);
-                }
-            }
-        });
-        ui.separator();
-        if count == 0 {
-            ui.weak("No built-in effects on this track.");
         }
         let mut changed = false;
         let mut operation: Option<(usize, &'static str)> = None;

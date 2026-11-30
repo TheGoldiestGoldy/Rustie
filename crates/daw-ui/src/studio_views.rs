@@ -521,18 +521,23 @@ impl Studio {
                         }
                     }).response.help("EDIT", "Undo, copy, paste, split and delete.");
                     ui.menu_button("View", |ui| {
+                        if ui.button("Audio / MIDI devices…    F3")
+                            .help("AUDIO / MIDI", "Choose audio inputs, the MIDI keyboard and the output.")
+                            .clicked() {
+                            self.device_tab = DeviceTab::Hardware;
+                            self.show_devices = true;
+                            ui.close();
+                        }
+                        ui.separator();
                         self.hover_help_mode_menu(ui);
-                    }).response.help("VIEW", "Hover help: readout, tooltips or both.");
+                    }).response.help("VIEW", "Audio / MIDI devices and hover help.");
+                    self.plugins_menu(ui);
                     let devices = ui.selectable_label(self.show_devices, "Devices")
                         .help("DEVICES", "Audio, MIDI, instruments and plug-ins. Key: F3.");
                     if devices.clicked() || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F3)) {
                         self.show_devices = !self.show_devices;
                     }
                     devices.context_menu(|ui| {
-                        if ui.button("FX chain (bottom panel)").help("FX CHAIN", "Show the selected track's effects in the lower panel.").clicked() {
-                            self.detail = Detail::Fx;
-                            ui.close();
-                        }
                         if ui.button("Audio / MIDI").help("AUDIO / MIDI", "Open the audio and MIDI device setup.").clicked() {
                             self.device_tab = DeviceTab::Hardware;
                             self.show_devices = true;
@@ -712,7 +717,8 @@ impl Studio {
         let mut drop_trim: Option<(u64, ClipTrimEdge, f32)> = None;
         let mut track_action: Option<TrackAction> = None;
         let mut clip_action: Option<ClipAction> = None;
-        let mut open_recording_for: Option<u64> = None;
+        let mut input_pick: Option<(u64, InputChoice)> = None;
+        let input_devices = self.input_devices_snapshot();
         let mut arm_toggle: Option<u64> = None;
         let mut grid_choice: Option<GridChoice> = None;
         let mut library_drop: Option<(Option<u64>, LibraryItem)> = None;
@@ -962,7 +968,7 @@ impl Studio {
                     } else { track.name.clone() };
                     let recordable = matches!(track.kind, TrackKind::Audio | TrackKind::Midi);
                     let title_width = match track.kind {
-                        TrackKind::Audio => 68.0,
+                        TrackKind::Audio => 62.0,
                         _ if recordable => 95.0,
                         _ => 121.0,
                     };
@@ -989,25 +995,26 @@ impl Studio {
                     title_response.context_menu(|ui| track_context_menu(
                         ui, id, kind, parent, &groups, &mut track_action));
                     if track.kind == TrackKind::Audio {
-                        let input_name = track.record_input.as_deref().unwrap_or("Auto");
-                        let channels = track.record_input_channels.label();
-                        if ui
-                            .put(
-                                Rect::from_min_size(
-                                    Pos2::new(row_rect.left() + 110.0, row_y + 7.0),
-                                    Vec2::new(25.0, 22.0),
-                                ),
-                                |ui: &mut egui::Ui| {
-                                    ui.spacing_mut().button_padding = Vec2::new(4.0, 2.0);
-                                    ui.add(egui::Button::new(egui::RichText::new("IN").size(9.0))
-                                        .small().fill(INK_3))
-                                },
-                            )
-                            .help("INPUT", format!("Records from {input_name}, {channels}. Click to change."))
-                            .clicked()
-                        {
-                            open_recording_for = Some(track.id);
-                        }
+                        // Small input drop-down right on the track (1.A).
+                        let view = TrackInputView::of(track);
+                        let recording_this = self.recorder.as_ref()
+                            .is_some_and(|recording| recording.track_id == track.id);
+                        let id = track.id;
+                        let picked = ui.put(
+                            Rect::from_min_size(
+                                Pos2::new(row_rect.left() + 102.0, row_y + 7.0),
+                                Vec2::new(33.0, 22.0),
+                            ),
+                            |ui: &mut egui::Ui| {
+                                let picked = input_dropdown(ui, ("arrange-input", id), &view,
+                                    input_devices.as_ref(), !recording_this);
+                                if let Some(choice) = picked {
+                                    input_pick = Some((id, choice));
+                                }
+                                ui.allocate_response(Vec2::ZERO, Sense::hover())
+                            },
+                        );
+                        let _ = picked;
                     }
                     let key_track = track.id;
                     if recordable {
@@ -1531,11 +1538,8 @@ impl Studio {
             self.status = armed.map_or_else(|| "Record arm off".into(),
                 |name| format!("{name} armed • press REC to record"));
         }
-        if let Some(track) = open_recording_for {
-            self.selected_track = Some(track);
-            self.selected_clip = None;
-            self.device_tab = DeviceTab::Hardware;
-            self.show_devices = true;
+        if let Some((track, choice)) = input_pick {
+            self.apply_track_input(track, choice);
         }
         if !changed_tracks.is_empty() { self.volume_changed(changed_tracks[0]); }
         if let Some((id, edge, delta)) = drop_trim {
@@ -1580,7 +1584,9 @@ mod track_lane_context_tests {
         assert!(!studio.show_devices);
         assert!(labels.iter().any(|label| label.text() == "Input unavailable"));
         assert!(labels.iter().any(|label| label.text() == "Select track to meter"));
-        assert_eq!(labels.iter().filter(|label| label.text() == "IN" && label.rows.len() == 1).count(), 2);
+        // Maturity 6: each audio header shows its input drop-down (Auto here)
+        // instead of an IN button that opened the Devices window.
+        assert_eq!(labels.iter().filter(|label| label.text() == "AUTO" && label.rows.len() == 1).count(), 2);
     }
 
     #[test]

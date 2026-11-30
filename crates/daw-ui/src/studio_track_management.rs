@@ -301,6 +301,9 @@ impl Studio {
         // A console has tall, separate channel strips. In a narrow window,
         // the strips scroll horizontally *without* squeezing their contents.
         let mut strip_drop: Option<(u64, LibraryItem)> = None;
+        let input_devices = self.input_devices_snapshot();
+        let recording_track = self.recorder.as_ref().map(|take| take.track_id);
+        let mut input_pick: Option<(u64, InputChoice)> = None;
         egui::ScrollArea::both()
             .id_salt("mixer_channel_strips")
             .scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR |
@@ -349,6 +352,11 @@ impl Studio {
                                         else if kind == TrackKind::Midi { "INSTRUMENT" }
                                         else { "AUDIO" }).font(eg_mono(8.5)).color(EG_ASH));
                                     if kind == TrackKind::Audio {
+                                        let view = TrackInputView::of(track);
+                                        if let Some(choice) = input_dropdown(ui, ("mixer-input", id),
+                                            &view, input_devices.as_ref(), recording_track != Some(id)) {
+                                            input_pick = Some((id, choice));
+                                        }
                                         let (meter_rect, _) = ui.allocate_exact_size(Vec2::new(109.0, 20.0), Sense::hover());
                                         let elapsed = recording.as_ref().filter(|(track, _)| *track == id)
                                             .map(|(_, elapsed)| elapsed.as_str());
@@ -447,6 +455,7 @@ impl Studio {
         if changed { self.volume_changed(self.selected_track.unwrap_or(0)); }
         if let Some(action) = action { self.apply_track_action(action); }
         if let Some((id, item)) = strip_drop { self.apply_library_drop(Some(id), item); }
+        if let Some((id, choice)) = input_pick { self.apply_track_input(id, choice); }
     }
 
 }
