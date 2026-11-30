@@ -52,9 +52,9 @@
 
 <!-- STATS -->
 <section class="stats" aria-label="Project numbers">
-  <div><b data-stat="days">14</b><span>DAYS SINCE THE FIRST LINE</span></div>
-  <div><b data-stat="loc">—</b><span>LINES OF RUST</span></div>
-  <div><b data-stat="tests">—</b><span>AUTOMATED TESTS</span></div>
+  <div><b>14</b><span>DAYS SINCE THE FIRST LINE</span></div>
+  <div><b>47K</b><span>LINES OF RUST</span></div>
+  <div><b>354</b><span>TESTS PASSING</span></div>
   <div><b>4+5</b><span>BUILT-IN INSTRUMENTS + DRUM KITS</span></div>
   <div><b>0</b><span>SUBSCRIPTIONS, EVER</span></div>
 </section>
@@ -107,6 +107,11 @@
 <section id="listen" class="listen">
   <h2><span class="idx">03</span> LISTEN</h2>
   <p class="section-lede">Four instruments ship inside Rusty, so a fresh install makes sound with no downloads. Each clip is rendered by Rusty's engine, unprocessed.</p>
+  <article class="card song" data-src="media/ember-night.mp3">
+    <header><span class="code">EMBER NIGHT</span><button class="key small play">▶</button></header>
+    <h3>The song in the video</h3>
+    <p>Drum rack, SYN-1 bass and pad, EPN-1 keys, FM-1 bells and PNO-1, with swing, sidechain ducking and automation. Recorded straight from Rusty's output while it played.</p>
+  </article>
   <div class="cards">
     <article class="card" data-src="media/instruments/pno-1.mp3">
       <header><span class="code">PNO-1</span><button class="key small play">▶</button></header>
@@ -154,7 +159,7 @@
     <article>
       <span class="code">SAFE AUDIO</span>
       <h3>A realtime thread that never waits</h3>
-      <p>The audio callback talks to the app only through bounded lock-free queues, and thirteen tests wrap it in an allocation guard. Each plug-in runs in its own process: if one crashes, its insert goes dry and the song keeps playing.</p>
+      <p>The audio callback talks to the app only through bounded lock-free queues, and allocation-guard tests cover 26 render paths. Each plug-in runs in its own process: if one crashes, its insert goes dry and the song keeps playing.</p>
     </article>
     <article>
       <span class="code">BATTERIES IN</span>
@@ -179,7 +184,7 @@
     <li><time>20 NOV</time><div><h3>Plug-ins, safely</h3><p>CLAP and VST3 effects and instruments in an isolated worker process.</p></div></li>
     <li><time>21 NOV</time><div><h3>First integrated build</h3><p>Saved Session scenes, batch editing and SoundFonts. 154 tests passed; a ten-minute recording ran with zero dropped input.</p></div></li>
     <li><time>22 NOV</time><div><h3>Listening to the musician</h3><p>A real mic session found takes that were too quiet and feedback that was too weak. Input meters, channel choice and click-to-seek followed.</p></div></li>
-    <li class="now"><time>29 NOV</time><div><h3>Ember/Grid</h3><p>A full redesign: OLED black, segmented readouts, live meters. Loop bracket, automation lanes, compressor, built-in instruments and the drum rack.</p></div></li>
+    <li class="now"><time>29 NOV</time><div><h3>Ember/Grid</h3><p>A full redesign: OLED black, segmented readouts, live meters. Then loop and automation, a compressor with sidechain, four built-in instruments, the drum rack and sampler, swing, MIDI controller lanes, a velocity editor and hover help.</p></div></li>
   </ol>
 </section>
 

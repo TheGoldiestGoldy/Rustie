@@ -16,7 +16,7 @@ source scripts/showcase/env.sh
 set +e
 mkdir -p "$OUT"
 PROJECT="$SHOWCASE_DIR/ember-night.slate.json"
-cargo run -q --release -p daw-engine --example showcase_project -- "$PROJECT"
+cargo run -q --release -p daw-engine --example showcase_project -- "$PROJECT" || exit 1
 # A fresh home, so the first-run guide shows and no earlier layout leaks in.
 export HOME="$SHOWCASE_DIR/home"; rm -rf "$HOME"; mkdir -p "$HOME"
 stage_up
@@ -62,7 +62,7 @@ shot "$OUT/mixer.png"
 down; click 314 311; up; tab device 461; sleep 1; park 0.2  # Bass
 shot "$OUT/closeup-syn1.png" 255 470 1285 440
 down; click 311 467; up; tab fx 461; sleep 2; park 0.2      # Pad, keyed COMP
-shot "$OUT/closeup-effects.png" 255 470 1285 300
+shot "$OUT/closeup-effects.png" 255 500 610 270
 down; click 900 412; up; tab piano 461; sleep 1; park 0.2   # Keys clip
 shot "$OUT/closeup-pianoroll.png" 255 470 1285 445
 key space; down
@@ -71,14 +71,19 @@ key space; down
 launch
 split_to 619 770
 seek_bar5
-record_start "$SHOWCASE_DIR/tour" 26
+record_start "$SHOWCASE_DIR/tour" 34
 key space; sleep 1
 glide 1300 930 720 78 40; sleep 2.5          # swing knob: hover readout
-glide 720 78 1000 470 40; sleep 3            # over the pad and its ducking
-click 281 28 3.5                             # mixer
-click 231 28 3.0                             # session
-click 183 28 2.0                             # back to the arrangement
-glide 183 28 1180 930 30
+glide 720 78 1000 470 40; sleep 2            # over the pad lane
+click 231 28 3.0                             # session view
+click 183 28 1.0                             # back to the arrangement
+glide 1000 470 319 233 30; click 319 233 0.3 # select Drums
+split_to 768 430
+tab device 461; glide 480 461 600 650 30; sleep 3.5   # drum rack, pads lighting
+tab fx 461; glide 557 461 420 640 30; sleep 3          # COMP needle
+tab mixer 461; glide 633 461 900 700 30; sleep 3.5     # mixer meters
+split_to 432 770
+glide 897 770 1180 930 30
 record_wait
 key space
 

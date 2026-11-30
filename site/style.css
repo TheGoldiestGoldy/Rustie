@@ -216,3 +216,5 @@ footer {
   .lcd { min-width: 0; }
 }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+.card.song { margin-bottom: 14px; background: var(--carbon); border-color: var(--ember-lo); }
+.card.song h3 { font-size: 22px; }

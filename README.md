@@ -29,7 +29,7 @@ OLED black, one ember accent, and every control within reach.
 
 Making music on Linux shouldn't mean choosing between a tool that feels like a spreadsheet and one that only runs under Wine. Rusty is our answer: a DAW built for Linux from the first line, designed like a piece of hardware, and free for everyone, for good.
 
-Its first code was written on 16 November 2026. Two weeks later it records audio, plays MIDI through its own instruments, launches clips, automates the mix, hosts CLAP and VST3 plug-ins in a separate process, and saves everything to a readable project file. It's not finished, and we say exactly where it falls short [further down](#where-it-stands-today). But it already feels like an instrument, and that's the part we care about most.
+Its first code was written on 16 November 2026. Two weeks later it records audio, plays MIDI through its own pianos, synths and drum rack, swings a groove, ducks a pad under the kick, launches clips, automates the mix, hosts CLAP and VST3 plug-ins in separate processes, and saves everything to a readable project file. That's about 47,000 lines of Rust and 354 passing tests. It's not finished, and we say exactly where it falls short [further down](#where-it-stands-today). But it already feels like an instrument, and that's the part we care about most.
 
 > **Try it in your browser.** The [interactive tour](https://thegoldiestgoldy.github.io/Rustie/) has a playable drum rack built from Rusty's own factory voices, sound previews of every built-in instrument, and a clickable walk through the interface.
 
@@ -52,7 +52,7 @@ Its first code was written on 16 November 2026. Two weeks later it records audio
 </tr>
 <tr>
 <td><b>Drum rack.</b> Sixteen pads with LEDs that light on every hit. Your own samples or five factory kits, with tune, decay, pan and choke per pad.</td>
-<td><b>Effects that show their work.</b> EQ3, EQ8, two reverbs and a compressor whose needle reads real gain reduction from the engine.</td>
+<td><b>Effects that show their work.</b> EQ3, EQ8, two reverbs and a compressor whose needle reads real gain reduction. Key it from another track for sidechain ducking: here the pad breathes with the kick.</td>
 </tr>
 <tr>
 <td><img src="site/media/closeup-automation.png" alt="Loop bracket and automation lanes in the arrangement"></td>
@@ -60,7 +60,7 @@ Its first code was written on 16 November 2026. Two weeks later it records audio
 </tr>
 <tr>
 <td><b>Loop and automation.</b> Drag the top of the ruler for a loop. Volume and pan lanes open under each track, and the engine follows every ramp.</td>
-<td><b>Piano roll.</b> A light-chassis keyboard, scale highlighting, fold-to-key and velocity stems you can draw in one sweep.</td>
+<td><b>Piano roll.</b> A light-chassis keyboard, scale highlighting and fold-to-key. Underneath: a velocity editor (draw, ramp, randomize, compress) and lanes for pitch bend, mod wheel, sustain and any CC.</td>
 </tr>
 <tr>
 <td><img src="site/media/mixer.png" alt="The mixer with live segmented meters"></td>
@@ -82,7 +82,7 @@ Its first code was written on 16 November 2026. Two weeks later it records audio
 
 **Nothing on screen is decoration.** Meters, the output scope and the compressor needle are driven by the audio engine. If something moves, sound is moving.
 
-**The audio thread never waits.** The realtime callback owns its graph outright and talks to the rest of the app only through bounded lock-free queues and atomics. Old graphs are handed back to the UI to free, never freed mid-callback. Thirteen tests wrap the render path in an allocation guard, and events land on the exact sample.
+**The audio thread never waits.** The realtime callback owns its graph outright and talks to the rest of the app only through bounded lock-free queues and atomics. Old graphs are handed back to the UI to free, never freed mid-callback. Allocation-guard tests cover 26 render paths, from the drum rack to the sidechain, and events land on the exact sample.
 
 **Plug-ins can't take your song down.** Each CLAP or VST3 plug-in runs in its own worker process. If one crashes, that insert falls back to the dry signal and Rusty keeps playing.
 
@@ -102,7 +102,7 @@ Its first code was written on 16 November 2026. Two weeks later it records audio
 | 20 Nov | CLAP and VST3 effects and instruments in an isolated worker process |
 | 21 Nov | First integrated build: saved Session scenes, batch editing, SoundFonts. 154 tests passed, and a ten-minute recording ran with zero dropped input |
 | 22 Nov | A real mic session found quiet takes and weak feedback. Input meters, channel choice and click-to-seek followed |
-| **29 Nov** | **Ember/Grid redesign**, loop bracket, automation lanes, compressor, drag-and-drop editing, built-in PNO-1, EPN-1, SYN-1, FM-1, the drum rack and a GPL-3.0 licence |
+| **29 Nov** | **Ember/Grid redesign**, loop bracket, automation lanes, compressor, drag-and-drop editing and a GPL-3.0 licence. Then built-in PNO-1, EPN-1, SYN-1 and FM-1, the drum rack and sampler, groove and swing, sidechain, MIDI controller lanes, a velocity editor, MIDI file import and export, and hover help |
 
 The full record, with every report and screenshot, is in the [development story](docs/DEVELOPMENT_STORY.md) and [agent reports](docs/agent-reports/README.md).
 

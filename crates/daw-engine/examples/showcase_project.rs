@@ -14,6 +14,7 @@ use daw_core::model::{
     BuiltinEffectKind, Clip, ClipKind, MidiClip, MidiNote, Project, SidechainConfig, Track,
     TrackKind,
 };
+use daw_core::scales::{PitchClass, ScaleDefinition, ScaleMode};
 use daw_core::time::{MusicalTime, PPQ, Tempo, TimeSignature};
 
 const BAR: f64 = 4.0;
@@ -30,8 +31,8 @@ fn midi_clip(id: u64, start_bar: f64, bars: f64, notes: &[Note]) -> Clip {
         id,
         start: t(start_bar * BAR),
         duration: t(bars * BAR),
-        kind: ClipKind::Midi(MidiClip {
-            notes: notes
+        kind: ClipKind::Midi(MidiClip::new(
+            notes
                 .iter()
                 .map(|&(beat, pitch, len, velocity)| MidiNote {
                     pitch,
@@ -41,7 +42,7 @@ fn midi_clip(id: u64, start_bar: f64, bars: f64, notes: &[Note]) -> Clip {
                     muted: false,
                 })
                 .collect(),
-        }),
+        )),
         scale_override: None,
         groove: None,
     }
@@ -230,6 +231,10 @@ fn main() {
         numerator: 4,
         denominator: 4,
     };
+    project.global_scale = Some(ScaleDefinition::new(
+        PitchClass::from_midi(57),
+        ScaleMode::NaturalMinor,
+    ));
     project.groove = GrooveSettings {
         swing_percent: 56.0,
         ..Default::default()
@@ -294,8 +299,8 @@ fn main() {
     ];
     // The pad ducks under the kick: COMP keyed from the Drums track.
     let mut duck = BuiltinEffect::new(BuiltinEffectKind::Compressor);
-    duck.threshold_db = -30.0;
-    duck.ratio = 6.0;
+    duck.threshold_db = -22.0;
+    duck.ratio = 4.0;
     duck.attack_ms = 2.0;
     duck.release_ms = 180.0;
     duck.sidechain = Some(SidechainConfig {
