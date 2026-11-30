@@ -246,6 +246,59 @@ impl ControllerLane {
         }
     }
 
+    /// The part of this lane between clip ticks `from` and `to` (`None` =
+    /// open end), moved so `from` becomes tick 0. Edge values are kept by
+    /// adding a point where the curve is cut. A negative `from` (a clip
+    /// extended to the left) only shifts the points later.
+    pub fn crop(&self, from: i64, to: Option<i64>) -> Self {
+        let mut lane = Self {
+            target: self.target,
+            points: Vec::new(),
+        };
+        if self.points.is_empty() {
+            return lane;
+        }
+        let from_cut = from.max(0);
+        if let Some(to) = to
+            && to <= from_cut
+        {
+            return lane;
+        }
+        let inside = |tick: i64| tick >= from_cut && to.is_none_or(|end| tick <= end);
+        let rebase = |tick: i64| MusicalTime::from_ticks(tick - from);
+        if from > 0
+            && !self.points.iter().any(|p| p.time.ticks() == from_cut)
+            && let Some(value) = self.value_at(from_cut)
+        {
+            lane.points.push(ControllerPoint {
+                time: rebase(from_cut),
+                value,
+                step: false,
+            });
+        }
+        lane.points.extend(
+            self.points
+                .iter()
+                .filter(|p| inside(p.time.ticks()))
+                .map(|p| ControllerPoint {
+                    time: rebase(p.time.ticks()),
+                    ..*p
+                }),
+        );
+        if let Some(to) = to
+            && !self.points.iter().any(|p| p.time.ticks() == to)
+            && self.points.iter().any(|p| p.time.ticks() > to)
+            && let Some(value) = self.value_at(to)
+        {
+            lane.points.push(ControllerPoint {
+                time: rebase(to),
+                value,
+                step: false,
+            });
+        }
+        lane
+    }
+
     /// Normalized value at a clip-relative tick, `None` for an empty lane.
     pub fn value_at(&self, tick: i64) -> Option<f32> {
         let first = self.points.first()?;
@@ -362,6 +415,59 @@ pub const COMMON_CONTROLLERS: [ControllerTarget; 5] = [
     ControllerTarget::Cc(CC_SUSTAIN),
     ControllerTarget::ChannelPressure,
 ];
+
+#[cfg(test)]
+mod crop_tests {
+    use super::*;
+
+    fn lane(points: &[(i64, f32)]) -> ControllerLane {
+        ControllerLane {
+            target: ControllerTarget::PitchBend,
+            points: points
+                .iter()
+                .map(|&(t, value)| ControllerPoint {
+                    time: MusicalTime::from_ticks(t),
+                    value,
+                    step: false,
+                })
+                .collect(),
+        }
+    }
+
+    fn ticks(lane: &ControllerLane) -> Vec<(i64, f32)> {
+        lane.points
+            .iter()
+            .map(|p| (p.time.ticks(), p.value))
+            .collect()
+    }
+
+    #[test]
+    fn right_crop_keeps_the_value_at_the_new_end() {
+        let cut = lane(&[(0, 0.0), (1000, 1.0)]).crop(0, Some(500));
+        assert_eq!(ticks(&cut), vec![(0, 0.0), (500, 0.5)]);
+    }
+
+    #[test]
+    fn left_crop_rebases_and_keeps_the_value_at_the_new_start() {
+        let cut = lane(&[(0, 0.0), (1000, 1.0)]).crop(250, None);
+        assert_eq!(ticks(&cut), vec![(0, 0.25), (750, 1.0)]);
+    }
+
+    #[test]
+    fn split_halves_meet_at_the_same_value() {
+        let full = lane(&[(0, 0.2), (400, 0.6), (800, 1.0)]);
+        let left = full.crop(0, Some(600));
+        let right = full.crop(600, None);
+        assert_eq!(left.points.last().unwrap().value, right.points[0].value);
+        assert_eq!(right.points[0].time.ticks(), 0);
+    }
+
+    #[test]
+    fn extending_left_shifts_points_later() {
+        let moved = lane(&[(0, 0.3), (100, 0.7)]).crop(-200, None);
+        assert_eq!(ticks(&moved), vec![(200, 0.3), (300, 0.7)]);
+    }
+}
 
 #[cfg(test)]
 mod tests {

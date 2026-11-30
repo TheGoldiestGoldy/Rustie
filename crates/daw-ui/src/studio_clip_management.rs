@@ -292,6 +292,9 @@ fn split_clip_in_project(
             let (a, b) = split_midi_notes(&left.notes, plan.left_ticks);
             left.notes = a;
             second.notes = b;
+            let at = plan.left_ticks;
+            second.controllers = left.controllers.iter().map(|lane| lane.crop(at, None)).collect();
+            left.controllers = left.controllers.iter().map(|lane| lane.crop(0, Some(at))).collect();
         }
         _ => return false,
     }
@@ -372,6 +375,8 @@ impl Studio {
                     // notes, so nothing is left behind past the new end.
                     if let ClipKind::Midi(midi) = &mut clip.kind {
                         midi.notes = trim_midi_right(&midi.notes, new_duration);
+                        midi.controllers = midi.controllers.iter()
+                            .map(|lane| lane.crop(0, Some(new_duration))).collect();
                     }
                 }
                 ClipTrimEdge::Left => {
@@ -439,6 +444,8 @@ impl Studio {
                                 if applied == 0 { return; }
                             }
                             midi.notes = trim_midi_left(&midi.notes, applied);
+                            midi.controllers = midi.controllers.iter()
+                                .map(|lane| lane.crop(applied, None)).collect();
                         }
                     }
                     clip.start = MusicalTime::from_ticks(start + applied);
