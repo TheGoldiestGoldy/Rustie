@@ -11,9 +11,9 @@ use daw_core::{
     AudioClip, BuiltinEffect, BuiltinEffectKind, BuiltinInstrument, COMMON_CONTROLLERS, Clip,
     ClipKind, ControllerLane, ControllerPoint, ControllerTarget, DEFAULT_PRESET, DRUM_PADS,
     DRUM_RACK_BANK, DrumPad, DrumRackState, InstrumentCategory, InstrumentPreset, MidiClip,
-    MidiNote, MusicalTime, PPQ, PRESETS, PitchClass, Project, SAMPLER_BANK, SampleRef,
-    SamplerState, ScaleDefinition, ScaleMode, Tempo, TimeSignature, Track, TrackKind,
-    ProjectSnapshot, load_project_bytes, resolve_preset,
+    MidiNote, MusicalTime, PPQ, PRESETS, PitchClass, Project, ProjectSnapshot, SAMPLER_BANK,
+    SampleRef, SamplerState, ScaleDefinition, ScaleMode, Tempo, TimeSignature, Track, TrackKind,
+    load_project_bytes, resolve_preset,
 };
 use daw_engine::{
     ArrangementSchedule, AudioDriver, DriverConfig, DrumRackHandle, DrumRackInstrument,
@@ -1767,7 +1767,10 @@ impl Studio {
             self.status = "Still saving…".into();
             return;
         }
-        if !save_as && self.project_path.is_some() && let Some(reason) = &self.read_only {
+        if !save_as
+            && self.project_path.is_some()
+            && let Some(reason) = &self.read_only
+        {
             self.error = Some(format!("{reason} Save did not overwrite it."));
             return;
         }
@@ -2633,6 +2636,7 @@ include!("theme.rs");
 include!("studio_track_management.rs");
 include!("studio_clip_management.rs");
 include!("studio_history.rs");
+include!("studio_durability_tests.rs");
 include!("studio_persistence.rs");
 include!("studio_views.rs");
 include!("studio_browser.rs");

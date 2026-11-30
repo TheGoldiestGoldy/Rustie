@@ -14,7 +14,7 @@
 //! default need neither.
 
 use crate::model::Project;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 /// The schema version this build writes.
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
@@ -94,6 +94,18 @@ fn v0_to_v1(mut value: Value) -> Result<Value, String> {
 
 /// Parse, migrate and deserialize a project file.
 pub fn load_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
+    // Fast path: a current file deserializes straight into `Project`
+    // without building a JSON tree. Anything else (older, newer, or a file
+    // the current model cannot read directly) takes the migration path.
+    if let Ok(project) = serde_json::from_slice::<Project>(bytes)
+        && project.schema_version == CURRENT_SCHEMA_VERSION
+    {
+        return Ok(LoadedProject {
+            project,
+            file_version: CURRENT_SCHEMA_VERSION,
+            read_only: None,
+        });
+    }
     let value: Value =
         serde_json::from_slice(bytes).map_err(|error| format!("Invalid project JSON: {error}"))?;
     let file_version = schema_version_of(&value)?;
@@ -131,23 +143,22 @@ pub fn project_to_json(project: &Project, pretty: bool) -> Result<Vec<u8>, Strin
 /// first. Used by background saves that assemble the document off the UI
 /// thread from shared track snapshots.
 pub fn versioned_json(value: Value, pretty: bool) -> Result<Vec<u8>, String> {
-    let Value::Object(fields) = value else {
-        return Err("A project must serialize to a JSON object".into());
-    };
-    let mut ordered = Map::new();
-    ordered.insert(VERSION_KEY.into(), Value::from(CURRENT_SCHEMA_VERSION));
-    for (key, field) in fields {
-        if key != VERSION_KEY {
-            ordered.insert(key, field);
-        }
-    }
-    let ordered = Value::Object(ordered);
+    let value = versioned_value(value)?;
     if pretty {
-        serde_json::to_vec_pretty(&ordered)
+        serde_json::to_vec_pretty(&value)
     } else {
-        serde_json::to_vec(&ordered)
+        serde_json::to_vec(&value)
     }
     .map_err(|error| error.to_string())
+}
+
+/// Stamp a serialized project object with the current schema version.
+pub fn versioned_value(value: Value) -> Result<Value, String> {
+    let Value::Object(mut fields) = value else {
+        return Err("A project must serialize to a JSON object".into());
+    };
+    fields.insert(VERSION_KEY.into(), Value::from(CURRENT_SCHEMA_VERSION));
+    Ok(Value::Object(fields))
 }
 
 #[cfg(test)]
@@ -175,8 +186,9 @@ mod tests {
 
     #[test]
     fn unversioned_files_are_version_0_and_migrate() {
-        let bytes = serde_json::to_vec(&project()).unwrap();
-        let loaded = load_project_bytes(&bytes).unwrap();
+        let mut value = serde_json::to_value(project()).unwrap();
+        value.as_object_mut().unwrap().remove(VERSION_KEY);
+        let loaded = load_project_bytes(&serde_json::to_vec(&value).unwrap()).unwrap();
         assert_eq!(loaded.file_version, 0);
         assert_eq!(loaded.project, project());
     }
@@ -184,6 +196,7 @@ mod tests {
     #[test]
     fn blank_saved_inputs_mean_auto_after_migration() {
         let mut value = serde_json::to_value(project()).unwrap();
+        value.as_object_mut().unwrap().remove(VERSION_KEY);
         value["tracks"][0]["record_input"] = Value::from(" ");
         value["tracks"][0]["record_input_id"] = Value::from("");
         let loaded = load_project_bytes(&serde_json::to_vec(&value).unwrap()).unwrap();

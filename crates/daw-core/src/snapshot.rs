@@ -127,10 +127,25 @@ impl ProjectSnapshot {
     /// Serialize with the current schema version. Safe to call on a
     /// background thread: the snapshot never changes.
     pub fn to_json(&self, pretty: bool) -> Result<Vec<u8>, String> {
-        let mut value = serde_json::to_value(&*self.meta).map_err(|error| error.to_string())?;
-        let tracks: Vec<&Track> = self.tracks.iter().map(|track| &**track).collect();
-        value["tracks"] = serde_json::to_value(tracks).map_err(|error| error.to_string())?;
-        crate::migrate::versioned_json(value, pretty)
+        // Only the small settings part goes through a JSON tree; tracks
+        // stream straight into the output.
+        let meta = serde_json::to_value(&*self.meta).map_err(|error| error.to_string())?;
+        let serde_json::Value::Object(mut fields) =
+            crate::migrate::versioned_value(meta).map_err(|error| error.to_string())?
+        else {
+            unreachable!("versioned_value returns an object")
+        };
+        fields.remove("tracks");
+        let document = Document {
+            fields: &fields,
+            tracks: &self.tracks,
+        };
+        if pretty {
+            serde_json::to_vec_pretty(&document)
+        } else {
+            serde_json::to_vec(&document)
+        }
+        .map_err(|error| error.to_string())
     }
 
     /// Approximate heap bytes this snapshot holds that `other` does not
@@ -154,6 +169,39 @@ impl ProjectSnapshot {
 
     pub fn track_count(&self) -> usize {
         self.tracks.len()
+    }
+}
+
+/// The project document: settings fields in key order, then `tracks`.
+struct Document<'a> {
+    fields: &'a serde_json::Map<String, serde_json::Value>,
+    tracks: &'a [Arc<Track>],
+}
+
+impl serde::Serialize for Document<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.fields.len() + 1))?;
+        let mut tracks_written = false;
+        for (key, value) in self.fields {
+            if !tracks_written && key.as_str() > "tracks" {
+                map.serialize_entry("tracks", &TrackList(self.tracks))?;
+                tracks_written = true;
+            }
+            map.serialize_entry(key, value)?;
+        }
+        if !tracks_written {
+            map.serialize_entry("tracks", &TrackList(self.tracks))?;
+        }
+        map.end()
+    }
+}
+
+struct TrackList<'a>(&'a [Arc<Track>]);
+
+impl serde::Serialize for TrackList<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(|track| &**track))
     }
 }
 
@@ -245,9 +293,12 @@ mod tests {
         let mut live = project();
         live.tracks[0].name = "Lead".into();
         let snapshot = ProjectSnapshot::new(&live);
+        let parse = |bytes: Vec<u8>| serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
         assert_eq!(
-            snapshot.to_json(true).unwrap(),
-            crate::project_to_json(&live, true).unwrap()
+            parse(snapshot.to_json(true).unwrap()),
+            parse(crate::project_to_json(&live, true).unwrap())
         );
+        let reopened = crate::load_project_bytes(&snapshot.to_json(false).unwrap()).unwrap();
+        assert_eq!(reopened.project, live);
     }
 }

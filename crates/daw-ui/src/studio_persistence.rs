@@ -111,8 +111,8 @@ impl Studio {
     /// Folder holding this project's rotating autosaves.
     fn autosave_dir(&self) -> PathBuf {
         let legacy = self.autosave_path();
-        legacy.with_file_name(legacy.file_name().unwrap_or_default().to_string_lossy()
-            .trim_end_matches(".slate.json").to_string())
+        let name = legacy.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        legacy.with_file_name(name.trim_end_matches(".slate.json"))
     }
 
     /// The single autosave file older builds wrote; still offered by
