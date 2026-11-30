@@ -590,7 +590,7 @@ def build_pack(src: dict, tree: Path, content: Path, dedup: dict) -> dict:
     for rule in spec.get("instruments", []):
         for sfz in sorted(p for p in (staging).rglob("*.sfz")):
             rel = str(sfz.relative_to(staging)).replace(os.sep, "/")
-            if match(rel, rule["sfz_glob"]):
+            if match(rel, rule["sfz_glob"]) and not any(i["sfz"] == rel for i in instruments):
                 instruments.append({"name": sfz.stem.replace("_", " "), "sfz": rel, "family": rule.get("family", "")})
     kits = build_kits(spec, audio_rel)
     sharealike = "SA" in src["license"]
