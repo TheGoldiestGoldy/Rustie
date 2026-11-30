@@ -32,9 +32,18 @@ UI / control thread
 - Node routing graph with up to **64** nodes and declared latency delay buffers; calculated PDC does **not** prove correct external plugin latency handling.
 - Simple built-in 16-voice sine synth; not a production sample/synthesis engine.
 - PCM output through CPAL 0.18.2; enumerates native **ALSA**, **PulseAudio**, **JACK** hosts where present.
-- Driver validates 44.1, 48 and 96 kHz requests; configured frame requests 64..2048, JACK buffer governed by server.
+- Driver validates 44.1, 48 and 96 kHz requests; buffer sizes 32..2048 frames, chosen in Audio / MIDI devices (32, 64, 128, 256, 512, 1024, 2048; saved in `~/.config/rustie/audio-buffer-frames`). JACK and PipeWire-JACK buffers are governed by the server. Changing the size restarts only the stream.
 - Atomic callback count, rendered/project frames, command overflows, generated peak, block peak, *predicted callback-to-output delay*.
 - Linux real-time scheduling negotiation outside the callback, using existing scheduling permissions/RTKit fallback.
+
+## Stream health (maturity 4)
+
+- **Xruns.** `EngineTelemetry::health` (`daw-engine/src/health.rs`) counts cpal `Xrun` stream errors and callbacks that arrive more than 1.5 buffers + 2 ms after the previous one (one count per missed buffer). The status bar shows `XRUN n` (click to reset); the UI logs each new batch to stderr with the time, buffer size and rate.
+- **Panic guard.** The callback body runs inside `catch_unwind`. After a panic the stream outputs silence, the flag is set, and the status bar shows RESTART AUDIO. The two known non-test panics on the audio path (`SoundFontInstrument` retirement push, live MIDI kind decode) were removed. The panic payload is leaked rather than freed on the audio thread; the default panic hook still formats its message on that thread.
+- **Device loss.** cpal `DeviceNotAvailable`, `HostUnavailable` and `StreamInvalidated` errors mark the device as lost. The UI stops playback at once (no 2 s stall), keeps any take recorded so far, and probes the device list every 2 s off the UI thread; when the device returns, the message clears (and the MIDI monitor stream reopens). Input loss during a take was already handled by the capture clock.
+- **Sample rate.** Play no longer runs `pactl`. A background probe reads the server rate every 2 s while stopped (PulseAudio backend), and the loading screen's reading seeds it. The stall watchdog still asks directly.
+- **Resampling.** Imported files whose rate differs from the session are converted with rubato's FFT resampler (THD+N of a 1 kHz sine 44.1 → 48 kHz: −134.7 dB; the old linear interpolation measured −62.4 dB). Decoded media at the previous rate is kept, so switching 44.1 ↔ 48 kHz and back does not decode again.
+- **Allocation guard.** `tests/rt_no_alloc.rs` runs in debug and release (`assert_no_alloc` without `disable_release`); CI runs `cargo test -p daw-engine --release --test rt_no_alloc`. `cargo run -p daw-ui --features rt-guard` installs the guard in the app and prints a warning when the callback allocates.
 
 ## Non-RT / unsafe operations
 

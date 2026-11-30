@@ -1,5 +1,13 @@
 # Changelog
 
+## 30 November 2026: Audio devices and reliability (maturity 4)
+
+- An XRUN counter in the status bar shows dropouts (click to reset). Pick the buffer size in Audio / MIDI devices: 32 to 2048 frames, with the delay in ms; only the stream restarts.
+- Unplugging the audio interface stops playback straight away with a clear message, keeps the take recorded so far, and Rusty notices when it is plugged back in.
+- An internal error in the audio engine no longer kills sound silently: Rusty goes quiet, says so, and offers RESTART AUDIO.
+- Pressing Play no longer asks PulseAudio for its rate first (that could take up to 2 seconds); the rate is read in the background.
+- Files at a different sample rate are converted with a much cleaner band-limited resampler, and switching between 44.1 and 48 kHz and back no longer decodes everything again.
+
 ## 29 November 2026: Velocity editor, controller lanes and MIDI files
 
 - New VELOCITY lane under the piano roll, with a resizable height. Drag a stem to set one note, or drag through the stems with DRAW on to paint. Shift-drag draws a ramp, and Alt-drag on a note in the grid sets its velocity with a VEL readout. Notes in a chord spread apart so each stem can be grabbed.
