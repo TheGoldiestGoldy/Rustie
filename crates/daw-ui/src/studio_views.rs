@@ -1525,8 +1525,7 @@ impl Studio {
         if arm_toggle.is_some() && (self.recorder.is_some() || self.midi_take.is_some()) {
             self.status = "Stop the current take before changing the armed track".into();
         } else if let Some(track) = arm_toggle {
-            toggle_track_arm(&mut self.project.tracks, track);
-            self.dirty = true;
+            self.toggle_arm(track);
             let armed = self.project.tracks.iter().find(|t| t.id == track)
                 .filter(|t| t.armed).map(|t| t.name.clone());
             self.status = armed.map_or_else(|| "Record arm off".into(),

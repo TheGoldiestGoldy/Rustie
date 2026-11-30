@@ -878,7 +878,12 @@ impl AudioGraph {
             } else {
                 1.0
             };
-            let source = if with_audio || node.kind == NodeKind::MidiTrack {
+            // Live input monitors play while stopped too: an armed track is
+            // heard as soon as it is armed, not only once the song runs.
+            let source = if with_audio
+                || node.kind == NodeKind::MidiTrack
+                || matches!(node.source, Source::LiveInput { .. })
+            {
                 node.source.sample(project_frame, self.sample_rate)
             } else {
                 StereoFrame::ZERO

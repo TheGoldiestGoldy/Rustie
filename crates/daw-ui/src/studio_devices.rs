@@ -267,14 +267,7 @@ impl Studio {
             ui.weak("Select an Audio track to choose its input. Arm it with ● in its header, then press REC.");
         }
 
-        let monitor = ui.add_enabled(
-            !recording_active,
-            egui::Checkbox::new(
-                &mut self.input_monitor_enabled,
-                "Monitor input during recording",
-            ),
-        );
-        monitor.help("MONITOR", "Hear the input through the mixer while recording.");
+        ui.weak("Arming a track (●) is all it takes to hear its input through the channel.");
         if let Some(recording) = self.recorder.as_ref() {
             ui.colored_label(
                 RECORDING_RED,

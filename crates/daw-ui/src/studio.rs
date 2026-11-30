@@ -27,11 +27,12 @@ use eframe::egui::{self, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 
 const MASTER_ID: u32 = 900_000;
 const METRONOME_ID: u32 = 990_000;
-const RECORD_MONITOR_ID: u32 = 990_001;
 const AUDIO_OFFSET: u32 = 10_000;
 const MIDI_OFFSET: u32 = 500_000;
 const GROUP_OFFSET: u32 = 930_000;
 const LIVE_BUS_OFFSET: u32 = 850_000;
+/// One live-input monitor node per audio track (armed or not; gain gates it).
+const MONITOR_OFFSET: u32 = 870_000;
 const MAX_CLIPS: usize = 48;
 type PluginScanResult = Result<Vec<PluginClass>, String>;
 
@@ -144,7 +145,11 @@ pub struct Studio {
     show_devices: bool,
     device_tab: DeviceTab,
     capture_devices: Option<(Instant, Result<Vec<CaptureSource>, String>)>,
-    input_probe: Option<InputProbe>,
+    /// Background PulseAudio input discovery; the UI thread never blocks on it.
+    capture_refresh: Option<Receiver<Result<Vec<CaptureSource>, String>>>,
+    /// Open capture streams: every armed audio track, plus the selected one
+    /// for its input meter. Each feeds that track's monitor ring.
+    input_probes: HashMap<u64, InputProbe>,
     fx_rebuild_pending: bool,
     live_plugin_errors: HashMap<u64, String>,
     live_plugin_runtimes: HashMap<u64, Vec<LivePluginRuntime>>,
@@ -156,10 +161,10 @@ pub struct Studio {
     top_bar_left_end: f32,
     top_bar_scope_rect: Rect,
     recorder: Option<ActiveRecording>,
-    input_monitor_enabled: bool,
-    /// Monitor ring allocated before a take starts so enabling direct
-    /// monitoring does not require a post-arm transport restart.
-    pending_monitor: Option<(u64, Arc<RecordingMonitor>)>,
+    /// Live-input ring per audio track. The graph keeps a monitor node for
+    /// every audio track reading its ring, so arming is a gain ramp, never a
+    /// graph rebuild or a transport restart.
+    track_monitors: HashMap<u64, Arc<RecordingMonitor>>,
     midi_connection: Option<MidiInputConnection<()>>,
     midi_receiver: Option<Receiver<MidiInputEvent>>,
     midi_name: Option<String>,
@@ -556,7 +561,8 @@ impl Studio {
             show_devices: false,
             device_tab: DeviceTab::Hardware,
             capture_devices: None,
-            input_probe: None,
+            capture_refresh: None,
+            input_probes: HashMap::new(),
             fx_rebuild_pending: false,
             live_plugin_errors: HashMap::new(),
             live_plugin_runtimes: HashMap::new(),
@@ -566,8 +572,7 @@ impl Studio {
             top_bar_left_end: 0.0,
             top_bar_scope_rect: Rect::NOTHING,
             recorder: None,
-            input_monitor_enabled: false,
-            pending_monitor: None,
+            track_monitors: HashMap::new(),
             midi_connection: None,
             midi_receiver: None,
             midi_name: None,
@@ -953,6 +958,24 @@ impl Studio {
             .ok_or("Live CLAP audio bus ID out of range".into())
     }
 
+    fn monitor_node(id: u64) -> Result<u32, String> {
+        u32::try_from(id)
+            .ok()
+            .and_then(|id| id.checked_add(MONITOR_OFFSET))
+            .filter(|id| *id < MASTER_ID)
+            .ok_or("Input monitor ID out of range".into())
+    }
+
+    /// Fader gain of an armed, audible audio track's input monitor; silent
+    /// when disarmed. Monitoring never needs a setting: arm means listen.
+    fn monitor_gain(&self, track: &Track) -> f32 {
+        if track.kind == TrackKind::Audio && track.armed && self.project.track_audible(track) {
+            track.volume
+        } else {
+            0.0
+        }
+    }
+
     fn clip_audio_node(id: u64) -> Result<u32, String> {
         u32::try_from(id)
             .ok()
@@ -1198,6 +1221,28 @@ impl Studio {
                             }
                         }
                     }
+                    // Input monitoring: always present, gated by arm. The
+                    // node runs the track's own effects, fader, pan and group,
+                    // so an armed track is heard exactly like its clips.
+                    let monitor = Arc::clone(
+                        self.track_monitors
+                            .entry(track.id)
+                            .or_insert_with(|| Arc::new(RecordingMonitor::new())),
+                    );
+                    let monitor_id = Self::monitor_node(track.id)?;
+                    let mut node = NodeSpec::audio(
+                        monitor_id,
+                        Source::LiveInput {
+                            cursor: monitor.next_index(),
+                            monitor,
+                        },
+                    );
+                    node.gain = self.monitor_gain(track);
+                    node.pan = track.pan;
+                    node.effects = EffectRack::prepare(&track.effects, self.sample_rate);
+                    builder.add_node(node);
+                    key_nodes.entry(track.id).or_default().push(monitor_id);
+                    routes.push((monitor_id, audio_destination));
                     for clip in track.playback_clips(session) {
                         let ClipKind::Audio(audio) = &clip.kind else {
                             continue;
@@ -1268,42 +1313,6 @@ impl Studio {
                 }
                 TrackKind::Group | TrackKind::Return | TrackKind::Master => {}
             }
-        }
-        // Direct monitoring is opt-in and only exists while a take is armed
-        // (or during the short window between arming and the first buffer).
-        // Reusing the pre-allocated ring avoids restarting playback after the
-        // capture stream starts, which would shift the take's timeline origin.
-        let live_monitor = self
-            .recorder
-            .as_ref()
-            .map(|recording| (recording.track_id, Arc::clone(&recording.monitor)))
-            .or_else(|| self.pending_monitor.clone());
-        if self.input_monitor_enabled
-            && let Some((track_id, monitor)) = live_monitor
-            && let Some(track) = self
-                .project
-                .tracks
-                .iter()
-                .find(|track| track.id == track_id)
-        {
-            let dest = live_buses.get(&track.id).copied().unwrap_or_else(|| {
-                self.project
-                    .group_of(track)
-                    .and_then(|group| Self::group_node(group.id).ok())
-                    .unwrap_or(MASTER_ID)
-            });
-            let mut node = NodeSpec::audio(
-                RECORD_MONITOR_ID,
-                Source::LiveInput {
-                    monitor: Arc::clone(&monitor),
-                    cursor: monitor.next_index(),
-                },
-            );
-            node.gain = self.project.source_gain(track);
-            node.pan = track.pan;
-            node.effects = EffectRack::prepare(&track.effects, self.sample_rate);
-            builder.add_node(node);
-            routes.push((RECORD_MONITOR_ID, dest));
         }
         builder.add_node(NodeSpec::master(MASTER_ID));
         for (from, to) in routes {
@@ -1546,8 +1555,11 @@ impl Studio {
             self.playing = false;
             self.start_playback_with_sources(false);
             self.view = visible;
-        } else if self.midi_connection.is_some() {
-            self.start_midi_monitor();
+        } else if self.midi_connection.is_some() || self.any_audio_armed() {
+            // Stopped with a live input open: rebuild the monitor stream's
+            // graph so new tracks or effects are heard at once.
+            self.park_driver();
+            self.start_monitor_driver();
         }
     }
 
@@ -1656,10 +1668,16 @@ impl Studio {
                     } else {
                         None
                     });
-                for (node, _) in ids {
+                // An audio track's input monitor follows the fader while
+                // armed and ramps to silence when disarmed (no rebuild).
+                let monitor = (track.kind == TrackKind::Audio)
+                    .then(|| Self::monitor_node(track.id).ok())
+                    .flatten()
+                    .map(|node| (node, if track.armed { gain } else { 0.0 }));
+                for (node, target_gain) in ids.map(|(node, _)| (node, gain)).chain(monitor) {
                     let _ = driver.controller().immediate(EngineCommand::RampGain {
                         node,
-                        target_gain: gain,
+                        target_gain,
                         duration_frames: 128,
                     });
                     let _ = driver
@@ -2087,7 +2105,7 @@ impl Studio {
                                 }).help("RECORD", "Arm this track and record. Click again to stop.").clicked() {
                                     if self.recorder.is_none()
                                         && !self.project.track_mut(id).is_some_and(|t| t.armed) {
-                                        toggle_track_arm(&mut self.project.tracks, id);
+                                        self.toggle_arm(id);
                                     }
                                     self.toggle_recording();
                                 }

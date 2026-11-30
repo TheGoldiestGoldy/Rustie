@@ -32,18 +32,31 @@ fn clip_ticks_after_note_edit(clip_ticks: i64, edited: Option<&MidiNote>) -> i64
 /// is never a dead end and no separate "record to" setting is needed.
 fn record_target_track(tracks: &[Track], selected: Option<u64>) -> Option<u64> {
     let recordable = |track: &&Track| matches!(track.kind, TrackKind::Audio | TrackKind::Midi);
-    tracks.iter().filter(recordable).find(|track| track.armed).map(|track| track.id)
+    // With several armed tracks, the selected armed one takes the take.
+    selected
+        .filter(|id| tracks.iter().filter(recordable).any(|track| track.id == *id && track.armed))
+        .or_else(|| tracks.iter().filter(recordable).find(|track| track.armed).map(|track| track.id))
         .or_else(|| selected.filter(|id| tracks.iter().filter(recordable)
             .any(|track| track.id == *id)))
 }
 
-/// Toggle one track's record arm. Arming is exclusive: the recorder captures
-/// one input into one track, so arming a track disarms the others.
+/// Toggle one track's record arm. Audio tracks arm independently, so several
+/// inputs can be monitored at once. A MIDI track's arm is exclusive among MIDI
+/// tracks, since live MIDI plays (and records) into one instrument.
 fn toggle_track_arm(tracks: &mut [Track], id: u64) {
-    let arm = tracks.iter().any(|track| track.id == id && !track.armed
-        && matches!(track.kind, TrackKind::Audio | TrackKind::Midi));
+    let Some(kind) = tracks.iter().find(|track| track.id == id).map(|track| track.kind) else {
+        return;
+    };
+    if !matches!(kind, TrackKind::Audio | TrackKind::Midi) {
+        return;
+    }
+    let arm = tracks.iter().any(|track| track.id == id && !track.armed);
     for track in tracks {
-        track.armed = arm && track.id == id;
+        if track.id == id {
+            track.armed = arm;
+        } else if arm && kind == TrackKind::Midi && track.kind == TrackKind::Midi {
+            track.armed = false;
+        }
     }
 }
 
@@ -503,7 +516,7 @@ mod editing_tests {
     }
 
     #[test]
-    fn record_arm_is_per_track_exclusive_and_drives_the_rec_target() {
+    fn record_arm_drives_the_rec_target_and_audio_arms_are_independent() {
         let mut tracks = vec![
             Track::new(1, "Vox", TrackKind::Audio),
             Track::new(2, "Keys", TrackKind::Midi),
@@ -515,10 +528,15 @@ mod editing_tests {
         toggle_track_arm(&mut tracks, 1);
         assert!(tracks[0].armed);
         assert_eq!(record_target_track(&tracks, Some(2)), Some(1), "arm wins over selection");
+        // 2026-11-30 (maturity 6): audio arms are independent so several
+        // inputs can be monitored at once; previously arming was exclusive.
         toggle_track_arm(&mut tracks, 2);
-        assert!(!tracks[0].armed && tracks[1].armed, "arming is exclusive");
+        assert!(tracks[0].armed && tracks[1].armed, "audio arm stays when MIDI arms");
+        assert_eq!(record_target_track(&tracks, Some(2)), Some(2), "selected armed track records");
         toggle_track_arm(&mut tracks, 2);
-        assert!(tracks.iter().all(|track| !track.armed), "second press disarms");
+        assert!(tracks[0].armed && !tracks[1].armed, "second press disarms");
+        toggle_track_arm(&mut tracks, 1);
+        assert!(tracks.iter().all(|track| !track.armed));
         toggle_track_arm(&mut tracks, 3);
         assert!(!tracks[2].armed, "group tracks have no arm");
     }
@@ -836,5 +854,27 @@ mod editing_tests {
         for _ in 0..3 { frame(&mut studio, vec![], Modifiers::NONE); }
         assert!(studio.zoom > before, "ctrl+scroll up zooms in: {before} -> {}", studio.zoom);
         assert!(studio.zoom <= ARRANGE_ZOOM.1);
+    }
+}
+
+#[cfg(test)]
+mod multi_arm_tests {
+    use super::*;
+
+    #[test]
+    fn several_audio_tracks_arm_together_but_midi_arm_is_exclusive() {
+        let mut tracks = vec![
+            Track::new(1, "Mic", TrackKind::Audio),
+            Track::new(2, "Guitar", TrackKind::Audio),
+            Track::new(3, "Keys", TrackKind::Midi),
+            Track::new(4, "Bass synth", TrackKind::Midi),
+        ];
+        toggle_track_arm(&mut tracks, 1);
+        toggle_track_arm(&mut tracks, 2);
+        assert!(tracks[0].armed && tracks[1].armed, "two inputs armed at once");
+        toggle_track_arm(&mut tracks, 3);
+        toggle_track_arm(&mut tracks, 4);
+        assert!(!tracks[2].armed && tracks[3].armed, "one live MIDI target");
+        assert!(tracks[0].armed && tracks[1].armed);
     }
 }
