@@ -68,6 +68,15 @@ pub const SUPPORTED_OPCODES: &[&str] = &[
     "polyphony",
     "octave_offset",
     "note_offset",
+    // Names only; they do not change the sound.
+    "sw_label",
+    "group_label",
+    "region_label",
+    "master_label",
+    "global_label",
+    // Only matters when envelope times follow a controller, which Rusty's
+    // envelopes never do, so the result is the same either way.
+    "ampeg_dynamic",
     "lochan",
     "hichan",
     "on_locc64",
