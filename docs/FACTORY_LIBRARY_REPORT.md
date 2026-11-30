@@ -32,15 +32,20 @@ the download cache (`~/.local/share/rusty/content-work`) holds 9.1 GB.
 | Meta Steel Guitar | 135 ¹ | 212 MB | 133 ms | 884× | 5 | none |
 | Salamander Grand Piano V3 | 641 | 1,307 MB | 682 ms | 163× | 30 | none |
 | Salamander Grand Piano V3 (retuned) | 641 | 1,307 MB | 719 ms | 164× | 30 | none |
-| Salamander Drumkit, ALL | 532 | 332 MB | 182 ms | 269× | 16 | none |
-| Salamander Drumkit, crashes/FX | 90 | 93 MB | 56 ms | 297× | 15 | none |
-| Salamander Drumkit, ride | 51 | 84 MB | 48 ms | 1,439× | 1 | none |
+| Salamander Drumkit, ALL | 532 | 332 MB | 196 ms | 197× | 27 | none |
+| Salamander Drumkit, crashes/FX | 90 | 93 MB | 54 ms | 244× | 23 | none |
+| Salamander Drumkit, snare | 129 | 34 MB | 20 ms | 1,586× | 5 | none |
+| Salamander Drumkit, hi-hat | 143 | 81 MB | 47 ms | 1,787× | 3 | none |
+| Salamander Drumkit, kick | 64 | 14 MB | 35 ms | 2,178× | 2 | none |
+| Salamander Drumkit, ride | 51 | 84 MB | 50 ms | 1,131× | 4 | none |
+| Salamander Drumkit, high tom | 31 | 16 MB | 10 ms | 2,138× | 1 | none |
+| Salamander Drumkit, low tom | 24 | 10 MB | 8 ms | 2,090× | 1 | none |
 
 ¹ The guitars also ship per-string layers on MIDI channels 2-7 (696 and 378 regions). A
 track plays channel 1, so those layers are not loaded; the device panel says so.
 
-The single-drum Salamander files (hi-hat, toms, kick, snare) load without errors; their
-render figures are being re-measured with the key sweep added to `rusty-sfz-check`.
+The drum rows were measured with the later test phrase that also plays every mapped key once
+(the Salamander drum files map keys outside the piano phrase).
 
 ## Real-time safety
 
