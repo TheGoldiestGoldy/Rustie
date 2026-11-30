@@ -1028,7 +1028,11 @@ mod tests {
         samples: Vec<ZoneSample>,
     ) -> MultiSamplerInstrument {
         let set = Arc::new(MultiSampleSet::from_parts("t", regions, samples));
-        let shared = MultiSamplerShared::new(&daw_core::MultiSamplerState::default());
+        // Unity gain, so levels in the tests read as sample values.
+        let shared = MultiSamplerShared::new(&daw_core::MultiSamplerState {
+            gain: 1.0,
+            ..Default::default()
+        });
         MultiSamplerInstrument::new(48_000, set, shared)
     }
 

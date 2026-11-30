@@ -26,11 +26,13 @@ struct PreviewShared {
     volume_bits: std::sync::atomic::AtomicU32,
 }
 
+type PreviewLoad = mpsc::Receiver<Result<Arc<[StereoFrame]>, String>>;
+
 struct SamplePreviewer {
     stream: Option<cpal::Stream>,
     rate: u32,
     shared: Arc<PreviewShared>,
-    loading: Option<(PathBuf, mpsc::Receiver<Result<Arc<[StereoFrame]>, String>>)>,
+    loading: Option<(PathBuf, PreviewLoad)>,
     /// Peak envelope of the last auditioned file, for the waveform view.
     peaks: Option<(PathBuf, Arc<[f32]>, usize)>,
     error: Option<String>,
@@ -1008,10 +1010,10 @@ impl Studio {
 the people named, each under its own licence. Rusty does not put any licence on the music you make.").size(11.0));
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Credits for this project").on_hover_text("List the factory sounds this project uses and the credit each needs.").clicked() {
-                        if let Some(library) = &library {
-                            self.factory.credits_text = Some(project_credits(&self.project, library));
-                        }
+                    if ui.button("Credits for this project").on_hover_text("List the factory sounds this project uses and the credit each needs.").clicked()
+                        && let Some(library) = &library
+                    {
+                        self.factory.credits_text = Some(project_credits(&self.project, library));
                     }
                     if let Some(text) = &self.factory.credits_text
                         && ui.button("Copy").clicked()
