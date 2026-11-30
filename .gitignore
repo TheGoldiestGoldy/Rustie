@@ -30,6 +30,7 @@ core.*
 *.rpp
 *.project.json
 *.slate.json
+!crates/daw-core/tests/fixtures/projects/*.slate.json
 samples/
 recordings/
 renders/
