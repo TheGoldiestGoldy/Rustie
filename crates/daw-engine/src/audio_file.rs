@@ -131,7 +131,7 @@ pub fn decode_to_source(
     let frames = if input_sample_rate == project_sample_rate {
         frames
     } else {
-        resample_linear(&frames, input_sample_rate, project_sample_rate)?
+        resample_band_limited(&frames, input_sample_rate, project_sample_rate)?
     };
     Ok(Source::Samples {
         frames: frames.into(),
@@ -139,6 +139,60 @@ pub fn decode_to_source(
     })
 }
 
+/// Band-limited (FFT, rubato) sample-rate conversion for imported files.
+/// Runs on the loader thread. Output length is `ceil(len * out / in)` and
+/// the filter delay is removed, so clip timing is unchanged.
+pub fn resample_band_limited(
+    input: &[StereoFrame],
+    input_rate: u32,
+    output_rate: u32,
+) -> Result<Vec<StereoFrame>, AudioLoadError> {
+    use rubato::Resampler;
+    if input_rate == 0 || output_rate == 0 {
+        return Err(AudioLoadError::InvalidSampleRate);
+    }
+    if input.is_empty() || input_rate == output_rate {
+        return Ok(input.to_vec());
+    }
+    let frames = (input.len() as u128 * u128::from(output_rate)).div_ceil(u128::from(input_rate));
+    let frames = usize::try_from(frames).map_err(|_| AudioLoadError::TooLong)?;
+    if frames > MAX_FRAMES {
+        return Err(AudioLoadError::TooLong);
+    }
+    let mut resampler =
+        rubato::FftFixedInOut::<f32>::new(input_rate as usize, output_rate as usize, 4096, 2)
+            .map_err(|_| AudioLoadError::InvalidSampleRate)?;
+    let chunk_in = resampler.input_frames_next();
+    let chunk_out = resampler.output_frames_next();
+    let delay = resampler.output_delay();
+    let mut wave_in = vec![vec![0.0_f32; chunk_in]; 2];
+    let mut wave_out = vec![vec![0.0_f32; chunk_out]; 2];
+    let mut output = Vec::with_capacity(frames + chunk_out);
+    let mut position = 0;
+    // Keep feeding (zeros after the end) until the delayed tail is out.
+    while output.len() < frames + delay {
+        for index in 0..chunk_in {
+            let frame = input.get(position + index).copied().unwrap_or_default();
+            wave_in[0][index] = frame.left;
+            wave_in[1][index] = frame.right;
+        }
+        position += chunk_in;
+        resampler
+            .process_into_buffer(&wave_in, &mut wave_out, None)
+            .map_err(|error| AudioLoadError::Decode(format!("resample: {error}")))?;
+        output.extend(
+            wave_out[0]
+                .iter()
+                .zip(&wave_out[1])
+                .map(|(&left, &right)| StereoFrame { left, right }),
+        );
+    }
+    output.drain(..delay);
+    output.truncate(frames);
+    Ok(output)
+}
+
+#[cfg(test)]
 fn resample_linear(
     input: &[StereoFrame],
     input_rate: u32,
@@ -173,6 +227,90 @@ fn resample_linear(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// THD+N of a 1 kHz sine after conversion, in dB: residual after
+    /// removing the best-fit 1 kHz sine, relative to that sine. Edges skipped.
+    fn thd_n_db(output: &[StereoFrame], rate: u32) -> f64 {
+        // A whole number of periods keeps the sin/cos projection exact.
+        let period = (f64::from(rate) / 1000.0) as usize;
+        let len = (output.len() - 8192) / period * period;
+        let body = &output[4096..4096 + len];
+        let w = 2.0 * std::f64::consts::PI * 1000.0 / f64::from(rate);
+        let (mut a, mut b) = (0.0, 0.0);
+        for (n, frame) in body.iter().enumerate() {
+            let t = (n + 4096) as f64 * w;
+            a += f64::from(frame.left) * t.sin();
+            b += f64::from(frame.left) * t.cos();
+        }
+        a *= 2.0 / body.len() as f64;
+        b *= 2.0 / body.len() as f64;
+        let (mut signal, mut residual) = (0.0, 0.0);
+        for (n, frame) in body.iter().enumerate() {
+            let t = (n + 4096) as f64 * w;
+            let fit = a * t.sin() + b * t.cos();
+            signal += fit * fit;
+            residual += (f64::from(frame.left) - fit).powi(2);
+        }
+        10.0 * (residual / signal).log10()
+    }
+
+    /// `cargo test -p daw-engine --release --lib resample_speed -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn resample_speed() {
+        let input = vec![
+            StereoFrame {
+                left: 0.1,
+                right: -0.1
+            };
+            44_100 * 600
+        ];
+        let t = std::time::Instant::now();
+        resample_band_limited(&input, 44_100, 48_000).unwrap();
+        let band = t.elapsed();
+        let t = std::time::Instant::now();
+        resample_linear(&input, 44_100, 48_000).unwrap();
+        println!(
+            "10 min stereo 44.1->48 kHz: band-limited {band:?}, linear {:?}",
+            t.elapsed()
+        );
+    }
+
+    #[test]
+    fn band_limited_resampler_is_clean_and_keeps_length_and_timing() {
+        let input: Vec<StereoFrame> = (0..44_100 * 2)
+            .map(|n| {
+                let v =
+                    (2.0 * std::f64::consts::PI * 1000.0 * n as f64 / 44_100.0).sin() as f32 * 0.5;
+                StereoFrame { left: v, right: -v }
+            })
+            .collect();
+        let sinc = resample_band_limited(&input, 44_100, 48_000).unwrap();
+        let linear = resample_linear(&input, 44_100, 48_000).unwrap();
+        assert_eq!(sinc.len(), linear.len());
+        assert_eq!(sinc.len(), 96_000);
+        let sinc_db = thd_n_db(&sinc, 48_000);
+        let linear_db = thd_n_db(&linear, 48_000);
+        println!(
+            "THD+N 1 kHz 44.1->48 kHz: band-limited {sinc_db:.1} dB, linear {linear_db:.1} dB"
+        );
+        assert!(sinc_db < -90.0, "band-limited THD+N {sinc_db:.1} dB");
+        assert!(linear_db > sinc_db + 20.0);
+        // No delay: the first peak sits where the ideal sine has it.
+        let w = 2.0 * std::f64::consts::PI * 1000.0 / 48_000.0;
+        for n in [1000_usize, 50_000] {
+            let ideal = ((n as f64 * w).sin() * 0.5) as f32;
+            assert!(
+                (sinc[n].left - ideal).abs() < 1e-3,
+                "sample {n}: {} vs {ideal}",
+                sinc[n].left
+            );
+            assert!(
+                (sinc[n].right + ideal).abs() < 1e-3,
+                "channels stay separate"
+            );
+        }
+    }
 
     #[test]
     fn linear_resampler_keeps_endpoints_and_channel_separation() {

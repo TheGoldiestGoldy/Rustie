@@ -132,6 +132,9 @@ pub struct Studio {
     last_autosave: Instant,
     autosave_job: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
     media: HashMap<PathBuf, PreparedAudio>,
+    /// Decoded media at the previous sample rate, kept so switching back
+    /// (44.1 <-> 48 kHz) does not decode and resample everything again.
+    media_other_rate: Option<(u32, HashMap<PathBuf, PreparedAudio>)>,
     driver: Option<AudioDriver>,
     parked_driver: Option<ParkedDriver>,
     master_meter: EgMeter,
@@ -546,6 +549,7 @@ impl Studio {
             autosave_job: None,
             project,
             media: HashMap::new(),
+            media_other_rate: None,
             driver: None,
             parked_driver: None,
             master_meter: EgMeter::default(),
@@ -1434,8 +1438,7 @@ impl Studio {
         if self.backend == Backend::PulseAudio && self.recorder.is_none() {
             let rate = self.play_sample_rate();
             if rate != self.sample_rate {
-                self.sample_rate = rate;
-                self.media.clear();
+                self.switch_sample_rate(rate);
             }
         }
         self.watchdog_last_callbacks = 0;
@@ -1865,6 +1868,7 @@ impl Studio {
         self.live_plugin_runtimes.clear();
         self.live_clap_controls.clear();
         self.media = media;
+        self.media_other_rate = None;
         self.session_active.clear();
         self.session_meters.clear();
         self.piano_selected = None;

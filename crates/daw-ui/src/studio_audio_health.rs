@@ -108,6 +108,21 @@ impl Studio {
             buffer_latency_ms(frames, self.sample_rate));
     }
 
+    /// Follow the sound server to a new rate. Media decoded at the old rate
+    /// is kept (one previous rate only) and reused if the rate comes back.
+    fn switch_sample_rate(&mut self, rate: u32) {
+        if rate == self.sample_rate {
+            return;
+        }
+        let old = std::mem::replace(&mut self.sample_rate, rate);
+        let current = std::mem::take(&mut self.media);
+        self.media = match self.media_other_rate.take() {
+            Some((cached, media)) if cached == rate => media,
+            _ => HashMap::new(),
+        };
+        self.media_other_rate = Some((old, current));
+    }
+
     /// Audio-device controls in the devices panel.
     fn audio_output_controls(&mut self, ui: &mut egui::Ui) {
         ui.label(egui::RichText::new("AUDIO OUTPUT").size(11.0).color(STUDIO_DIM));
@@ -305,6 +320,21 @@ mod audio_health_tests {
         assert!(studio.audio_health.lost_device.is_none());
         assert!(studio.error.is_none());
         assert!(studio.status.contains("is back"));
+    }
+
+    #[test]
+    fn switching_back_to_a_previous_rate_reuses_its_decoded_media() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        let path = PathBuf::from("/take.wav");
+        let prepared = |len: usize| PreparedAudio { samples: vec![StereoFrame::default(); len].into(), peaks: Vec::new() };
+        studio.media.insert(path.clone(), prepared(48));
+        studio.switch_sample_rate(44_100);
+        assert!(studio.media.is_empty(), "44.1 kHz media is decoded fresh");
+        studio.media.insert(path.clone(), prepared(44));
+        studio.switch_sample_rate(48_000);
+        assert_eq!(studio.media[&path].samples.len(), 48, "48 kHz media came back without decoding");
+        studio.switch_sample_rate(44_100);
+        assert_eq!(studio.media[&path].samples.len(), 44);
     }
 
     #[test]

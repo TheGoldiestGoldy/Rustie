@@ -249,8 +249,7 @@ impl Studio {
         if self.backend == Backend::PulseAudio {
             let rate = self.play_sample_rate();
             if rate != self.sample_rate {
-                self.sample_rate = rate;
-                self.media.clear();
+                self.switch_sample_rate(rate);
             }
         }
         let compiled = self.compiled_graph();
