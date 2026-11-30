@@ -1,6 +1,6 @@
 # Factory sound library: acquisition report
 
-Status on 2026-11-30. Every number below was measured; anything not measured yet says so.
+Status on 2026-11-30 (starter packs, then expansion packs below). Every number below was measured; anything not measured yet says so.
 Packs were downloaded and built on the maintainer's Linux PC (16 cores, 31 GB RAM) with
 `tools/content/rusty_content.py`; instrument figures come from `rusty-sfz-check` on the same PC.
 
@@ -46,6 +46,39 @@ track plays channel 1, so those layers are not loaded; the device panel says so.
 
 The drum rows were measured with the later test phrase that also plays every mapped key once
 (the Salamander drum files map keys outside the piano phrase).
+
+## Expansion packs (added 2026-11-30)
+
+| Pack | Licence | Zones | SFZ instruments | Installed size |
+|---|---|---:|---:|---:|
+| VCSL (sfz branch) | CC0 1.0 | 4,256 | 179 ² | 6,156 MB |
+| VSCO 2 CE (SFZ branch) | CC0 1.0 | 3,174 | 75 | 3,181 MB |
+| Karoryfer Fashionbass | CC0 1.0 | 426 | 4 | 345 MB |
+| Karoryfer Growlybass | CC0 1.0 | 380 | 7 | 191 MB |
+| Karoryfer Swagbass | CC0 1.0 | 341 | 5 | 174 MB |
+| Ganjo (itsclipping) | CC0 1.0 | 61 | 1 | 25 MB |
+
+² VCSL's sfz branch also has four Psaltery mappings whose audio is not in the repository;
+they are listed under `skipped_instruments` and not offered.
+
+With these, the library holds 11,873 files (11,103 unique), 15.5 GB, 16 kits and 284
+playable SFZ instruments. Unique files by licence: CC0 9,418 · CC BY 4.0 508 · CC BY 3.0 641
+· CC BY-SA 3.0 536.
+
+`rusty-sfz-check` over every expansion instrument on the same PC:
+
+| Pack | Instruments checked | Silent | Missing samples | Largest instrument | Slowest load | Slowest render | Most voices | Ignored opcodes |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| VCSL | 179 | 0 | 0 | 893 MB | 490 ms | 99× realtime | 67 | none |
+| VSCO 2 CE | 75 | 0 | 0 | 169 MB | 228 ms | 130× | 49 | none |
+| Fashionbass | 4 | 0 | 0 | 172 MB | 100 ms | 429× | 15 | none |
+| Growlybass | 7 | 0 | 0 | 126 MB | 89 ms | 145× | 45 | none |
+| Swagbass | 5 | 0 | 0 | 98 MB | 63 ms | 340× | 20 | none |
+| Ganjo | 1 | 0 | 0 | 11 MB | 7 ms | 865× | 5 | none |
+
+The "unison" and "excessive" bass mappings stack several round robins at once and peak
+above full scale (up to 3.5× on Growlybass Excessive) at the default 0.7 gain; turn GAIN down
+on the device for those.
 
 ## Real-time safety
 
