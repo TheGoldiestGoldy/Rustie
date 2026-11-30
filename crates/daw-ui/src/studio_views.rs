@@ -1024,10 +1024,11 @@ impl Studio {
                         if ui.put(rect, |ui: &mut egui::Ui| eg_key(ui, ("arm", key_track),
                             Vec2::splat(22.0), "●", armed,
                             if armed { EgKeyStyle::Record } else { EgKeyStyle::Toggle }))
-                            .help("ARM", if armed {
-                                "Armed: REC records into this track. Click to disarm."
-                            } else {
-                                "Arm this track so REC records into it."
+                            .help("ARM", match (armed, track.kind) {
+                                (true, TrackKind::Audio) => "Armed: you hear this input, and REC records it. Click to disarm.",
+                                (false, TrackKind::Audio) => "Arm to hear this track's input through its channel and record it with REC.",
+                                (true, _) => "Armed: REC records into this track. Click to disarm.",
+                                (false, _) => "Arm this track so REC records into it.",
                             }).clicked() {
                             arm_toggle = Some(track.id);
                         }

@@ -11,5 +11,8 @@
 - Full production automation, warp/time stretch, comprehensive routing/PDC, broad interchange and long-session recovery need further work. Reserved parser/client crates do not imply completed `.als` support.
 - Autonatural is a separate offline research workflow. Its synthetic evidence does not establish natural-sounding vocals; its experimental CLAP latency is unsuitable for live vocal monitoring at the reported 400 ms setting.
 - Distribution notices and contributor-rights confirmation remain open. This source publication does not declare Beta 1 shippable.
+- Monitoring (30 Nov 2026): an armed track's input reaches the output through a 16,384-frame ring with no clock-drift correction. If the input and output clocks drift, monitoring latency can grow until the ring trims it back (at most about 8,192 frames). Hardware round-trip monitoring latency has not been measured. A laptop mic with laptop speakers can feed back; use headphones.
+- Library drops onto the CHANNEL tab append the device to the end of the chain; dropping between two cards at a chosen position is not implemented yet. One live plug-in insert per track until multi-insert hosting lands.
+- Adding a track from the Mixer tab can leave the Arrangement scrolled sideways so the track headers are off screen (seen on `main` too, 30 Nov 2026; not yet fixed).
 
 [Release decision](BETA1_RELEASE_DECISION.md) · [Current follow-ups](PROJECT_STATUS.md) · [Verification](VERIFICATION.md)
