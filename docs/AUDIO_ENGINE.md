@@ -36,6 +36,12 @@ UI / control thread
 - Atomic callback count, rendered/project frames, command overflows, generated peak, block peak, *predicted callback-to-output delay*.
 - Linux real-time scheduling negotiation outside the callback, using existing scheduling permissions/RTKit fallback.
 
+## Live edits (maturity 1, first stage)
+
+While the Arrangement plays, an edit no longer stops the transport. The UI compiles a new graph and sends it with `Controller::replace_graph_live(graph, revision)`. The callback adopts it without stopping, crossfades from the old graph over `LIVE_SWAP_FADE_FRAMES` (256 frames, about 5 ms), keeps play state, position, loop and queued commands (same epoch, node ids keep their meaning), drops queued arrangement events, and rebases the arrangement clock at the swap frame (`EngineTelemetry::live_swap_frame`, revision published as the arrangement seek revision). The UI then reschedules MIDI from that frame, chasing held notes and automation. The old graph returns through the `retired` ring after the fade. No allocation on the audio thread (`rt_no_alloc.rs`).
+
+Not yet incremental: all nodes are rebuilt, so instrument voices and effect tails restart at the swap, and live plug-in workers are respawned. Session playback, recording, and backend changes keep the full restart (`Studio::restart_stream`).
+
 ## Non-RT / unsafe operations
 
 Do **not** perform these inside the audio callback: memory allocation, I/O, lock acquisition, printing/logging, D-Bus, graph recompilation, large sort, file decode, sample resampling, plugin discovery, or UI work. Graphs/media and delay buffers must be prepared before starting the stream. Check `tests/rt_no_alloc.rs` whenever modifying the render path.

@@ -1,5 +1,10 @@
 # Changelog
 
+## 30 November 2026: Edits no longer stop playback (maturity 1, first stage)
+
+- While the Arrangement plays, adding or moving clips, adding tracks, adding or removing effects, undo and redo no longer stop and restart playback. The sound crossfades to the edited version in about 5 ms and the playhead keeps going.
+- Held notes are struck again from the edit point, and effect tails restart; live plug-ins still restart on each edit. Session playback and recording keep the old behaviour for now.
+
 ## 29 November 2026: Velocity editor, controller lanes and MIDI files
 
 - New VELOCITY lane under the piano roll, with a resizable height. Drag a stem to set one note, or drag through the stems with DRAW on to paint. Shift-drag draws a ramp, and Alt-drag on a note in the grid sets its velocity with a VEL readout. Notes in a chord spread apart so each stem can be grabbed.
