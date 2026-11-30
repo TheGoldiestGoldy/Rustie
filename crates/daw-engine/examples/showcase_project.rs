@@ -7,12 +7,12 @@
 //!     cargo run -p daw-engine --example showcase_project -- showcase.slate.json
 
 use daw_core::drum_rack::{DRUM_RACK_BANK, DrumRackState, SampleRef};
-use daw_core::instruments::{
-    BuiltinInstrument, EPN1_BANK, FM1_BANK, PNO1_BANK, SYN1_BANK,
-};
+use daw_core::groove::GrooveSettings;
+use daw_core::instruments::{BuiltinInstrument, EPN1_BANK, FM1_BANK, PNO1_BANK, SYN1_BANK};
 use daw_core::model::{
     ArrangementLoop, AutomationLane, AutomationPoint, AutomationTarget, BuiltinEffect,
-    BuiltinEffectKind, Clip, ClipKind, MidiClip, MidiNote, Project, Track, TrackKind,
+    BuiltinEffectKind, Clip, ClipKind, MidiClip, MidiNote, Project, SidechainConfig, Track,
+    TrackKind,
 };
 use daw_core::time::{MusicalTime, PPQ, Tempo, TimeSignature};
 
@@ -43,6 +43,7 @@ fn midi_clip(id: u64, start_bar: f64, bars: f64, notes: &[Note]) -> Clip {
                 .collect(),
         }),
         scale_override: None,
+        groove: None,
     }
 }
 
@@ -229,10 +230,14 @@ fn main() {
         numerator: 4,
         denominator: 4,
     };
+    project.groove = GrooveSettings {
+        swing_percent: 56.0,
+        ..Default::default()
+    };
     project.arrangement_loop = Some(ArrangementLoop {
         start: t(4.0 * BAR),
         end: t(12.0 * BAR),
-        enabled: false,
+        enabled: true,
     });
 
     let mut next = 100_u64;
@@ -243,7 +248,7 @@ fn main() {
 
     let mut drum = Track::new(1, "Drums", TrackKind::Midi);
     drum.instrument = Some(drum_rack("Boom Kit"));
-    drum.volume = 0.82;
+    drum.volume = 0.5;
     drum.clips = vec![
         midi_clip(id(), 0.0, 4.0, &drums(false, 4)),
         midi_clip(id(), 4.0, 8.0, &drums(true, 8)),
@@ -259,7 +264,7 @@ fn main() {
 
     let mut bass_track = Track::new(2, "Bass", TrackKind::Midi);
     bass_track.instrument = Some(native(SYN1_BANK, "Analog Bass"));
-    bass_track.volume = 0.62;
+    bass_track.volume = 0.4;
     bass_track.clips = vec![
         midi_clip(id(), 4.0, 8.0, &bass(8)),
         midi_clip(id(), 12.0, 4.0, &bass(4)),
@@ -270,7 +275,7 @@ fn main() {
 
     let mut keys_track = Track::new(3, "Keys", TrackKind::Midi);
     keys_track.instrument = Some(native(EPN1_BANK, "Mellow"));
-    keys_track.volume = 0.56;
+    keys_track.volume = 0.36;
     keys_track.pan = -0.18;
     keys_track.clips = vec![
         midi_clip(id(), 0.0, 8.0, &keys(8)),
@@ -282,19 +287,38 @@ fn main() {
 
     let mut pad_track = Track::new(4, "Pad", TrackKind::Midi);
     pad_track.instrument = Some(native(SYN1_BANK, "Very Soft Pad"));
-    pad_track.volume = 0.4;
+    pad_track.volume = 0.26;
     pad_track.clips = vec![
         midi_clip(id(), 0.0, 8.0, &pad(8)),
         midi_clip(id(), 12.0, 4.0, &pad(4)),
     ];
+    // The pad ducks under the kick: COMP keyed from the Drums track.
+    let mut duck = BuiltinEffect::new(BuiltinEffectKind::Compressor);
+    duck.threshold_db = -30.0;
+    duck.ratio = 6.0;
+    duck.attack_ms = 2.0;
+    duck.release_ms = 180.0;
+    duck.sidechain = Some(SidechainConfig {
+        source_track: 1,
+        hpf_hz: 0.0,
+        listen: false,
+        key_gain_db: 0.0,
+    });
+    pad_track.effects = vec![duck];
     pad_track.automation = vec![lane(
         AutomationTarget::Volume,
-        &[(0.0, 0.05), (4.0, 0.45), (8.0, 0.3), (12.0, 0.2), (16.0, 0.5)],
+        &[
+            (0.0, 0.05),
+            (4.0, 0.45),
+            (8.0, 0.3),
+            (12.0, 0.2),
+            (16.0, 0.5),
+        ],
     )];
 
     let mut bells_track = Track::new(5, "Bells", TrackKind::Midi);
     bells_track.instrument = Some(native(FM1_BANK, "Soft Chimes"));
-    bells_track.volume = 0.42;
+    bells_track.volume = 0.28;
     bells_track.clips = vec![midi_clip(id(), 8.0, 8.0, &bells(8))];
     let mut space = BuiltinEffect::new(BuiltinEffectKind::GuitarReverb);
     space.wet = 0.36;
@@ -302,12 +326,18 @@ fn main() {
     bells_track.effects = vec![space];
     bells_track.automation = vec![lane(
         AutomationTarget::Pan,
-        &[(8.0, -0.6), (10.0, 0.6), (12.0, -0.6), (14.0, 0.6), (16.0, 0.0)],
+        &[
+            (8.0, -0.6),
+            (10.0, 0.6),
+            (12.0, -0.6),
+            (14.0, 0.6),
+            (16.0, 0.0),
+        ],
     )];
 
     let mut piano_track = Track::new(6, "Piano", TrackKind::Midi);
     piano_track.instrument = Some(native(PNO1_BANK, "Concert Piano"));
-    piano_track.volume = 0.38;
+    piano_track.volume = 0.26;
     piano_track.pan = 0.22;
     piano_track.clips = vec![midi_clip(id(), 4.0, 12.0, &piano(12))];
 
