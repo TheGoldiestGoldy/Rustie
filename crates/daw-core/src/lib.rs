@@ -8,6 +8,7 @@ pub mod drum_rack;
 pub mod groove;
 pub mod instruments;
 pub mod midi_file;
+pub mod migrate;
 pub mod model;
 pub mod plugin_state;
 pub mod sampler;
@@ -34,6 +35,7 @@ pub use instruments::{
     resolve_preset,
 };
 pub use midi_file::{ExportMidiTrack, ImportedMidi, ImportedMidiTrack, export_midi, import_midi};
+pub use migrate::{CURRENT_SCHEMA_VERSION, LoadedProject, load_project_bytes, project_to_json};
 pub use model::{
     ArrangementLoop, AudioClip, AutomationLane, AutomationPoint, AutomationTarget, BuiltinEffect,
     BuiltinEffectKind, ClapLiveInsert, Clip, ClipKind, MidiClip, MidiNote, Project,
