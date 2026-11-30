@@ -212,6 +212,30 @@ mod durability_tests {
     }
 
     #[test]
+    fn the_recover_window_lists_autosaves_and_opens_the_chosen_one() {
+        let dir = temp_dir("recover");
+        let mut source = Studio::with_sample_rate(48_000);
+        source.project.name = "Recovered song".into();
+        let bytes = daw_core::project_to_json(&source.project, false).unwrap();
+        let newest = write_autosave(&dir, &bytes, unix_now()).unwrap();
+        write_autosave(&dir, &bytes, unix_now() - 600).unwrap();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.recover_list = Some(list_autosaves(&dir, Path::new("")));
+        let ctx = eg_test_context();
+        let mut labels = Vec::new();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| studio.recover_window(ctx));
+        for entry in studio.recover_list.as_ref().unwrap() {
+            labels.push(age_label(entry.written, unix_now()));
+        }
+        assert_eq!(labels, vec!["just now".to_string(), "10 min ago".to_string()]);
+        studio.recover_from(newest);
+        assert_eq!(studio.project.name, "Recovered song");
+        assert!(studio.project_path.is_none(), "recovery never overwrites the autosave");
+        assert!(studio.dirty);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn saving_a_large_project_blocks_the_ui_thread_for_under_20_ms() {
         let dir = temp_dir("save");
         let path = dir.join("large.slate.json");

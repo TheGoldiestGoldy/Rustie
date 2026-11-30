@@ -1,5 +1,12 @@
 # Changelog
 
+## 30 November 2026: Safer saves and faster undo (maturity 5)
+
+- Project files now carry a format version. Every older project opens through a migration step, and a project saved by a newer Rusty opens read-only with a message instead of losing data; Save won't overwrite it (Save As makes a copy).
+- Save and autosave write on a background thread, so the window no longer pauses while a big project saves. Autosaves are compact and the last 5 are kept; File → Recover this project's autosave… lists them with their age.
+- Undo history shares unchanged tracks between steps: on an 80-track test project 64 undo steps use about 1 MB instead of 92 MB, an undo takes about 0.2 ms instead of 1.3 ms, and idle frames do no history work. The history is limited by memory (256 MB) instead of 64 steps.
+- Old projects load unchanged.
+
 ## 29 November 2026: Velocity editor, controller lanes and MIDI files
 
 - New VELOCITY lane under the piano roll, with a resizable height. Drag a stem to set one note, or drag through the stems with DRAW on to paint. Shift-drag draws a ramp, and Alt-drag on a note in the grid sets its velocity with a VEL readout. Notes in a chord spread apart so each stem can be grabbed.
