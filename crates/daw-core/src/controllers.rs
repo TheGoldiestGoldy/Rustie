@@ -246,10 +246,28 @@ impl ControllerLane {
         }
     }
 
+    /// Every point moved by `delta` ticks, nothing cropped. A non-destructive
+    /// left trim uses this: points before tick 0 or past the clip end are
+    /// kept (hidden) so extending the clip again brings them back.
+    pub fn shifted(&self, delta: i64) -> Self {
+        Self {
+            target: self.target,
+            points: self
+                .points
+                .iter()
+                .map(|p| ControllerPoint {
+                    time: MusicalTime::from_ticks(p.time.ticks().saturating_add(delta)),
+                    ..*p
+                })
+                .collect(),
+        }
+    }
+
     /// The part of this lane between clip ticks `from` and `to` (`None` =
     /// open end), moved so `from` becomes tick 0. Edge values are kept by
-    /// adding a point where the curve is cut. A negative `from` (a clip
-    /// extended to the left) only shifts the points later.
+    /// adding a point where the curve is cut, also when the cut removes
+    /// points before tick 0. A negative `from` (a clip extended to the left)
+    /// shifts the remaining points later.
     pub fn crop(&self, from: i64, to: Option<i64>) -> Self {
         let mut lane = Self {
             target: self.target,
@@ -266,7 +284,7 @@ impl ControllerLane {
         }
         let inside = |tick: i64| tick >= from_cut && to.is_none_or(|end| tick <= end);
         let rebase = |tick: i64| MusicalTime::from_ticks(tick - from);
-        if from > 0
+        if self.points.iter().any(|p| p.time.ticks() < from_cut)
             && !self.points.iter().any(|p| p.time.ticks() == from_cut)
             && let Some(value) = self.value_at(from_cut)
         {
@@ -374,7 +392,9 @@ pub fn clip_controller_events(
 ) -> Vec<ControllerEvent> {
     let mut out = Vec::new();
     for lane in lanes {
-        let events = lane.densify(len);
+        // Points hidden by a trim (before tick 0 or past the end) never play;
+        // the value the curve has at tick 0 does.
+        let events = lane.crop(0, Some(len)).densify(len);
         let Some(last) = events.last().copied() else {
             continue;
         };
@@ -460,6 +480,48 @@ mod crop_tests {
         let right = full.crop(600, None);
         assert_eq!(left.points.last().unwrap().value, right.points[0].value);
         assert_eq!(right.points[0].time.ticks(), 0);
+    }
+
+    #[test]
+    fn shifted_moves_every_point_without_cropping() {
+        let lane = lane(&[(0, 0.3), (100, 0.7)]);
+        let moved = lane.shifted(-200);
+        assert_eq!(ticks(&moved), vec![(-200, 0.3), (-100, 0.7)]);
+        assert_eq!(moved.shifted(200), lane);
+    }
+
+    #[test]
+    fn hidden_points_are_windowed_out_of_playback() {
+        let lane = ControllerLane {
+            target: ControllerTarget::Cc(CC_MOD_WHEEL),
+            points: vec![
+                ControllerPoint {
+                    time: MusicalTime::from_ticks(-240),
+                    value: 0.2,
+                    step: false,
+                },
+                ControllerPoint {
+                    time: MusicalTime::from_ticks(240),
+                    value: 0.8,
+                    step: false,
+                },
+                ControllerPoint {
+                    time: MusicalTime::from_ticks(960),
+                    value: 0.0,
+                    step: false,
+                },
+            ],
+        };
+        let at_zero = lane.value_at(0).unwrap();
+        assert!((at_zero - 0.5).abs() < 1.0e-6, "interpolated across tick 0");
+        let events = clip_controller_events(&[lane], 480, false);
+        let first = events.first().unwrap();
+        assert_eq!(first.tick, 0);
+        assert_eq!(first.raw, ControllerTarget::Cc(CC_MOD_WHEEL).to_raw(at_zero));
+        assert!(events.iter().all(|e| (0..480).contains(&e.tick)));
+        // The ramp toward the hidden point at 960 is cut at the clip end.
+        let last = events.last().unwrap();
+        assert!(last.raw >= ControllerTarget::Cc(CC_MOD_WHEEL).to_raw(0.5));
     }
 
     #[test]
