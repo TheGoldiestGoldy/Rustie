@@ -14,21 +14,28 @@
 ## Shell layout
 
 ```text
-┌──────────────────────────── Top: menu, transport, BPM, time, CPU/output ──────────────────────┐
-│ Left browser      │ Main editor: Arrangement  OR  Session grid                            │
-│ [Search]          │ track controls | ruler/clip slots | scrollbar/zoom                   │
-│ All/Instruments   │ ──────────────────────────────────────────────────────────────────    │
-│ FX/Plugins        │                                                                      │
-│ Samples/Places    │                                                                      │
-│                  ├──────────────────────────────────────────────────────────────────────┤
-│                  │ Bottom details: [Clip] [Devices] [Mixer?]                            │
-│                  │ scale, MIDI editor / waveform or device chain                         │
-└──────────────────┴──────────────────────────────────────────────────────────────────────┘
+┌──── Top: File Edit View Plug-ins · transport, BPM, time, output ──────────────────────────────┐
+│ Main editor: Arrangement  OR  Session grid                            │ Library (right)    │
+│ track header (name · input ▾ · ● · M · S) | ruler/clip slots | zoom   │ [Search]           │
+│ ──────────────────────────────────────────────────────────────────    │ All/Instruments    │
+│                                                                      │ FX/Plug-ins        │
+├──────────────────────────────────────────────────────────────────────┤ Samples/Places     │
+│ Bottom: [PIANO ROLL / CLIP] [CHANNEL] [MIXER]                         │                    │
+│ CHANNEL: input or instrument → effects → plug-in, only what is there  │                    │
+└──────────────────────────────────────────────────────────────────────┴────────────────────┘
 ```
+
+**Workflow rules (2026-11-30, owner requirements):**
+
+- Monitoring is never a question. An armed audio track is heard through its own channel (effects, fader, pan, group) as soon as it is armed, stopped or playing. There is no monitoring checkbox or prompt. Several audio tracks can be armed at once.
+- Every audio track has a small input drop-down on the track itself (Arrangement header, Mixer strip, Session header, empty-track panel) listing each physical input and its channels, plus Auto. A missing saved input shows in red.
+- The Library on the right is where devices come from: click to add to the selected track, or drag onto a track, lane, mixer strip or the CHANNEL tab. This covers built-in effects and instruments, native devices, SoundFonts, samples and CLAP/VST3 plug-ins (a class picker appears only when several classes fit).
+- The bottom CHANNEL tab shows only what is on the selected track, in signal order. An empty chain shows one line: "Drop an effect or instrument from the Library". There is no row of add buttons.
+- Plug-in tools live in the top-bar **Plug-ins** menu: Rescan, Insert plug-in on selected track, Render selected clip through a plug-in, Plug-in folders and scan report. Audio / MIDI devices is in the View menu (F3 still works).
 
 The dock panels must be resizable, remember user intent when closed/reopened and never obscure essential transport controls.
 
-## Left browser: acceptance
+## Library (right side): acceptance
 
 - Sections: All, Instruments, Effects, Plugins, Samples, Places (optionally Packs/Presets later).
 - Search globally and within section. Display count, file type and installed/disabled state.

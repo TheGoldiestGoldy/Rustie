@@ -18,14 +18,14 @@ On the initial Linux test workstation, **ALSA · Low latency** is now the prefer
 
 ## Audio files
 
-Use **＋ Import audio**, choose an indexed sample in the left browser, or drop a WAV/FLAC/MP3/OGG file onto the window. Imports create audio tracks with blue waveform previews. Track headers integrated into the arrangement support live volume, pan, mute, solo and deletion through the track context menu. Clips can be moved on a snap grid. Click a clip to inspect it, or click empty timeline space to seek.
+Use **＋ Import audio**, choose an indexed sample in the Library on the right, or drop a WAV/FLAC/MP3/OGG file onto the window. Imports create audio tracks with blue waveform previews. Track headers integrated into the arrangement support live volume, pan, mute, solo and deletion through the track context menu. Clips can be moved on a snap grid. Click a clip to inspect it, or click empty timeline space to seek.
 
 Files are decoded off the audio callback to in-memory stereo buffers. This is not streaming and can consume substantial RAM on long recordings. Sample-rate conversion is currently basic linear resampling.
 
 ## Recording a microphone
 
-1. Select an Audio track. Open its input controls and choose the PulseAudio interface and physical input. On the AIR 192|6, **Input 1 (Mono)** and **Input 2 (Mono)** record one channel at its incoming level. **Stereo 1–2** preserves the pair.
-2. Close Devices and speak into the mic. The selected track’s input meter shows signal before recording. Check the interface gain if the input is ready and the meter stays low. Enable software monitoring separately if you want to hear the live mic through Rusty.
+1. On the Audio track, open the small input drop-down (it reads **AUTO** on a new track) and pick the interface and input, for example `AIR 192|6 · In 1`. The same drop-down is on the Mixer strip, the Session header and the empty-track panel. On the AIR 192|6, **Input 1 (Mono)** and **Input 2 (Mono)** record one channel at its incoming level. **Stereo 1–2** preserves the pair.
+2. Press ● in the track header to arm it. You hear the input through the track's own effects, fader and pan straight away, with the song stopped or playing; there is no monitoring setting. Arm several audio tracks to hear several inputs. The input meter shows signal before recording; check the interface gain if it stays low. Use headphones when the mic is near the speakers.
 3. Press **REC**. Follow the elapsed capture time and growing waveform on the recording track. **Stop** or **Pause** finalizes the WAV and places it in Arrangement.
 4. To check the take by itself, solo the track, center its pan, return to the clip, and press **Play**. A mono take plays in both channels at centered pan. Save the project, and use **File → Export Arrangement to WAV** for a stereo mixdown.
 
