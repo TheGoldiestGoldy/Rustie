@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! cargo run --release -p daw-engine --example stress -- <scenario> [options]
-//!   scenarios: beat big churn session automation profile all
+//!   scenarios: beat big churn session automation big-automation profile all
 //!   --seconds N        audio length (default: 300 beat/big/churn/automation, 120 session)
 //!   --threads 0,1,3    render worker counts to run (default: RUSTIE_RENDER_THREADS
 //!                      or the app's default for this machine)
@@ -23,7 +23,8 @@
 //!   with an untouched copy; counts blocks whose output differs from it by
 //!   more than -40 dBFS outside the 256-frame swap fades.
 //! - `session`: 48 Session tracks whose clips all relaunch on every 1/16.
-//! - `automation`: `beat` with 16 gain/pan automation lanes ramping all the time.
+//! - `automation`: `beat` with 16 gain automation lanes ramping all the time.
+//! - `big-automation`: `big` with 64 gain automation lanes.
 //! - `profile`: only the per-node CPU table of `big`.
 //!
 //! No audio device is touched. Callback times on a shared or virtualised
@@ -456,7 +457,15 @@ fn parse() -> (Vec<String>, Options) {
             "--no-seq-swaps" => options.seq_swaps = false,
             "--no-live-midi" => options.live_midi = false,
             "all" => scenarios.extend(
-                ["beat", "big", "churn", "session", "automation", "profile"].map(String::from),
+                [
+                    "beat",
+                    "big",
+                    "churn",
+                    "session",
+                    "automation",
+                    "big-automation",
+                ]
+                .map(String::from),
             ),
             other => scenarios.push(other.to_string()),
         }
@@ -489,6 +498,7 @@ fn main() {
                 "beat" => steady(16, 0, threads, seconds, &assets),
                 "big" => steady(128, 0, threads, seconds, &assets),
                 "automation" => steady(16, 16, threads, seconds, &assets),
+                "big-automation" => steady(128, 64, threads, seconds, &assets),
                 "churn" => churn(threads, seconds, &options, &assets),
                 "session" => session(threads, seconds, &assets),
                 other => {
