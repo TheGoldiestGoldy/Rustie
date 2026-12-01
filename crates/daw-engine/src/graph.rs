@@ -869,12 +869,29 @@ impl DelayLine {
     }
 
     /// Continue exactly where an equally long line is. Never allocates.
+    /// When the lengths differ (latency compensation changed), the newest
+    /// frames that fit carry over in order: a shorter line continues
+    /// without a gap; a longer one can only wait for the extra frames it
+    /// never saw.
     fn copy_state_from(&mut self, other: &Self) {
-        if self.buffer.len() == other.buffer.len() {
+        let (len, from_len) = (self.buffer.len(), other.buffer.len());
+        if len == from_len {
             self.buffer.copy_from_slice(&other.buffer);
             self.cursor = other.cursor;
             self.valid_frames = other.valid_frames;
+            return;
         }
+        if len == 0 {
+            return;
+        }
+        let kept = other.valid_frames.min(from_len).min(len);
+        for i in 0..kept {
+            // Oldest of the `kept` newest frames first; the newest sits
+            // just before `other.cursor`.
+            self.buffer[i] = other.buffer[(other.cursor + from_len - kept + i) % from_len];
+        }
+        self.cursor = kept % len;
+        self.valid_frames = kept;
     }
 
     /// Constant-time reset: stale buffer values are ignored until re-primed.
@@ -2004,6 +2021,34 @@ mod tests {
         }
         assert_eq!(got, expected);
         assert!(got.iter().any(|f| f.left != 0.0));
+    }
+
+    #[test]
+    fn a_delay_line_copied_into_another_length_stays_continuous() {
+        let frame = |i: usize| StereoFrame {
+            left: i as f32,
+            right: -(i as f32),
+        };
+        for (from, to) in [(8, 4), (8, 8), (5, 12), (0, 6), (6, 0), (3, 7)] {
+            let mut old = DelayLine::new(from);
+            let mut reference = DelayLine::new(to);
+            for i in 0..21 {
+                old.process(frame(i));
+                reference.process(frame(i));
+            }
+            let mut line = DelayLine::new(to);
+            line.copy_state_from(&old);
+            for i in 21..60 {
+                let expected = reference.process(frame(i));
+                let got = line.process(frame(i));
+                // Only a longer line has frames it never saw (zeros).
+                if to <= from || i >= 21 + to - from {
+                    assert_eq!(got, expected, "{from} -> {to} at {i}");
+                } else {
+                    assert_eq!(got, StereoFrame::ZERO, "{from} -> {to} at {i}");
+                }
+            }
+        }
     }
 
     #[test]

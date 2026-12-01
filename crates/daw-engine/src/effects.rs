@@ -262,6 +262,10 @@ impl EffectRack {
                 .find(|candidate| candidate.uid == unit.uid)
                 && unit.unit.copy_state_from(&source.unit)
             {
+                // The copied glides aim at `other`'s last targets; a knob
+                // stored in the same edit must still land here. Generations
+                // start at 1, so the next `begin_block` reloads the bank.
+                unit.seen = 0;
                 matched += 1;
             }
         }
@@ -1500,6 +1504,34 @@ mod tests {
             let frame = dc(sine(220.0, i, 0.7));
             assert_eq!(plain.process(frame), polled.process(frame));
         }
+    }
+
+    #[test]
+    fn a_knob_stored_in_the_same_rebuild_reaches_a_copied_unit() {
+        // Wet 0 -> 1 stored, then a rebuild copies the old unit's state.
+        let mut dry = spec(BuiltinEffectKind::VocalReverb);
+        dry.wet = 0.0;
+        let (mut old, params) = shared(&dry);
+        old.process(dc(1.0));
+        for _ in 0..1_000 {
+            old.process(StereoFrame::ZERO);
+        }
+        params.set(daw_core::EffectParam::Wet.index(), 1.0);
+        let bank = Arc::clone(&params);
+        let mut new =
+            EffectRack::prepare_shared(std::slice::from_ref(&dry), 48_000, move |_, _| {
+                Arc::clone(&bank)
+            });
+        assert_eq!(new.copy_state_from(&old), 1);
+        old.begin_block();
+        new.begin_block();
+        for _ in 0..15_000 {
+            assert_eq!(
+                old.process(StereoFrame::ZERO),
+                new.process(StereoFrame::ZERO)
+            );
+        }
+        assert!((new.process(dc(0.5)).left - 0.5).abs() > 0.1, "fully wet");
     }
 
     #[test]
