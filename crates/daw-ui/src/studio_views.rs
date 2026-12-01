@@ -741,6 +741,8 @@ impl Studio {
         let groups = self.project.tracks.iter()
             .filter(|track| track.kind == TrackKind::Group)
             .map(|track| (track.id, track.name.clone())).collect::<Vec<_>>();
+        let can_paste = self.channel_clipboard.is_some();
+        let mut open_channel = None;
         let mut seek_to = None;
         let mut automation_edit = None;
         let mut loop_edit = None;
@@ -862,8 +864,10 @@ impl Studio {
                         Vec2::new(TRACK_HEADER_W, row_h));
                     let track_selected = self.selected_track == Some(track.id)
                         || self.selected_tracks.contains(&track.id);
-                    painter.rect_filled(head_rect, 0.0,
-                        if track_selected { EG_EMBER_LO } else { EG_CARBON });
+                    painter.rect_filled(head_rect, 0.0, EG_CARBON);
+                    if track_selected {
+                        eg_selected_header(&painter, head_rect);
+                    }
                     row_spans.push((track.id, row_y, row_y + row_h + automation_lanes_height(track)));
                     // The header body: click selects (Shift/Ctrl adds), drag
                     // moves the selected tracks. Buttons and sliders added
@@ -871,10 +875,14 @@ impl Studio {
                     let head_response = ui.interact(head_rect,
                         egui::Id::new(("arrangement_track_head", track.id)), Sense::click_and_drag())
                         .on_hover_cursor(egui::CursorIcon::Grab);
-                    help_at(ui, head_rect, "TRACK", "Click selects, Shift adds, drag reorders.");
+                    help_at(ui, head_rect, "TRACK",
+                        "Click selects, Shift adds, drag reorders. Double-click opens its channel.");
                     if head_response.clicked() {
                         header_click = Some((track.id, ui.input(|input|
                             input.modifiers.shift || input.modifiers.command)));
+                    }
+                    if head_response.double_clicked() {
+                        open_channel = Some(track.id);
                     }
                     if head_response.drag_started_by(egui::PointerButton::Primary) {
                         header_drag = Some(track.id);
@@ -910,7 +918,7 @@ impl Studio {
                         "Click to seek, drag to select. Right-click: actions."
                     });
                     lane_response.context_menu(|ui| {
-                        track_context_menu(ui, id, kind, parent, &groups, &mut track_action);
+                        track_context_menu(ui, id, kind, parent, &groups, can_paste, &mut track_action);
                         grid_menu(ui, grid_now, snap_now, &mut grid_choice);
                     });
                     if lane_response.clicked() {
@@ -979,21 +987,25 @@ impl Studio {
                     let title_response = ui.put(title_rect, |ui: &mut egui::Ui| {
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             ui.add(egui::Label::new(egui::RichText::new(track_name)
-                                .color(EG_BONE).font(eg_ui(12.5)))
+                                .color(if track_selected { EG_EMBER } else { EG_BONE })
+                                .font(eg_ui(12.5)))
                                 .sense(Sense::click()).truncate())
                         }).inner
                     });
                     let title_response = title_response.help("TRACK NAME",
-                        "Click selects. Right-click to rename or group.");
+                        "Click selects, double-click opens its channel. Right-click to copy, rename or group.");
                     if title_response.clicked() {
                         header_click = Some((track.id, ui.input(|input|
                             input.modifiers.shift || input.modifiers.command)));
+                    }
+                    if title_response.double_clicked() {
+                        open_channel = Some(track.id);
                     }
                     let id = track.id;
                     let kind = track.kind;
                     let parent = track.group_id;
                     title_response.context_menu(|ui| track_context_menu(
-                        ui, id, kind, parent, &groups, &mut track_action));
+                        ui, id, kind, parent, &groups, can_paste, &mut track_action));
                     if track.kind == TrackKind::Audio {
                         // Small input drop-down right on the track (1.A).
                         let view = TrackInputView::of(track);
@@ -1297,7 +1309,7 @@ impl Studio {
                         response.context_menu(|ui| {
                             clip_context_menu(
                                 ui, ClipMenuTarget { track: id, clip: clip.id, kind,
-                                    parent, can_split: true }, &groups,
+                                    parent, can_split: true, can_paste_channel: can_paste }, &groups,
                                 &mut track_action, &mut clip_action);
                             grid_menu(ui, grid_now, snap_now, &mut grid_choice);
                         });
@@ -1496,6 +1508,7 @@ impl Studio {
         if let Some(id) = selected_track {
             self.selected_track = Some(id);
             self.selected_tracks.retain(|track| *track == id);
+            self.edit_focus = EditFocus::Clips;
         }
         if let Some((track, clip, toggle)) = clip_click {
             self.select_arrangement_clip(track, clip, toggle, false);
@@ -1518,6 +1531,9 @@ impl Studio {
         }
         if let Some((id, add)) = header_click {
             self.click_track_header(id, add);
+        }
+        if let Some(id) = open_channel {
+            self.open_channel(id);
         }
         match gesture_done {
             Some(GestureDone::Move(ids, index)) => {
@@ -1924,7 +1940,7 @@ mod track_lane_context_tests {
                         egui::Id::new("test_track_content_lane"), Sense::click());
                     let mut command = None;
                     response.context_menu(|ui| {
-                        track_context_menu(ui, 7, TrackKind::Midi, None, &[], &mut command);
+                        track_context_menu(ui, 7, TrackKind::Midi, None, &[], false, &mut command);
                     });
                     menu_open = response.context_menu_opened();
                 });
