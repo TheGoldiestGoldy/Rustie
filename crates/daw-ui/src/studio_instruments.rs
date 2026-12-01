@@ -268,6 +268,7 @@ impl Studio {
             return;
         }
         self.driver = Some(driver);
+        self.sync_live_midi();
     }
 
     fn start_audition_note(&mut self, note: u8) -> Option<(u32, u8)> {

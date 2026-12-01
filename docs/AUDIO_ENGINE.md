@@ -82,6 +82,10 @@ With an arrangement loop set, every clip lane gets a `LoopSeam` (`graph.rs`): ov
 
 A node's input latency is the latest arrival among its audio inputs and its key routes. Audio inputs that arrive earlier go through the existing edge delays; when a key is the latest, the node's own source is delayed too (`source_delays`). Each key route has its own delay line (`key_delays`, parallel to `key_incoming`) padded to the destination's input latency, so a key behind a 512-sample plug-in ducks on the same frame of the mix as with no latency, and a fast key waits for a slow destination. Both the per-frame and block paths use the same lines.
 
+## Live MIDI timestamps (maturity 2, third stage)
+
+The MIDI input thread stamps every message with `live_clock_ns` (monotonic), routes it to the selected MIDI track (`LiveMidiRouter` in `studio_midi_input.rs`: NoteOff to the node holding the note, sustain-off to the node that got sustain-on) and pushes it through `Controller::live_midi_sender` into a 1,024-slot ring, bypassing the UI. Each callback updates a smoothed clock (`LiveClock`, `live_midi.rs`: weight 1/128 per callback, reset when more than two buffers off) and places each event at its stamp plus one buffer, through the pending store, so it plays on its exact frame. The clock is published to the UI under a sequence lock (`EngineTelemetry::live_clock`); recordings store `project_frame_at(stamp)`. A full ring counts as a queue overflow (DROPPED). The on-screen keyboard still uses `immediate`.
+
 ## Stream health (maturity 4)
 
 - **Xruns.** `EngineTelemetry::health` (`daw-engine/src/health.rs`) counts cpal `Xrun` stream errors and callbacks that arrive more than 1.5 buffers + 2 ms after the previous one (one count per missed buffer). The status bar shows `XRUN n` (click to reset); the UI logs each new batch to stderr with the time, buffer size and rate.

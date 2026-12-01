@@ -226,6 +226,11 @@ impl AudioDriver {
         &mut self.controller
     }
 
+    /// See [`Controller::live_midi_sender`].
+    pub fn live_midi_sender(&self) -> crate::live_midi::LiveMidiSender {
+        self.controller.live_midi_sender()
+    }
+
     pub fn info(&self) -> &DriverInfo {
         &self.info
     }

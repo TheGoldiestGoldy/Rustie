@@ -1,5 +1,10 @@
 # Changelog
 
+## 1 December 2026: Live MIDI on time (maturity 2, third stage)
+
+- Notes from a hardware MIDI keyboard now go straight from the keyboard to the audio engine, stamped with the time you pressed the key, and play exactly one audio buffer later. Before, they waited for the next window redraw and the next buffer, so timing wobbled by about 5 ms; now it is steady to about 0.04 ms (test with noisy audio callbacks).
+- Recorded MIDI uses the same stamps, so recorded notes sit where you played them, even when the window is busy.
+
 ## 1 December 2026: Export matches playback, smooth loops, tight sidechain (maturity 2, second stage)
 
 - WAV export now runs through the same audio engine as playback, so what you export is sample-for-sample what you hear: volume and pan automation, controller lanes and swing are all in the file. The 30-minute limit is gone (the file is written to disk as it renders; the only limit is the WAV format's 4 GB), and a 5-minute 40-track song exports in about half the time it took before on 4 cores.

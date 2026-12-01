@@ -1,6 +1,6 @@
-// Non-destructive realtime MIDI take capture. Arrival times are measured on
-// the engine project clock when the UI forwards MIDI to the audio callback.
-// This initial version does NOT promise sample-accurate hardware timestamps.
+// Non-destructive realtime MIDI take capture. Each message is stored at the
+// project frame it played at, from the stamp the MIDI input thread gave it
+// (`Studio::midi_event_frame`), so UI frame timing does not move notes.
 struct MidiTake {
     track_id: u64,
     start_frame: u64,
