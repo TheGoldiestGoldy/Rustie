@@ -1250,12 +1250,14 @@ impl Studio {
                             let origin = (self.session_active.get(&track.id) == Some(&clip.id))
                                 .then_some(self.playhead_frame);
                             let groove = self.clip_groove_plan(clip);
+                            let pads = track_pad_grooves(track);
                             let voice = daw_engine::session::SessionVoice::new_grooved(
                                 clock.clone(),
                                 lane,
                                 clip,
                                 origin,
                                 groove.as_ref(),
+                                pads.as_ref(),
                                 &self.project.tempo_map,
                             );
                             self.session_meters.insert(clip.id, voice.meter());
@@ -1540,6 +1542,8 @@ impl Studio {
             // the next clip's first value on a shared frame.
             let mut clips: Vec<&Clip> = track.clips.iter().collect();
             clips.sort_by_key(|clip| clip.start.ticks());
+            // Drum-pad swing, built once per track.
+            let pads = track_pad_grooves(track);
             for clip in clips {
                 let ClipKind::Midi(midi) = &clip.kind else {
                     continue;
@@ -1572,6 +1576,7 @@ impl Studio {
                     clip.duration.ticks(),
                     clip.start.ticks(),
                     groove.as_ref(),
+                    pads.as_ref(),
                     &self.project.tempo_map,
                 );
                 for note in notes {
