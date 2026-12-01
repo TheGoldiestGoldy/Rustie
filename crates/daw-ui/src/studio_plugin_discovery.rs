@@ -1,5 +1,5 @@
 // Metadata is supplied by the existing isolated host, never by loading a library in egui.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct PluginClass {
     id: String,
     name: String,
@@ -180,9 +180,19 @@ impl Studio {
             Ok(classes) => {
                 self.selected_class_id = classes.first().map(|class| class.id.clone());
                 self.plugin_classes = classes;
-                self.select_compatible_track_for_plugin();
+                if self.plugin_windows.pending_insert.is_some() {
+                    // A Library pick is waiting: insert on the chosen track.
+                    self.finish_pending_plugin_insert();
+                } else {
+                    self.select_compatible_track_for_plugin();
+                }
             }
-            Err(error) => self.plugin_scan_error = Some(error),
+            Err(error) => {
+                if self.plugin_windows.pending_insert.take().is_some() {
+                    self.status = format!("Plug-in not inserted: {error}");
+                }
+                self.plugin_scan_error = Some(error);
+            }
         }
     }
 }

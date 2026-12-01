@@ -17,6 +17,11 @@ The roadmap has acceptance gates, not a promised v1 date. Rusty does not need co
 4. Define a verified way to print supported live inserts; keep export limitations visible until it exists.
 5. Finish distribution notices, contributor-rights confirmation and repeatable packaging.
 
+## Follow-ups noted by the maturity plan
+
+- Portable projects: collect referenced media into the project folder, relative paths with checksums and relinking (see [project format](PROJECT_FORMAT.md)). Not part of maturity brief 5.
+- Command-based undo with minimal live graph edits, once the engine's live-edit API exists (maturity brief 1).
+
 ## v1 release test
 
 Produce, record, edit, mix, reopen and export a real project longer than ten minutes with supported hardware and plug-ins, without data loss. Publish measured latency and deadline/underrun results, verify old-project migration and missing-device recovery, exercise plug-in faults, and reproduce installation and regression checks.

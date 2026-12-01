@@ -895,11 +895,11 @@ mod clip_edit_tests {
         studio.select_arrangement_clip(1, 2, false, false);
         studio.select_arrangement_clip(audio_id, audio_clip_id, true, false);
         let selection = studio.editor_selection();
-        studio.history.observe(&studio.project, selection.clone(), false);
+        studio.history.observe(&mut studio.project, selection.clone(), false);
         assert_eq!(studio.arrangement_move_delta(-studio.zoom), 0);
         studio.duplicate_selected_clip();
         let duplicated = studio.editor_selection();
-        studio.history.observe(&studio.project, duplicated, false);
+        studio.history.observe(&mut studio.project, duplicated, false);
         let duplicate_starts = studio.selected_arrangement_clips()
             .map(|(_, clip)| clip.start.ticks()).collect::<Vec<_>>();
         assert_eq!(duplicate_starts, vec![9 * PPQ, 10 * PPQ]);
@@ -910,7 +910,7 @@ mod clip_edit_tests {
         let pasted_id = studio.next_id;
         studio.paste_clip();
         let pasted = studio.editor_selection();
-        studio.history.observe(&studio.project, pasted.clone(), false);
+        studio.history.observe(&mut studio.project, pasted.clone(), false);
         assert_eq!(pasted.clips, vec![pasted_id, pasted_id + 1]);
         let starts = studio.selected_arrangement_clips().map(|(track, clip)| {
             (track.id, clip.start.ticks())
@@ -925,7 +925,7 @@ mod clip_edit_tests {
             MusicalTime::from_ticks(13 * PPQ), Tempo::from_bpm(96.0).unwrap(),
         ).unwrap();
         let after_tempo = studio.editor_selection();
-        studio.history.observe(&studio.project, after_tempo, false);
+        studio.history.observe(&mut studio.project, after_tempo, false);
         studio.playhead_frame = studio.tick_to_frame(14 * PPQ);
         studio.split_selected_clip();
         let right = studio.selected_arrangement_clips().map(|(_, clip)| clip).collect::<Vec<_>>();
@@ -934,15 +934,16 @@ mod clip_edit_tests {
         let ClipKind::Audio(region) = &right[1].kind else { panic!("audio region") };
         assert_eq!(region.source_offset_frames, 30_032);
         let after_split = studio.editor_selection();
-        studio.history.observe(&studio.project, after_split.clone(), false);
+        studio.history.observe(&mut studio.project, after_split.clone(), false);
         studio.delete_selected_clip();
         let after_delete = studio.editor_selection();
-        studio.history.observe(&studio.project, after_delete, false);
+        studio.history.observe(&mut studio.project, after_delete, false);
         studio.history_step(false);
         assert_eq!(studio.editor_selection(), after_split);
 
         studio.project_path = Some(path.clone());
         studio.save_project(false);
+        studio.wait_for_save();
         assert!(studio.error.is_none(), "{:?}", studio.error);
         let saved = studio.project.clone();
         let mut reopened = Studio::with_sample_rate(48_000);
@@ -1081,8 +1082,8 @@ mod clip_edit_tests {
             let selection = EditorSelection {
                 track: Some(1), clip: Some(2), piano_note: None, clips: vec![2],
             };
-            history.observe(&before, selection.clone(), false);
-            history.observe(&project, selection.clone(), false);
+            history.observe(&mut before.clone(), selection.clone(), false);
+            history.observe(&mut project, selection.clone(), false);
             assert!(history.undo(&mut project, selection.clone()).is_some());
             assert_eq!(project, before);
             assert!(history.redo(&mut project, selection).is_some());

@@ -8,11 +8,13 @@ pub mod drum_rack;
 pub mod groove;
 pub mod instruments;
 pub mod midi_file;
+pub mod migrate;
 pub mod model;
 pub mod plugin_state;
 pub mod sampler;
 pub mod scales;
 pub mod session;
+pub mod snapshot;
 pub mod time;
 
 pub use commands::{Command, CommandError, RenameProject, UndoStack};
@@ -34,6 +36,7 @@ pub use instruments::{
     resolve_preset,
 };
 pub use midi_file::{ExportMidiTrack, ImportedMidi, ImportedMidiTrack, export_midi, import_midi};
+pub use migrate::{CURRENT_SCHEMA_VERSION, LoadedProject, load_project_bytes, project_to_json};
 pub use model::{
     ArrangementLoop, AudioClip, AutomationLane, AutomationPoint, AutomationTarget, BuiltinEffect,
     BuiltinEffectKind, ClapLiveInsert, Clip, ClipKind, MidiClip, MidiNote, Project,
@@ -44,4 +47,5 @@ pub use plugin_state::{
 };
 pub use sampler::SamplerState;
 pub use scales::{PitchClass, ScaleDefinition, ScaleMode};
+pub use snapshot::ProjectSnapshot;
 pub use time::{MusicalTime, PPQ, Tempo, TempoMap, TimeError, TimeSignature};

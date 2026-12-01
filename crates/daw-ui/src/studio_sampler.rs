@@ -98,7 +98,7 @@ impl Studio {
         let Some(rect) = self.sampler_ui.drop_rect else { return false };
         let pointer = ctx.input(|input| input.pointer.latest_pos());
         let Some(track_id) = self.selected_track else { return false };
-        if self.detail != Detail::Device
+        if self.detail != Detail::Channel
             || self.native_kind(track_id) != Some(NativeKind::Sampler)
             || !pointer.is_some_and(|pos| rect.contains(pos))
         {

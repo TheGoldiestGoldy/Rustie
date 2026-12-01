@@ -178,11 +178,11 @@ pub struct EngineTelemetry {
     /// Per-node loudest sidechain key level (linear peak after key gain and
     /// HPF) of the latest block, same packing. 0 for nodes without a key.
     pub node_key_level: NodePeaks,
-    /// Xruns, device loss and the panic flag (see `health.rs`).
-    pub health: crate::health::StreamHealth,
     /// Project frame at which the latest live graph swap was adopted; the
     /// timeline was rebased there (see `Controller::replace_graph_live`).
     pub live_swap_frame: AtomicU64,
+    /// Xruns, device loss and the panic flag (see `health.rs`).
+    pub health: crate::health::StreamHealth,
 }
 
 pub struct Controller {

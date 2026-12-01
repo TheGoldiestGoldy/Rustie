@@ -10,10 +10,6 @@ const AUDIO_BUFFER_SIZES: [u32; 7] = [32, 64, 128, 256, 512, 1024, 2048];
 /// How often the background probe re-reads devices and the server rate.
 const DEVICE_PROBE_INTERVAL: Duration = Duration::from_secs(2);
 
-fn xrun_log_time() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
-}
-
 fn audio_buffer_path() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
         .join(".config/rustie/audio-buffer-frames")
@@ -167,7 +163,7 @@ impl Studio {
         if xruns > self.audio_health.logged_xruns {
             let frames = health.last_buffer_frames.load(Ordering::Relaxed);
             eprintln!("[{}] audio xrun: {} new, {xruns} total, buffer {frames} frames at {} Hz",
-                xrun_log_time(), xruns - self.audio_health.logged_xruns, self.sample_rate);
+                unix_now(), xruns - self.audio_health.logged_xruns, self.sample_rate);
             self.audio_health.logged_xruns = xruns;
         } else if xruns < self.audio_health.logged_xruns {
             self.audio_health.logged_xruns = xruns;

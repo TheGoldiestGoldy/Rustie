@@ -543,7 +543,7 @@ impl Studio {
         self.sampler_handles.remove(&track_id);
         self.selected_track = Some(track_id);
         self.drum_ui = DrumRackUi::default();
-        self.detail = Detail::Device;
+        self.detail = Detail::Channel;
         self.dirty = true;
         self.soundfont_rebuild_pending = true;
         self.status = format!("{} loaded on the track", device.name);
@@ -988,7 +988,7 @@ mod drum_rack_ui_tests {
         let mut studio = Studio::with_sample_rate(48_000);
         studio.load_native_device(None, DRUM_RACK_BANK);
         let track_id = studio.selected_track.unwrap();
-        assert_eq!(studio.detail, Detail::Device);
+        assert_eq!(studio.detail, Detail::Channel);
         assert_eq!(studio.native_kind(track_id), Some(NativeKind::DrumRack));
         // A missing file on pad 16 must not fail the graph.
         studio.edit_drum_rack(track_id, true, |rack| {
@@ -1037,9 +1037,9 @@ mod drum_rack_ui_tests {
         let track_id = studio.selected_track.unwrap();
         let _ = studio.compiled_graph_with_live(false);
         let selection = studio.editor_selection();
-        studio.history.observe(&studio.project, selection.clone(), false);
+        studio.history.observe(&mut studio.project, selection.clone(), false);
         studio.edit_drum_rack(track_id, false, |rack| rack.pads[0].gain = 0.25);
-        studio.history.observe(&studio.project, selection, false);
+        studio.history.observe(&mut studio.project, selection, false);
         assert_eq!(studio.drum_rack_handles[&track_id].params().pads[0].gain, 0.25);
         studio.history_step(false);
         assert_eq!(studio.drum_rack_handles[&track_id].params().pads[0].gain, 1.0);

@@ -220,6 +220,100 @@ fn live_input_monitor_and_metronome_render_without_allocations() {
 }
 
 #[test]
+fn two_armed_monitors_render_while_stopped_and_arm_ramps_without_allocations() {
+    use daw_engine::monitor::RecordingMonitor;
+    use std::sync::Arc;
+
+    // Two armed audio tracks, each with its own input ring, heard with the
+    // transport stopped (monitoring on). Arm/disarm is a gain ramp only.
+    let first = Arc::new(RecordingMonitor::new());
+    let second = Arc::new(RecordingMonitor::new());
+    let mut builder = GraphBuilder::new(48_000);
+    for (id, monitor) in [(1, &first), (2, &second)] {
+        let mut node = NodeSpec::audio(
+            id,
+            Source::LiveInput {
+                monitor: Arc::clone(monitor),
+                cursor: 0,
+            },
+        );
+        node.gain = 0.0; // disarmed until the ramp below
+        builder.add_node(node);
+    }
+    builder.add_node(NodeSpec::master(3));
+    builder.route(1, 3, 1.0).route(2, 3, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller
+        .immediate(EngineCommand::SetMonitoring(true))
+        .unwrap();
+    for node in [1, 2] {
+        controller
+            .immediate(EngineCommand::RampGain {
+                node,
+                target_gain: 1.0,
+                duration_frames: 128,
+            })
+            .unwrap();
+    }
+    let mut output = [0.0_f32; 256];
+    let mut peak = 0.0_f32;
+    assert_no_alloc(|| {
+        for _ in 0..64 {
+            for _ in 0..128 {
+                first.write(StereoFrame {
+                    left: 0.2,
+                    right: 0.2,
+                });
+                second.write(StereoFrame {
+                    left: 0.1,
+                    right: 0.1,
+                });
+            }
+            engine.process_interleaved(&mut output, 2);
+            for sample in &output {
+                peak = peak.max(sample.abs());
+            }
+        }
+    });
+    assert!(
+        peak > 0.25,
+        "both inputs reach master while stopped: {peak}"
+    );
+    controller
+        .immediate(EngineCommand::RampGain {
+            node: 1,
+            target_gain: 0.0,
+            duration_frames: 128,
+        })
+        .unwrap();
+    controller
+        .immediate(EngineCommand::RampGain {
+            node: 2,
+            target_gain: 0.0,
+            duration_frames: 128,
+        })
+        .unwrap();
+    let mut tail = 0.0_f32;
+    assert_no_alloc(|| {
+        for block in 0..16 {
+            for _ in 0..128 {
+                first.write(StereoFrame {
+                    left: 0.2,
+                    right: 0.2,
+                });
+            }
+            engine.process_interleaved(&mut output, 2);
+            if block > 2 {
+                for sample in &output {
+                    tail = tail.max(sample.abs());
+                }
+            }
+        }
+    });
+    assert!(tail < 1e-6, "disarmed monitors are silent: {tail}");
+}
+
+#[test]
 fn built_in_eq_and_reverb_process_in_audio_callback_without_allocations() {
     use daw_core::model::{BuiltinEffect, BuiltinEffectKind};
     use daw_engine::effects::EffectRack;
@@ -956,6 +1050,36 @@ fn controller_lanes_bend_and_mod_render_and_reset_without_allocating() {
 }
 
 #[test]
+fn live_graph_swap_adoption_crossfade_and_retirement_do_not_allocate() {
+    let tone = |gain: f32| {
+        let mut builder = GraphBuilder::new(48_000);
+        let mut node = NodeSpec::audio(
+            1,
+            Source::Tone {
+                frequency_hz: 330.0,
+                phase: 0.0,
+            },
+        );
+        node.gain = gain;
+        builder.add_node(node).add_node(NodeSpec::master(2));
+        builder.route(1, 2, 1.0);
+        builder.build().unwrap()
+    };
+    let (mut controller, mut engine) = create_engine(tone(0.5));
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut output = [0.0_f32; 256];
+    engine.process_interleaved(&mut output, 2);
+    assert!(controller.replace_graph_live(tone(0.3), 1).is_ok());
+    assert_no_alloc(|| {
+        // Adoption, a full crossfade and the retirement push.
+        for _ in 0..8 {
+            engine.process_interleaved(&mut output, 2);
+        }
+    });
+    assert_eq!(controller.collect_retired(), 1);
+}
+
+#[test]
 fn guarded_callbacks_xrun_accounting_and_the_silent_panic_path_do_not_allocate() {
     use daw_engine::{StreamHealth, XrunDetector};
     let mut builder = GraphBuilder::new(48_000);
@@ -999,34 +1123,4 @@ fn guarded_callbacks_xrun_accounting_and_the_silent_panic_path_do_not_allocate()
     });
     assert!(output.iter().all(|sample| *sample == 0.0));
     assert!(health.xruns.load(std::sync::atomic::Ordering::Relaxed) > 200);
-}
-
-#[test]
-fn live_graph_swap_adoption_crossfade_and_retirement_do_not_allocate() {
-    let tone = |gain: f32| {
-        let mut builder = GraphBuilder::new(48_000);
-        let mut node = NodeSpec::audio(
-            1,
-            Source::Tone {
-                frequency_hz: 330.0,
-                phase: 0.0,
-            },
-        );
-        node.gain = gain;
-        builder.add_node(node).add_node(NodeSpec::master(2));
-        builder.route(1, 2, 1.0);
-        builder.build().unwrap()
-    };
-    let (mut controller, mut engine) = create_engine(tone(0.5));
-    controller.immediate(EngineCommand::Play).unwrap();
-    let mut output = [0.0_f32; 256];
-    engine.process_interleaved(&mut output, 2);
-    assert!(controller.replace_graph_live(tone(0.3), 1).is_ok());
-    assert_no_alloc(|| {
-        // Adoption, a full crossfade and the retirement push.
-        for _ in 0..8 {
-            engine.process_interleaved(&mut output, 2);
-        }
-    });
-    assert_eq!(controller.collect_retired(), 1);
 }
