@@ -17,7 +17,7 @@ use crate::model::Project;
 use serde_json::Value;
 
 /// The schema version this build writes.
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 const VERSION_KEY: &str = "schema_version";
 
@@ -54,6 +54,7 @@ pub fn migrate(mut value: Value, from: u32) -> Result<Value, String> {
     for version in from..CURRENT_SCHEMA_VERSION {
         value = match version {
             0 => v0_to_v1(value)?,
+            1 => v1_to_v2(value)?,
             _ => unreachable!("missing migration step from {version}"),
         };
     }
@@ -86,6 +87,26 @@ fn v0_to_v1(mut value: Value) -> Result<Value, String> {
                 {
                     track.remove(key);
                 }
+            }
+        }
+    }
+    Ok(value)
+}
+
+/// Version 2 (maturity 3): a track holds a list of plug-in inserts. The old
+/// single `live_clap` object becomes a one-item `live_inserts` list, state
+/// blob and all.
+fn v1_to_v2(mut value: Value) -> Result<Value, String> {
+    let object = value
+        .as_object_mut()
+        .ok_or("A project file must be a JSON object")?;
+    if let Some(tracks) = object.get_mut("tracks").and_then(Value::as_array_mut) {
+        for track in tracks.iter_mut().filter_map(Value::as_object_mut) {
+            if let Some(insert) = track.remove("live_clap")
+                && insert.is_object()
+                && !track.contains_key("live_inserts")
+            {
+                track.insert("live_inserts".into(), Value::Array(vec![insert]));
             }
         }
     }

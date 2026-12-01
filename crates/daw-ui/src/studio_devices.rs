@@ -324,10 +324,7 @@ impl Studio {
         };
         let count = track.effects.len();
         if track.kind == TrackKind::Midi
-            && track
-                .live_clap
-                .as_ref()
-                .is_some_and(|insert| insert.enabled)
+            && track.live_clap().is_some_and(|insert| insert.enabled)
         {
             ui.weak(
                 "These effects precede the live instrument. Use a group for effects on its output.",

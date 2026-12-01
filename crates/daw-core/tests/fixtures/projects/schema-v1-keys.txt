@@ -81,7 +81,6 @@
 .tracks[].effects[].sidechain.source_track
 .tracks[].effects[].threshold_db
 .tracks[].effects[].tone
-.tracks[].effects[].uid
 .tracks[].effects[].wet
 .tracks[].group_id
 .tracks[].id

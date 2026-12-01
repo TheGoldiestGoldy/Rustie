@@ -1,5 +1,11 @@
 # Changelog
 
+## 1 December 2026: Several plug-ins on one track (maturity 3, first stage)
+
+- Audio tracks and groups can now hold several CLAP or VST3 plug-ins in a row. Each plug-in you add goes after the last, and the CHANNEL tab shows one card per plug-in with its own power and Remove buttons. A MIDI track still has one plug-in instrument; a new one replaces it.
+- Project files now carry format version 2. Projects saved before this open normally: the old single plug-in becomes the first item of the list with its saved state. A project saved by this version is read-only in older Rusty builds, which tell you so.
+- Plug-in editor windows, parameters, automation and exporting through plug-ins are still to come.
+
 ## 1 December 2026: Live MIDI on time (maturity 2, third stage)
 
 - Notes from a hardware MIDI keyboard now go straight from the keyboard to the audio engine, stamped with the time you pressed the key, and play exactly one audio buffer later. Before, they waited for the next window redraw and the next buffer, so timing wobbled by about 5 ms; now it is steady to about 0.04 ms (test with noisy audio callbacks).
