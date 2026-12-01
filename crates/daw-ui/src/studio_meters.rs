@@ -16,7 +16,8 @@ impl Studio {
             }
             TrackKind::Group => nodes.extend(Self::group_node(track.id).ok()),
             _ => {
-                for clip in track.clips.iter().chain(track.session_slots.values()) {
+                nodes.extend(Self::track_audio_node(track.id).ok());
+                for clip in track.session_slots.values() {
                     nodes.extend(Self::clip_audio_node(clip.id).ok());
                 }
             }
@@ -65,7 +66,7 @@ mod track_meter_tests {
     use super::*;
 
     #[test]
-    fn audio_tracks_meter_their_clip_nodes_and_groups_their_bus() {
+    fn audio_tracks_meter_their_track_node_and_groups_their_bus() {
         let mut studio = Studio::with_sample_rate(44_100);
         let midi = studio
             .project
@@ -79,7 +80,11 @@ mod track_meter_tests {
 
         studio.add_audio_track();
         let audio = studio.project.tracks.last().unwrap().clone();
-        assert!(Studio::track_meter_nodes(&audio).is_empty(), "an empty audio track owns no nodes");
+        assert_eq!(
+            Studio::track_meter_nodes(&audio),
+            vec![Studio::track_audio_node(audio.id).unwrap()],
+            "an audio track meters its one Arrangement node"
+        );
 
         // Without a running driver every meter stays at rest.
         studio.update_track_meters(1.0 / 60.0);

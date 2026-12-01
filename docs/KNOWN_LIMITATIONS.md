@@ -13,7 +13,8 @@
 - Distribution notices and contributor-rights confirmation remain open. This source publication does not declare Beta 1 shippable.
 
 [Release decision](BETA1_RELEASE_DECISION.md) · [Current follow-ups](PROJECT_STATUS.md) · [Verification](VERIFICATION.md)
-- Undo and redo use shared track snapshots, not per-edit commands. Each step is exact and cheap, but it still rebuilds the audio graph, so undo during playback can restart playback until the engine's live-edit work lands (`TODO(agent1)` in `studio_history.rs`).
-- The editor opens at most 48 tracks and 48 arrangement clips (Session limit, see SESSION_ENGINE.md). The 80-track benchmark project in `studio_durability_tests.rs` exercises history, save and parse only.
+- Edits during Arrangement playback swap the engine live, but every node is rebuilt: held notes are re-struck from the edit point, reverb and delay tails restart, and live plug-ins restart (a short dropout on plug-in tracks). Edits during Session playback or recording still restart playback.
+- Projects hold up to 128 tracks and 4,096 Arrangement clips; the Session view still holds 48 clips. Multi-core rendering needs real-time priority for its worker threads; without it Rusty renders on one core. A single heavy track cannot be split across cores.
+- Undo and redo use shared track snapshots, not per-edit commands. Each step is exact and cheap and rebuilds the audio graph, which during Arrangement playback is a live swap (no stop).
 - The version 0 fixtures were generated from today's model with fields removed, not saved by old app builds.
 - A project from a newer Rusty opens read-only; Save As keeps only the fields this build understands.

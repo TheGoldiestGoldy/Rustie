@@ -13,6 +13,7 @@ pub mod live_plugin;
 pub mod lnf1;
 pub mod monitor;
 pub mod native;
+pub mod parallel;
 pub mod realtime;
 pub mod sampler;
 pub mod session;
@@ -31,7 +32,8 @@ pub use engine::{
     ScheduledCommand, create_engine,
 };
 pub use graph::{
-    AudioGraph, GraphBuilder, GraphError, NodeKind, NodeSpec, Route, Source, StereoFrame,
+    AudioGraph, ClipLane, GraphBuilder, GraphError, LaneClip, MAX_BLOCK, NodeKind, NodeSpec, Route,
+    Source, StereoFrame,
 };
 pub use instruments::{
     Instrument, SF16_PARTS, Sf16Instrument, Sf16Listen, Sf16PartState, Sf16Settings, SoundFontBank,
