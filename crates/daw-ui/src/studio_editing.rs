@@ -5,17 +5,19 @@
 
 /// The part of a MIDI note that is audible and visible inside a clip of
 /// `clip_ticks` length, as `(start, end)` in clip-relative ticks. Notes that
-/// begin at or after the clip end, or are muted/empty, return `None`. Notes
-/// that cross the end are cut at the clip boundary. Trims keep the hidden note
-/// data so that extending the clip again reveals it, but nothing outside the
-/// clip may be drawn on the timeline or played.
+/// begin before the clip start (hidden by a left trim) or at/after the clip
+/// end, or are empty, return `None`: playback starts notes only inside the
+/// clip, so what is drawn matches what is heard. Notes that cross the end are
+/// cut at the clip boundary. Trims keep the hidden note data so that
+/// extending the clip again reveals it, but nothing outside the clip may be
+/// drawn, edited or played.
 fn visible_note_span(note: &MidiNote, clip_ticks: i64) -> Option<(i64, i64)> {
     let start = note.start.ticks();
     let end = start.saturating_add(note.duration.ticks());
-    if note.duration.ticks() <= 0 || start >= clip_ticks || end <= 0 {
+    if note.duration.ticks() <= 0 || !(0..clip_ticks).contains(&start) {
         return None;
     }
-    Some((start.max(0), end.min(clip_ticks)))
+    Some((start, end.min(clip_ticks)))
 }
 
 /// Clip length after a piano-roll edit. Only the note the user just touched
@@ -599,6 +601,8 @@ mod editing_tests {
             "crossing note is cut at the clip edge"
         );
         assert_eq!(visible_note_span(&note(0, 0), clip), None);
+        assert_eq!(visible_note_span(&note(-PPQ, 2 * PPQ), clip), None,
+            "a note hidden by a left trim is silent, so it is not shown");
     }
 
     #[test]

@@ -40,6 +40,10 @@
 - The Plug-ins menu offers instruments only for MIDI tracks, so plug-in effects after an instrument cannot be added yet.
 - Everything else in brief 3 is open.
 
+## Addendum: stable plug-in identity
+
+`ClapLiveInsert::runtime_key(track_id, index)` (daw-core) is a fixed FNV-1a hash of the track, the insert's place in its chain, the bundle and the class. Settings and saved state are not part of it. A graph rebuild can use it to keep a running worker instead of respawning it. The engine-side carry-over at graph adoption belongs to the live-state work in the other thread; this stage only provides the key.
+
 ## 5. What remains
 
 - P1: reuse workers across edits with a stable runtime identity.

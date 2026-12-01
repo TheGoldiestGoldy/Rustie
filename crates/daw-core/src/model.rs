@@ -389,6 +389,30 @@ fn default_enabled() -> bool {
     true
 }
 
+impl ClapLiveInsert {
+    /// A stable identity for the plug-in instance this insert describes: the
+    /// same value as long as the track, the insert's place in its chain, the
+    /// bundle and the class stay the same, whatever else in the project
+    /// changes. The saved state is deliberately not part of it, so tweaking
+    /// the plug-in does not make it look like a different instance. A graph
+    /// rebuild can use it to keep a running worker instead of respawning it.
+    pub fn runtime_key(&self, track_id: u64, index: usize) -> u64 {
+        // FNV-1a: fixed, so the value is the same in every run and build.
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        let mut feed = |bytes: &[u8]| {
+            for byte in bytes.iter().copied().chain([0xff]) {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        feed(&track_id.to_le_bytes());
+        feed(&(index as u64).to_le_bytes());
+        feed(self.bundle.as_os_str().as_encoded_bytes());
+        feed(self.class_id.as_bytes());
+        hash
+    }
+}
+
 /// Accepts the new list, the old single insert, or null.
 fn one_or_many_inserts<'de, D>(deserializer: D) -> Result<Vec<ClapLiveInsert>, D::Error>
 where
@@ -996,6 +1020,35 @@ mod live_clap_persistence_tests {
             .remove("live_inserts");
         let old_project: Project = serde_json::from_value(old).unwrap();
         assert!(old_project.tracks[0].live_inserts.is_empty());
+    }
+
+    #[test]
+    fn the_runtime_key_follows_the_instance_not_its_settings() {
+        let insert = ClapLiveInsert {
+            bundle: PathBuf::from("/usr/lib/clap/a.clap"),
+            class_id: "a".into(),
+            enabled: true,
+            state: None,
+        };
+        let key = insert.runtime_key(7, 0);
+        let mut tweaked = insert.clone();
+        tweaked.enabled = false;
+        tweaked.state = Some(
+            crate::plugin_state::PluginStateBlob::from_bytes(
+                crate::plugin_state::FORMAT_CLAP,
+                "a",
+                48_000,
+                b"x",
+            )
+            .unwrap(),
+        );
+        assert_eq!(tweaked.runtime_key(7, 0), key, "settings do not change it");
+        assert_ne!(insert.runtime_key(8, 0), key, "another track");
+        assert_ne!(insert.runtime_key(7, 1), key, "another place in the chain");
+        let mut other = insert.clone();
+        other.class_id = "b".into();
+        assert_ne!(other.runtime_key(7, 0), key, "another plug-in");
+        assert_eq!(key, insert.runtime_key(7, 0), "stable");
     }
 
     #[test]

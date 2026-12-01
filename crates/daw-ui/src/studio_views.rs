@@ -1303,6 +1303,10 @@ impl Studio {
                             Pos2::new(x, row_y + 6.0),
                             Vec2::new(shown_width, row_h - 12.0));
                         clip_rects.push((track.id, clip.id, clip_rect));
+                        // Content is anchored to the timeline: a move drags it
+                        // along, an edge drag only changes the visible window.
+                        let content_x = if trim_preview.is_some() { start_x }
+                            else { start_x + preview_delta };
                         // Ember/Grid clip: dark body tinted by the track colour,
                         // a solid header band, black mono name, hairline edge.
                         let tone = if track.muted { EG_SMOKE }
@@ -1335,22 +1339,31 @@ impl Studio {
                                         let cols = ((clip_rect.width() / 3.0) as usize).clamp(1, 550);
                                         let middle_y = clip_rect.center().y + 9.0;
                                         let usable_h = clip_rect.height() * 0.28;
+                                        let source_frames = audio.samples.len() as u64;
+                                        let frames_per_pixel = frames_per_tick * PPQ as f64
+                                            / f64::from(self.zoom.max(f32::EPSILON));
+                                        // Fades follow the committed clip; they
+                                        // re-evaluate when the drag is released.
+                                        let length_frames = (clip.duration.ticks() as f64 * frames_per_tick)
+                                            .round().max(1.0) as u64;
+                                        let f_in = a.fade_in_ms as u64 * self.sample_rate as u64 / 1000;
+                                        let f_out = a.fade_out_ms as u64 * self.sample_rate as u64 / 1000;
                                         for col in 0..cols {
-                                            let source_start = a.source_offset_frames.min(audio.samples.len() as u64);
-                                            let length_frames = ((clip.duration.ticks() as f64 * frames_per_tick).round()
-                                                .max(1.0) as u64).min(audio.samples.len() as u64 - source_start);
-                                            let source_frame = source_start.saturating_add(
-                                                length_frames.saturating_mul(col as u64) / cols as u64);
+                                            let sample_x = clip_rect.left() + col as f32 * clip_rect.width() / cols as f32;
+                                            let Some(source_frame) = audio_preview_source_frame(
+                                                sample_x, content_x, a.source_offset_frames,
+                                                frames_per_pixel, source_frames) else { continue };
                                             let index = ((source_frame as u128 * peaks.len() as u128)
-                                                / audio.samples.len().max(1) as u128) as usize;
-                                            let relative = length_frames.saturating_mul(col as u64) / cols as u64;
-                                            let f_in = a.fade_in_ms as u64 * self.sample_rate as u64 / 1000;
-                                            let f_out = a.fade_out_ms as u64 * self.sample_rate as u64 / 1000;
-                                            let fade_in = if f_in==0 {1.0} else {(relative as f32 / f_in as f32).min(1.0)};
-                                            let fade_out = if f_out==0 {1.0} else {(length_frames.saturating_sub(relative) as f32 / f_out as f32).min(1.0)};
+                                                / source_frames.max(1) as u128) as usize;
+                                            let relative = source_frame as i64 - a.source_offset_frames as i64;
+                                            let fade = if (0..length_frames as i64).contains(&relative) {
+                                                let relative = relative as u64;
+                                                let fade_in = if f_in==0 {1.0} else {(relative as f32 / f_in as f32).min(1.0)};
+                                                let fade_out = if f_out==0 {1.0} else {(length_frames.saturating_sub(relative) as f32 / f_out as f32).min(1.0)};
+                                                fade_in.min(fade_out)
+                                            } else { 1.0 };
                                             let amp = (peaks[index.min(peaks.len()-1)].min(1.0)
-                                                * a.gain * fade_in.min(fade_out)).min(1.0);
-                                            let sample_x = x + col as f32 * clip_rect.width() / cols as f32;
+                                                * a.gain * fade).min(1.0);
                                             painter.line_segment([
                                                 Pos2::new(sample_x, middle_y - amp * usable_h),
                                                 Pos2::new(sample_x, middle_y + amp * usable_h),
@@ -1360,18 +1373,24 @@ impl Studio {
                                 }
                             }
                             ClipKind::Midi(midi) => {
-                                let clip_ticks = clip.duration.ticks();
+                                // The window the (possibly previewed) clip shows,
+                                // so notes appear and vanish live during a trim.
+                                let (window_lo, window_hi) = clip_preview_tick_window(
+                                    clip.duration.ticks(), trim_preview.is_some(), content_x,
+                                    preview_left, shown_width, self.zoom);
                                 let clip_painter = painter.with_clip_rect(clip_rect);
                                 for note in &midi.notes {
                                     if note.muted { continue; }
-                                    // Only the part inside the (possibly trimmed) clip shows.
-                                    let Some((begin, end)) = visible_note_span(note, clip_ticks)
-                                        else { continue };
+                                    // Like playback: a note shows when it starts
+                                    // inside the window, cut at the window end.
+                                    let begin = note.start.ticks();
+                                    if !(window_lo..window_hi).contains(&begin) { continue; }
+                                    let end = begin.saturating_add(note.duration.ticks()).min(window_hi);
                                     let rel_x = begin as f32 / PPQ as f32 * self.zoom;
                                     let note_w = ((end - begin) as f32 / PPQ as f32 * self.zoom).max(2.0);
                                     let note_y = (88.0 - note.pitch as f32).clamp(0.0, 38.0) * 0.55;
                                     let note_rect = Rect::from_min_size(
-                                        Pos2::new(x + rel_x, row_y + 26.0 + note_y),
+                                        Pos2::new(content_x + rel_x, row_y + 26.0 + note_y),
                                         Vec2::new(note_w.min(clip_rect.width()), 3.0));
                                     clip_painter.rect_filled(note_rect, 0.0, ink);
                                 }
@@ -1396,7 +1415,7 @@ impl Studio {
                             Rect::from_min_max(clip_rect.min, Pos2::new(clip_rect.left() + edge_width, clip_rect.bottom())),
                             Rect::from_min_max(Pos2::new(clip_rect.right() - edge_width, clip_rect.top()), clip_rect.max),
                         ] {
-                            help_at(ui, edge, "CLIP EDGE", "Drag to trim the clip.");
+                            help_at(ui, edge, "CLIP EDGE", "Drag to trim or extend. Content stays in place; trimmed parts come back when you drag out again.");
                         }
                         if response.hover_pos().is_some_and(|pos| {
                             (pos.x - clip_rect.left()).abs().min(
