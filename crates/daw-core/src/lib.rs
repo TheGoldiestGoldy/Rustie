@@ -4,6 +4,7 @@
 
 pub mod beat_fx;
 pub mod commands;
+pub mod content;
 pub mod controllers;
 pub mod drum_rack;
 pub mod groove;
@@ -11,11 +12,14 @@ pub mod instruments;
 pub mod midi_file;
 pub mod migrate;
 pub mod model;
+pub mod multisampler;
 pub mod params;
 pub mod plugin_state;
 pub mod sampler;
 pub mod scales;
 pub mod session;
+pub mod sfz;
+
 pub mod snapshot;
 pub mod time;
 
@@ -47,6 +51,7 @@ pub use model::{
     BuiltinEffectKind, ClapLiveInsert, Clip, ClipKind, MidiClip, MidiNote, Project,
     RecordInputChannels, SidechainConfig, Track, TrackKind,
 };
+pub use multisampler::{MULTISAMPLER_BANK, MultiSamplerState};
 pub use params::{
     EFFECT_PARAM_COUNT, EffectParam, INSTRUMENT_DEVICE, MIXER_DEVICE, ParamId, ParamInfo,
     effect_params, track_params,

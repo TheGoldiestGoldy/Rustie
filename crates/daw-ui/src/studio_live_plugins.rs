@@ -151,10 +151,7 @@ fn decode_state_for_insert(
         state.plugin_uid == insert.class_id
     };
     if !state.plugin_uid.is_empty() && !same_class {
-        return Err(format!(
-            "Saved state belongs to plugin '{}' rather than '{}'",
-            state.plugin_uid, insert.class_id
-        ));
+        return Err("Saved state belongs to a different plug-in".into());
     }
     let bytes = state.decode(format)?;
     Ok((!bytes.is_empty()).then_some(bytes))
@@ -475,9 +472,9 @@ mod live_clap_tests {
                     .unwrap(),
             ),
         };
-        assert!(decode_state_for_insert(&insert, FORMAT_CLAP)
-            .unwrap_err()
-            .contains("foreign.class"));
+        let mismatch = decode_state_for_insert(&insert, FORMAT_CLAP).unwrap_err();
+        assert_eq!(mismatch, "Saved state belongs to a different plug-in");
+        assert!(!mismatch.contains("foreign.class"));
         assert!(decode_state_for_insert(&insert, FORMAT_VST3).is_err());
 
         insert.state.as_mut().unwrap().plugin_uid = "our.class".to_owned();

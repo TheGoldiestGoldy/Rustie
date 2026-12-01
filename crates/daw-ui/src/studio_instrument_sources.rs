@@ -22,6 +22,8 @@ struct InstrumentSources<'a> {
     native_samples: &'a mut NativeSampleCache,
     drum_rack_handles: &'a mut HashMap<u64, DrumRackHandle>,
     sampler_handles: &'a mut HashMap<u64, SamplerHandle>,
+    multi_samples: &'a mut MultiSampleCache,
+    multi_handles: &'a mut HashMap<u64, MultiSamplerHandle>,
 }
 
 impl InstrumentSources<'_> {
@@ -100,6 +102,14 @@ impl InstrumentSources<'_> {
                         )),
                     })
                 }
+                daw_core::MULTISAMPLER_BANK => build_multisampler_source(
+                    self.multi_samples,
+                    self.multi_handles,
+                    self.sample_rate,
+                    track_id,
+                    instrument.multisampler.as_ref()?,
+                    !enable_live,
+                ),
                 daw_core::SAMPLER_BANK => {
                     let fallback = daw_core::SamplerState::default();
                     let state = instrument.sampler.as_ref().unwrap_or(&fallback);
