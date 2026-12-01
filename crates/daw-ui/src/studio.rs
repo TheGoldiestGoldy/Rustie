@@ -328,6 +328,10 @@ pub struct Studio {
     clip_resize_drag: Option<ClipTrimEdge>,
     clip_resize_preview: Option<(u64, f32)>,
     clip_clipboard: Vec<(u64, Clip)>,
+    /// A copied channel (track). Paste always makes a new channel.
+    channel_clipboard: Option<ChannelClipboard>,
+    /// Whether Ctrl+C / Ctrl+V / Ctrl+D act on clips or on the channel.
+    edit_focus: EditFocus,
     /// Arrangement notes and automation the engine's sequencer plays now.
     schedule: ArrangementSchedule,
     /// Build counter for sequencers sent to the engine (newest wins there).
@@ -748,7 +752,7 @@ impl Studio {
             status: "Ready • Start with ▶ Play to hear the built-in MIDI demo".into(),
             zoom: 56.0,
             snap: true,
-            grid: ArrangeGrid::Sixteenth,
+            grid: load_arrange_grid(),
             selected_tracks: Vec::new(),
             piano_zoom: PIANO_ZOOM_DEFAULT,
             audio_zoom: 1.0,
@@ -763,6 +767,8 @@ impl Studio {
             clip_resize_drag: None,
             clip_resize_preview: None,
             clip_clipboard: Vec::new(),
+            channel_clipboard: None,
+            edit_focus: EditFocus::Clips,
             schedule: ArrangementSchedule::default(),
             sequencer_revision: 0,
             display_loop: None,
@@ -2441,18 +2447,7 @@ impl eframe::App for Studio {
                 key_down,
             ) = keys;
             if command {
-                if key_c {
-                    self.copy_selected_clip();
-                }
-                if key_v {
-                    self.paste_clip();
-                }
-                if key_x && self.copy_selected_clip() {
-                    self.delete_selected_clip();
-                }
-                if key_d {
-                    self.duplicate_selected_clip();
-                }
+                self.edit_shortcut(key_c, key_v, key_x, key_d);
                 if key_zoom_in || key_zoom_out {
                     let pointer = ctx.input(|input| input.pointer.latest_pos());
                     self.request_keyboard_zoom(pointer, key_zoom_in);
@@ -2890,6 +2885,7 @@ include!("studio_track_node_tests.rs");
 include!("studio_input_picker.rs");
 include!("studio_plugins_menu.rs");
 include!("studio_channel.rs");
+include!("studio_channel_clipboard.rs");
 
 #[cfg(test)]
 mod sample_rate_selection_tests {
