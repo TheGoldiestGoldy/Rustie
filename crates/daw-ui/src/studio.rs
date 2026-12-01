@@ -239,6 +239,8 @@ pub struct Studio {
     drum_rack_handles: HashMap<u64, DrumRackHandle>,
     sampler_handles: HashMap<u64, SamplerHandle>,
     drum_ui: DrumRackUi,
+    /// Step sequencer view state (studio_steps.rs).
+    step_ui: StepUi,
     sampler_ui: SamplerUi,
     keyboard_mouse_note: Option<(u32, u8)>,
     keyboard_held: HashMap<egui::Key, (u32, u8)>,
@@ -688,6 +690,7 @@ impl Studio {
             drum_rack_handles: HashMap::new(),
             sampler_handles: HashMap::new(),
             drum_ui: DrumRackUi::default(),
+            step_ui: StepUi::default(),
             sampler_ui: SamplerUi::default(),
             keyboard_mouse_note: None,
             keyboard_held: HashMap::new(),
@@ -2283,6 +2286,9 @@ impl Studio {
                         ui.weak("Track");
                     } else if let Some((track, _)) = self.selected_clip_pair() {
                         ui.label(&track.name).help("CLIP TRACK", "The track that holds the clip being edited.");
+                        if self.detail == Detail::Clip {
+                            self.step_view_switch(ui);
+                        }
                     } else {
                         ui.weak("Select a clip");
                     }
@@ -2303,8 +2309,12 @@ impl Studio {
                     track.id, track.name.clone(), clip.clone()
                 ));
                 match selection {
-                    Some((_, _, clip)) if matches!(clip.kind, ClipKind::Midi(_)) => {
-                        self.piano_editor(ui, &clip);
+                    Some((track_id, _, clip)) if matches!(clip.kind, ClipKind::Midi(_)) => {
+                        if self.clip_shows_steps(&clip) {
+                            self.step_editor(ui, track_id, &clip);
+                        } else {
+                            self.piano_editor(ui, &clip);
+                        }
                     }
                     Some((track_id, name, clip @ Clip {
                         kind: ClipKind::Audio(_), ..
@@ -2918,6 +2928,7 @@ include!("studio_channel.rs");
 include!("studio_stress_tests.rs");
 include!("studio_channel_clipboard.rs");
 include!("studio_settings.rs");
+include!("studio_steps.rs");
 
 #[cfg(test)]
 mod sample_rate_selection_tests {

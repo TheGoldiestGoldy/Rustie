@@ -76,7 +76,7 @@ impl MidiTake {
                 note.start.ticks().saturating_add(note.duration.ticks()))
                 .max().unwrap_or(0)
         ).max(1);
-        let clip = MidiClip { notes: self.notes, controllers: self.controllers.into_values().collect() };
+        let clip = MidiClip { notes: self.notes, controllers: self.controllers.into_values().collect(), step_view: None };
         (self.track_id, clip, duration)
     }
 }

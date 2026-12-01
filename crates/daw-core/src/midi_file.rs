@@ -122,6 +122,7 @@ impl Builder {
         let clip = MidiClip {
             notes: self.notes,
             controllers: self.lanes.into_values().collect(),
+            step_view: None,
         };
         Some((self.name, self.program, self.bend_range, clip, length))
     }
