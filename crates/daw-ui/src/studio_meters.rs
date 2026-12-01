@@ -30,16 +30,14 @@ impl Studio {
             TrackKind::Midi => {
                 nodes.extend(Self::track_midi_node(track.id).ok());
                 nodes.extend(Self::live_audio_bus_node(track.id).ok());
-                for clip in track.session_slots.values() {
-                    nodes.extend(Self::track_midi_node(clip.id).ok());
+                if !track.session_slots.is_empty() {
+                    nodes.extend(Self::session_midi_node(track.id).ok());
                 }
             }
             TrackKind::Group => nodes.extend(Self::group_node(track.id).ok()),
             _ => {
+                // Arrangement lane and Session lane share this node id.
                 nodes.extend(Self::track_audio_node(track.id).ok());
-                for clip in track.session_slots.values() {
-                    nodes.extend(Self::clip_audio_node(clip.id).ok());
-                }
             }
         }
         nodes

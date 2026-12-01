@@ -431,15 +431,18 @@ fn drum_rack_and_sampler_render_trigger_and_edit_without_allocations() {
 #[test]
 fn session_scene_queue_saturation_replacement_cancel_and_midi_without_ui_callbacks() {
     use daw_core::{Clip, ClipKind, MidiClip, MidiNote, MusicalTime, PPQ, TempoMap};
-    use daw_engine::session::{SessionClock, SessionLaunch, SessionVoice, TrackLaunch};
+    use daw_engine::session::{
+        SessionClock, SessionLane, SessionLaunch, SessionVoice, TrackLaunch,
+    };
     use std::sync::Arc;
 
     let rate = 48_000;
     let clock = Arc::new(SessionClock::new(&TempoMap::default(), rate).unwrap());
     let mut builder = GraphBuilder::new(rate);
     let mut meters = Vec::new();
-    for (id, track) in [(1, 0), (2, 0), (3, 1), (4, 1)] {
-        let mut node = NodeSpec::midi(id);
+    // One lane node per track: clips 1 and 2 on track 0, 3 and 4 on track 1.
+    let mut lanes: [Vec<SessionVoice>; 2] = Default::default();
+    for (id, track) in [(1u64, 0usize), (2, 0), (3, 1), (4, 1)] {
         let clip = Clip {
             id: id.into(),
             start: MusicalTime::ZERO,
@@ -457,9 +460,14 @@ fn session_scene_queue_saturation_replacement_cancel_and_midi_without_ui_callbac
                 ..Default::default()
             }),
         };
-        let voice = SessionVoice::new(clock.clone(), track, &clip, None);
+        let voice = SessionVoice::new(&clip);
         meters.push(voice.meter());
-        node.session = Some(voice);
+        lanes[track].push(voice);
+    }
+    for (track, voices) in lanes.into_iter().enumerate() {
+        let id = track as u32 + 1;
+        let mut node = NodeSpec::midi(id);
+        node.session = Some(SessionLane::new(clock.clone(), track, voices, None));
         builder.add_node(node).route(id, 99, 1.0);
     }
     builder.add_node(NodeSpec::master(99));
@@ -519,7 +527,7 @@ fn session_scene_queue_saturation_replacement_cancel_and_midi_without_ui_callbac
 #[test]
 fn session_audio_loop_reanchors_at_absolute_ticks_across_tempo_change() {
     use daw_core::{AudioClip, Clip, ClipKind, MusicalTime, PPQ, Tempo, TempoMap};
-    use daw_engine::session::{SessionClock, SessionVoice};
+    use daw_engine::session::{SessionClock, SessionLane, SessionVoice};
     use std::sync::Arc;
 
     let mut map = TempoMap::new(Tempo::from_bpm(137.125).unwrap());
@@ -545,9 +553,7 @@ fn session_audio_loop_reanchors_at_absolute_ticks_across_tempo_change() {
         scale_override: None,
         groove: None,
     };
-    let mut node = NodeSpec::audio(
-        10,
-        Source::LoopedSamples {
+    let looped = Source::LoopedSamples {
             frames: vec![
                 StereoFrame {
                     left: 0.5,
@@ -562,9 +568,14 @@ fn session_audio_loop_reanchors_at_absolute_ticks_across_tempo_change() {
             gain: 1.0,
             fade_in_frames: 32,
             fade_out_frames: 32,
-        },
-    );
-    node.session = Some(SessionVoice::new(clock, 0, &clip, Some(0)));
+    };
+    let mut node = NodeSpec::audio(10, Source::Silence);
+    node.session = Some(SessionLane::new(
+        clock,
+        0,
+        vec![SessionVoice::new(&clip).with_audio(looped)],
+        Some((10, 0)),
+    ));
     let mut builder = GraphBuilder::new(rate);
     builder
         .add_node(node)
@@ -910,7 +921,7 @@ fn swung_session_midi_loops_without_allocating() {
     use daw_core::{
         Clip, ClipKind, GrooveGrid, GroovePlan, MidiClip, MidiNote, MusicalTime, PPQ, TempoMap,
     };
-    use daw_engine::session::{SessionClock, SessionVoice};
+    use daw_engine::session::{SessionClock, SessionLane, SessionVoice};
     use std::sync::Arc;
 
     let rate = 48_000;
@@ -936,14 +947,11 @@ fn swung_session_midi_loops_without_allocating() {
     // Swung times are computed here, before the render thread runs.
     let plan = GroovePlan::swing(62.0, GrooveGrid::Sixteenth);
     let mut node = NodeSpec::midi(5);
-    node.session = Some(SessionVoice::new_grooved(
+    node.session = Some(SessionLane::new(
         clock,
         0,
-        &clip,
-        Some(0),
-        plan.as_ref(),
-        None,
-        &map,
+        vec![SessionVoice::new_grooved(&clip, plan.as_ref(), None, &map)],
+        Some((5, 0)),
     ));
     let mut builder = GraphBuilder::new(rate);
     builder
@@ -968,7 +976,7 @@ fn controller_lanes_bend_and_mod_render_and_reset_without_allocating() {
         Clip, ClipKind, ControllerTarget, MidiClip, MidiNote, MusicalTime, PPQ, TempoMap,
     };
     use daw_engine::live_plugin::LiveMidiMessage;
-    use daw_engine::session::{SessionClock, SessionVoice};
+    use daw_engine::session::{SessionClock, SessionLane, SessionVoice};
     use std::sync::Arc;
 
     let rate = 48_000;
@@ -1013,7 +1021,12 @@ fn controller_lanes_bend_and_mod_render_and_reset_without_allocating() {
         )),
     };
     node.apply_pitch_bend_range(12);
-    node.session = Some(SessionVoice::new(clock, 0, &clip, Some(0)));
+    node.session = Some(SessionLane::new(
+        clock,
+        0,
+        vec![SessionVoice::new(&clip)],
+        Some((7, 0)),
+    ));
     let mut builder = GraphBuilder::new(rate);
     builder
         .add_node(node)

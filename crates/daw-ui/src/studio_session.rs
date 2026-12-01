@@ -42,9 +42,9 @@ impl Studio {
             .iter()
             .map(|t| t.session_slots.len())
             .sum::<usize>()
-            >= MAX_SESSION_CLIPS
+            >= MAX_SESSION_SLOTS
         {
-            self.error = Some(format!("Session clip limit reached ({MAX_SESSION_CLIPS})"));
+            self.error = Some(format!("Session clip limit reached ({MAX_SESSION_SLOTS})"));
             return;
         }
         let Some(track) = self.project.track_mut(track_id) else {
