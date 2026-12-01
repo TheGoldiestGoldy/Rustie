@@ -2,6 +2,7 @@
 //! Mutable edit history stays off the eventual real-time audio callback.
 #![forbid(unsafe_code)]
 
+pub mod beat_fx;
 pub mod commands;
 pub mod controllers;
 pub mod drum_rack;
@@ -26,6 +27,9 @@ pub use controllers::{
 };
 pub use drum_rack::{
     DRUM_FIRST_NOTE, DRUM_PADS, DRUM_RACK_BANK, DrumPad, DrumRackState, SAMPLER_BANK, SampleRef,
+};
+pub use beat_fx::{
+    BeatFxParams, DelaySync, FilterMode, LfoShape, LfoSync, SatCurve, choice_at, choice_index,
 };
 pub use groove::{
     ClipGroove, GrooveGrid, GroovePlan, GrooveSettings, GrooveTemplate, GroovedNote, PitchGrooves,

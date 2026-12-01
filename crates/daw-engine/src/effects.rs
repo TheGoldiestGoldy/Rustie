@@ -12,6 +12,7 @@ use std::sync::Arc;
 use daw_core::model::{BuiltinEffect, BuiltinEffectKind};
 use daw_core::{EFFECT_PARAM_COUNT, EffectParam as P};
 
+use crate::beat_effects::{Bitcrusher, Delay, Filter, Limiter, RackTempo, Saturator};
 use crate::graph::StereoFrame;
 use crate::live_plugin::{LiveMidiMessage, LivePluginEffect};
 use crate::params::{EffectParams, Geometric, Linear};
@@ -51,6 +52,9 @@ impl KeyInputs {
 #[derive(Debug, Default)]
 pub struct EffectRack {
     units: Vec<RackUnit>,
+    /// Song position (frames) of the next frame, for tempo-synced LFOs.
+    /// Set by [`Self::begin_block_at`], advanced by every processed frame.
+    position: u64,
 }
 
 /// One insert: its DSP plus, for built-in units, the shared live
@@ -67,7 +71,12 @@ struct RackUnit {
 impl EffectRack {
     /// Build with private parameter banks (offline renders, tests).
     pub fn prepare(specs: &[BuiltinEffect], sample_rate: u32) -> Self {
-        Self::prepare_shared(specs, sample_rate, |_, spec| {
+        Self::prepare_with_tempo(specs, sample_rate, RackTempo::default())
+    }
+
+    /// [`Self::prepare`] for a project tempo (DELAY and FILTER sync to it).
+    pub fn prepare_with_tempo(specs: &[BuiltinEffect], sample_rate: u32, tempo: RackTempo) -> Self {
+        Self::prepare_shared_with_tempo(specs, sample_rate, tempo, |_, spec| {
             Arc::new(EffectParams::from_effect(spec))
         })
     }
@@ -77,6 +86,16 @@ impl EffectRack {
     pub fn prepare_shared(
         specs: &[BuiltinEffect],
         sample_rate: u32,
+        params_for: impl FnMut(usize, &BuiltinEffect) -> Arc<EffectParams>,
+    ) -> Self {
+        Self::prepare_shared_with_tempo(specs, sample_rate, RackTempo::default(), params_for)
+    }
+
+    /// [`Self::prepare_shared`] for a project tempo.
+    pub fn prepare_shared_with_tempo(
+        specs: &[BuiltinEffect],
+        sample_rate: u32,
+        tempo: RackTempo,
         mut params_for: impl FnMut(usize, &BuiltinEffect) -> Arc<EffectParams>,
     ) -> Self {
         let units = specs
@@ -101,6 +120,25 @@ impl EffectRack {
                             .map(|config| KeyPath::new(slot, config, sample_rate));
                         EffectUnit::Compressor(Box::new(comp))
                     }
+                    BuiltinEffectKind::Delay => EffectUnit::Delay(Box::new(Delay::new(
+                        &params.load(),
+                        sample_rate,
+                        tempo,
+                    ))),
+                    BuiltinEffectKind::Filter => EffectUnit::Filter(Box::new(Filter::new(
+                        &params.load(),
+                        sample_rate,
+                        tempo,
+                    ))),
+                    BuiltinEffectKind::Saturator => EffectUnit::Saturator(Box::new(
+                        Saturator::new(&params.load(), sample_rate),
+                    )),
+                    BuiltinEffectKind::Limiter => {
+                        EffectUnit::Limiter(Box::new(Limiter::new(&params.load(), sample_rate)))
+                    }
+                    BuiltinEffectKind::Bitcrusher => {
+                        EffectUnit::Bitcrusher(Bitcrusher::new(&params.load(), sample_rate))
+                    }
                 };
                 RackUnit {
                     uid: spec.uid,
@@ -110,7 +148,13 @@ impl EffectRack {
                 }
             })
             .collect();
-        Self { units }
+        Self { units, position: 0 }
+    }
+
+    /// Frames of delay the rack's built-in units add (LIMITER lookahead,
+    /// SATURATOR oversampling). Fixed per graph: PDC compensates it.
+    pub fn latency_samples(&self) -> usize {
+        self.units.iter().map(|unit| unit.unit.latency()).sum()
     }
 
     /// Connect an already-created, isolated CLAP realtime bridge after the
@@ -127,6 +171,14 @@ impl EffectRack {
     /// Pick up knob edits: once per block (or per frame on the frame path).
     /// Reads a unit's parameters only when its generation moved.
     /// Realtime-safe: atomics only.
+    /// [`Self::begin_block`] for a block whose first frame is `position`
+    /// on the song timeline (synced LFOs read their phase from it).
+    #[inline]
+    pub fn begin_block_at(&mut self, position: u64) {
+        self.position = position;
+        self.begin_block();
+    }
+
     #[inline]
     pub fn begin_block(&mut self) {
         for rack_unit in &mut self.units {
@@ -143,9 +195,11 @@ impl EffectRack {
 
     #[inline]
     pub fn process(&mut self, input: StereoFrame) -> StereoFrame {
+        let position = self.position;
+        self.position = position.wrapping_add(1);
         self.units
             .iter_mut()
-            .fold(input, |frame, unit| unit.unit.process(frame))
+            .fold(input, |frame, unit| unit.unit.process(frame, position))
     }
 
     /// Like [`Self::process`], but a compressor with a sidechain config whose
@@ -153,11 +207,13 @@ impl EffectRack {
     /// Compressors without a key, or whose source is missing, self-key.
     #[inline]
     pub fn process_keyed(&mut self, input: StereoFrame, keys: &KeyInputs) -> StereoFrame {
+        let position = self.position;
+        self.position = position.wrapping_add(1);
         self.units
             .iter_mut()
             .fold(input, |frame, unit| match &mut unit.unit {
                 EffectUnit::Compressor(comp) => comp.process_keyed(frame, keys),
-                other => other.process(frame),
+                other => other.process(frame, position),
             })
     }
 
@@ -211,24 +267,38 @@ impl EffectRack {
         }
     }
 
-    /// Deepest compressor gain reduction (positive dB) since the last call,
-    /// then restart the measurement. 0 when the rack has no compressor.
+    /// Deepest compressor or limiter gain reduction (positive dB) since the
+    /// last call, then restart the measurement. 0 when the rack has neither.
     /// Realtime-safe: reads and clears plain fields.
     pub fn take_gain_reduction_db(&mut self) -> f32 {
         let mut deepest = 0.0_f32;
         for unit in &mut self.units {
-            if let EffectUnit::Compressor(comp) = &mut unit.unit {
-                deepest = deepest.max(comp.peak_reduction_db);
-                comp.peak_reduction_db = 0.0;
+            match &mut unit.unit {
+                EffectUnit::Compressor(comp) => {
+                    deepest = deepest.max(comp.peak_reduction_db);
+                    comp.peak_reduction_db = 0.0;
+                }
+                EffectUnit::Limiter(limiter) => {
+                    if limiter.min_gain < 1.0 {
+                        deepest = deepest.max(-20.0 * limiter.min_gain.max(1e-6).log10());
+                    }
+                    limiter.min_gain = 1.0;
+                }
+                _ => {}
             }
         }
         deepest
     }
 
+    /// Whether the rack holds a unit with a gain-reduction meter (COMP or
+    /// LIMITER).
     pub fn has_compressor(&self) -> bool {
-        self.units
-            .iter()
-            .any(|unit| matches!(unit.unit, EffectUnit::Compressor(_)))
+        self.units.iter().any(|unit| {
+            matches!(
+                unit.unit,
+                EffectUnit::Compressor(_) | EffectUnit::Limiter(_)
+            )
+        })
     }
 
     /// Whether the rack holds a live plug-in bridge.
@@ -279,16 +349,27 @@ enum EffectUnit {
     Eq8(Eq8),
     Reverb(Reverb),
     Compressor(Box<Compressor>),
+    Delay(Box<Delay>),
+    Filter(Box<Filter>),
+    Saturator(Box<Saturator>),
+    Limiter(Box<Limiter>),
+    Bitcrusher(Bitcrusher),
     Live(Box<LivePluginEffect>),
 }
 
 impl EffectUnit {
-    fn process(&mut self, frame: StereoFrame) -> StereoFrame {
+    /// `position`: song frame of this frame (synced FILTER LFO).
+    fn process(&mut self, frame: StereoFrame, position: u64) -> StereoFrame {
         match self {
             Self::Eq3(eq) => eq.process(frame),
             Self::Eq8(eq) => eq.process(frame),
             Self::Reverb(reverb) => reverb.process(frame),
             Self::Compressor(comp) => comp.process(frame),
+            Self::Delay(delay) => delay.process(frame),
+            Self::Filter(filter) => filter.process(frame, position),
+            Self::Saturator(saturator) => saturator.process(frame),
+            Self::Limiter(limiter) => limiter.process(frame),
+            Self::Bitcrusher(crusher) => crusher.process(frame),
             Self::Live(plugin) => plugin.process(frame),
         }
     }
@@ -298,6 +379,11 @@ impl EffectUnit {
             Self::Eq8(eq) => eq.reset(),
             Self::Reverb(reverb) => reverb.reset(),
             Self::Compressor(comp) => comp.reset(),
+            Self::Delay(delay) => delay.reset(),
+            Self::Filter(filter) => filter.reset(),
+            Self::Saturator(saturator) => saturator.reset(),
+            Self::Limiter(limiter) => limiter.reset(),
+            Self::Bitcrusher(crusher) => crusher.reset(),
             Self::Live(plugin) => plugin.reset(),
         }
     }
@@ -307,7 +393,20 @@ impl EffectUnit {
             Self::Eq8(eq) => eq.retarget(values),
             Self::Reverb(reverb) => reverb.retarget(values),
             Self::Compressor(comp) => comp.retarget(values),
+            Self::Delay(delay) => delay.retarget(values),
+            Self::Filter(filter) => filter.retarget(values),
+            Self::Saturator(saturator) => saturator.retarget(values),
+            Self::Limiter(limiter) => limiter.retarget(values),
+            Self::Bitcrusher(crusher) => crusher.retarget(values),
             Self::Live(_) => {}
+        }
+    }
+    /// Frames of delay this unit adds to the signal.
+    fn latency(&self) -> usize {
+        match self {
+            Self::Saturator(_) => crate::beat_effects::SATURATOR_LATENCY,
+            Self::Limiter(limiter) => limiter.latency(),
+            _ => 0,
         }
     }
     fn kind_tag(&self) -> Option<u8> {
@@ -316,6 +415,11 @@ impl EffectUnit {
             Self::Eq8(_) => Some(2),
             Self::Reverb(reverb) => Some(if reverb.guitar { 4 } else { 3 }),
             Self::Compressor(_) => Some(5),
+            Self::Delay(_) => Some(6),
+            Self::Filter(_) => Some(7),
+            Self::Saturator(_) => Some(8),
+            Self::Limiter(_) => Some(9),
+            Self::Bitcrusher(_) => Some(10),
             Self::Live(_) => None,
         }
     }
@@ -332,6 +436,20 @@ impl EffectUnit {
             }
             (Self::Reverb(a), Self::Reverb(b)) => a.copy_state_from(b),
             (Self::Compressor(a), Self::Compressor(b)) => {
+                a.copy_state_from(b);
+                true
+            }
+            (Self::Delay(a), Self::Delay(b)) => a.copy_state_from(b),
+            (Self::Filter(a), Self::Filter(b)) => {
+                a.copy_state_from(b);
+                true
+            }
+            (Self::Saturator(a), Self::Saturator(b)) => {
+                a.copy_state_from(b);
+                true
+            }
+            (Self::Limiter(a), Self::Limiter(b)) => a.copy_state_from(b),
+            (Self::Bitcrusher(a), Self::Bitcrusher(b)) => {
                 a.copy_state_from(b);
                 true
             }

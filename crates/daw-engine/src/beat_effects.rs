@@ -1,0 +1,1378 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Beat effects pack (marathon 06): DELAY, FILTER, SATURATOR, LIMITER and
+//! BITCRUSH. Original DSP from textbook building blocks (one-pole filters,
+//! a TPT state-variable filter, a windowed-sinc halfband, a sliding-minimum
+//! lookahead limiter).
+//!
+//! Every unit is stereo, allocates only in `new` (on the control thread)
+//! and reads its knobs from the effect's live parameter bank through
+//! `retarget`, like the EQ/COMP/reverb units in `effects.rs`.
+
+use daw_core::{
+    DelaySync, EFFECT_PARAM_COUNT, EffectParam as P, FilterMode, LfoShape, LfoSync, SatCurve,
+    choice_at,
+};
+
+use crate::graph::StereoFrame;
+use crate::params::{Geometric, Linear};
+
+type Values = [f32; EFFECT_PARAM_COUNT];
+
+/// Glide time of a knob change (seconds), as in `effects.rs`.
+const GLIDE_S: f32 = 0.02;
+/// Crossfade between delay read heads when the time changes.
+const DELAY_FADE_S: f32 = 0.02;
+/// Slowest tempo the delay buffer covers for synced times.
+const MIN_SYNC_BPM: f32 = 40.0;
+/// LIMITER lookahead (also its reported latency).
+pub const LIMITER_LOOKAHEAD_S: f32 = 0.0015;
+
+/// Project tempo the tempo-synced units are built for. A tempo change
+/// rebuilds the graph (structural).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RackTempo {
+    pub bpm: f32,
+    /// Quarter notes per bar (4 in 4/4, 3 in 6/8).
+    pub quarters_per_bar: f32,
+}
+
+impl Default for RackTempo {
+    fn default() -> Self {
+        Self {
+            bpm: 120.0,
+            quarters_per_bar: 4.0,
+        }
+    }
+}
+
+impl RackTempo {
+    fn bpm(self) -> f32 {
+        if self.bpm.is_finite() {
+            self.bpm.clamp(MIN_SYNC_BPM, 999.0)
+        } else {
+            120.0
+        }
+    }
+
+    fn quarters_per_bar(self) -> f32 {
+        if self.quarters_per_bar.is_finite() {
+            self.quarters_per_bar.clamp(1.0, 16.0)
+        } else {
+            4.0
+        }
+    }
+
+    /// Frames in `quarters` quarter notes at `rate`.
+    fn frames(self, quarters: f32, rate: f32) -> f32 {
+        quarters * 60.0 / self.bpm() * rate
+    }
+}
+
+fn glide_frames(seconds: f32, rate: f32) -> u32 {
+    (seconds * rate).round().max(1.0) as u32
+}
+
+fn finite_or(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() { value } else { fallback }
+}
+
+fn db_amp(db: f32) -> f32 {
+    10_f32.powf(db / 20.0)
+}
+
+/// One-pole low-pass coefficient for a cutoff in Hz.
+fn one_pole(hz: f32, rate: f32) -> f32 {
+    1.0 - (-std::f32::consts::TAU * hz / rate).exp()
+}
+
+// ---------------------------------------------------------------- DELAY
+
+/// Stereo delay with tempo-synced or free time, filtered feedback and
+/// ping-pong. Time changes crossfade two read heads over 20 ms.
+#[derive(Debug)]
+pub(crate) struct Delay {
+    left: Vec<f32>,
+    right: Vec<f32>,
+    write: usize,
+    rate: f32,
+    tempo: RackTempo,
+    /// Delay (frames) of the head being faded out, and of the one faded in.
+    current: f32,
+    next: f32,
+    /// A time that arrived during a fade; it starts when the fade ends.
+    pending: Option<f32>,
+    fade: f32,
+    fade_step: f32,
+    fading: bool,
+    feedback: Linear,
+    wet: Linear,
+    ping_pong: bool,
+    hp: f32,
+    lp: f32,
+    /// One-pole states: [hp low-pass L, R, lp L, R].
+    state: [f32; 4],
+    glide: u32,
+}
+
+impl Delay {
+    pub fn new(values: &Values, rate: u32, tempo: RackTempo) -> Self {
+        let rate = rate.max(1) as f32;
+        let longest_sync = RackTempo {
+            bpm: MIN_SYNC_BPM,
+            ..tempo
+        }
+        .frames(tempo.quarters_per_bar(), rate);
+        let len = (2.0 * rate).max(longest_sync).ceil() as usize + 4;
+        let mut delay = Self {
+            left: vec![0.0; len],
+            right: vec![0.0; len],
+            write: 0,
+            rate,
+            tempo,
+            current: 1.0,
+            next: 1.0,
+            pending: None,
+            fade: 0.0,
+            fade_step: 1.0 / (DELAY_FADE_S * rate).max(1.0),
+            fading: false,
+            feedback: Linear::new(0.0),
+            wet: Linear::new(0.0),
+            ping_pong: false,
+            hp: 0.0,
+            lp: 1.0,
+            state: [0.0; 4],
+            glide: glide_frames(GLIDE_S, rate),
+        };
+        delay.apply(values, 0);
+        delay.current = delay.target_frames(values);
+        delay.next = delay.current;
+        delay
+    }
+
+    /// Delay time in frames the knobs ask for.
+    fn target_frames(&self, values: &Values) -> f32 {
+        let sync = choice_at(&DelaySync::ALL, values[P::DelaySync.index()]);
+        let frames = match sync.quarters(self.tempo.quarters_per_bar()) {
+            Some(quarters) => self.tempo.frames(quarters, self.rate),
+            None => {
+                finite_or(values[P::DelayMs.index()], 375.0).clamp(1.0, 2000.0) * 0.001 * self.rate
+            }
+        };
+        frames.clamp(1.0, (self.left.len() - 2) as f32)
+    }
+
+    fn apply(&mut self, values: &Values, glide: u32) {
+        self.feedback.set_target(
+            finite_or(values[P::Feedback.index()], 0.35).clamp(0.0, 0.95),
+            glide,
+        );
+        self.wet
+            .set_target(finite_or(values[P::Wet.index()], 0.25).clamp(0.0, 1.0), glide);
+        self.ping_pong = values[P::PingPong.index()] >= 0.5;
+        let nyquist = self.rate * 0.45;
+        let hp = finite_or(values[P::DelayHp.index()], 20.0).clamp(20.0, 2000.0);
+        let lp = finite_or(values[P::DelayLp.index()], 20_000.0).clamp(500.0, 20_000.0);
+        self.hp = one_pole(hp.min(nyquist), self.rate);
+        self.lp = if lp >= nyquist {
+            1.0
+        } else {
+            one_pole(lp, self.rate)
+        };
+    }
+
+    pub fn retarget(&mut self, values: &Values) {
+        self.apply(values, self.glide);
+        let target = self.target_frames(values);
+        if self.fading {
+            if target != self.next {
+                self.pending = Some(target);
+            }
+        } else if target != self.current {
+            self.start_fade(target);
+        }
+    }
+
+    fn start_fade(&mut self, target: f32) {
+        self.next = target;
+        self.fade = 0.0;
+        self.fading = true;
+    }
+
+    #[inline]
+    fn read(&self, frames: f32) -> (f32, f32) {
+        let len = self.left.len();
+        let whole = frames.floor();
+        let fraction = frames - whole;
+        let a = (self.write + len - whole as usize) % len;
+        let b = (a + len - 1) % len;
+        (
+            self.left[a] + (self.left[b] - self.left[a]) * fraction,
+            self.right[a] + (self.right[b] - self.right[a]) * fraction,
+        )
+    }
+
+    #[inline]
+    pub fn process(&mut self, frame: StereoFrame) -> StereoFrame {
+        let (mut echo_l, mut echo_r) = self.read(self.current);
+        if self.fading {
+            let (next_l, next_r) = self.read(self.next);
+            self.fade = (self.fade + self.fade_step).min(1.0);
+            echo_l += (next_l - echo_l) * self.fade;
+            echo_r += (next_r - echo_r) * self.fade;
+            if self.fade >= 1.0 {
+                self.current = self.next;
+                self.fading = false;
+                if let Some(target) = self.pending.take()
+                    && target != self.current
+                {
+                    self.start_fade(target);
+                }
+            }
+        }
+        // Feedback path: one-pole high-pass then low-pass, per channel.
+        let mut filter = |x: f32, channel: usize| {
+            self.state[channel] += self.hp * (x - self.state[channel]);
+            let high = x - self.state[channel];
+            self.state[2 + channel] += self.lp * (high - self.state[2 + channel]);
+            self.state[2 + channel]
+        };
+        let fb_l = filter(echo_l, 0);
+        let fb_r = filter(echo_r, 1);
+        for value in &mut self.state {
+            if !value.is_finite() || value.abs() < 1e-20 {
+                *value = 0.0;
+            }
+        }
+        let feedback = self.feedback.next();
+        let (write_l, write_r) = if self.ping_pong {
+            (
+                (frame.left + frame.right) * 0.5 + fb_r * feedback,
+                fb_l * feedback,
+            )
+        } else {
+            (frame.left + fb_l * feedback, frame.right + fb_r * feedback)
+        };
+        self.left[self.write] = if write_l.is_finite() { write_l } else { 0.0 };
+        self.right[self.write] = if write_r.is_finite() { write_r } else { 0.0 };
+        self.write = (self.write + 1) % self.left.len();
+        let wet = self.wet.next();
+        StereoFrame {
+            left: frame.left * (1.0 - wet) + echo_l * wet,
+            right: frame.right * (1.0 - wet) + echo_r * wet,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.left.fill(0.0);
+        self.right.fill(0.0);
+        self.state = [0.0; 4];
+    }
+
+    /// Continue `other` exactly; refuses a buffer of another size.
+    pub fn copy_state_from(&mut self, other: &Self) -> bool {
+        if self.left.len() != other.left.len() {
+            return false;
+        }
+        self.left.copy_from_slice(&other.left);
+        self.right.copy_from_slice(&other.right);
+        self.write = other.write;
+        self.current = other.current;
+        self.next = other.next;
+        self.pending = other.pending;
+        self.fade = other.fade;
+        self.fading = other.fading;
+        self.feedback = other.feedback;
+        self.wet = other.wet;
+        self.state = other.state;
+        true
+    }
+
+    #[cfg(test)]
+    pub fn delay_frames(&self) -> f32 {
+        if self.fading { self.next } else { self.current }
+    }
+}
+
+// ---------------------------------------------------------------- FILTER
+
+/// Butterworth Q of a single 12 dB stage and of the two 24 dB stages.
+const Q_12: f32 = std::f32::consts::FRAC_1_SQRT_2;
+const Q_24_A: f32 = 0.541_196_1;
+const Q_24_B: f32 = 1.306_563;
+/// RESONANCE 100% divides the damping by this much (Q x 20).
+const RESONANCE_SPAN: f32 = 0.95;
+/// Cutoff smoothing time constant.
+const CUTOFF_SMOOTH_S: f32 = 0.005;
+
+/// Topology-preserving-transform state-variable filter stage (Zavalishin,
+/// Simper). Unconditionally stable for any positive damping.
+#[derive(Clone, Copy, Debug, Default)]
+struct SvfStage {
+    ic1: [f32; 2],
+    ic2: [f32; 2],
+}
+
+impl SvfStage {
+    #[inline]
+    fn run(&mut self, x: f32, channel: usize, g: f32, k: f32, mode: FilterMode) -> f32 {
+        let a1 = 1.0 / (1.0 + g * (g + k));
+        let a2 = g * a1;
+        let a3 = g * a2;
+        let ic1 = self.ic1[channel];
+        let ic2 = self.ic2[channel];
+        let v3 = x - ic2;
+        let v1 = a1 * ic1 + a2 * v3;
+        let v2 = ic2 + a2 * ic1 + a3 * v3;
+        let mut s1 = 2.0 * v1 - ic1;
+        let mut s2 = 2.0 * v2 - ic2;
+        if !s1.is_finite() || !s2.is_finite() {
+            s1 = 0.0;
+            s2 = 0.0;
+        }
+        self.ic1[channel] = if s1.abs() < 1e-20 { 0.0 } else { s1 };
+        self.ic2[channel] = if s2.abs() < 1e-20 { 0.0 } else { s2 };
+        match mode {
+            FilterMode::LowPass => v2,
+            FilterMode::HighPass => x - k * v1 - v2,
+            FilterMode::BandPass => k * v1,
+            FilterMode::Notch => x - k * v1,
+        }
+    }
+}
+
+/// Magnitude (linear) of the filter at `hz` without LFO or drive, for tests
+/// and the UI: the bilinear-transformed analog prototype.
+pub fn filter_response(
+    mode: FilterMode,
+    slope_24: bool,
+    cutoff_hz: f32,
+    resonance: f32,
+    hz: f32,
+    rate: u32,
+) -> f32 {
+    let rate = rate.max(1) as f32;
+    let g = (std::f32::consts::PI * cutoff_hz.clamp(20.0, rate * 0.45) / rate).tan();
+    // Digital frequency mapped onto the prewarped analog axis.
+    let w = (std::f32::consts::PI * hz / rate).tan() / g;
+    let stage = |k: f32| {
+        let (re, im) = (1.0 - w * w, k * w);
+        let den = (re * re + im * im).sqrt().max(1e-12);
+        let num = match mode {
+            FilterMode::LowPass => 1.0,
+            FilterMode::HighPass => w * w,
+            FilterMode::BandPass => k * w,
+            FilterMode::Notch => (1.0 - w * w).abs(),
+        };
+        num / den
+    };
+    let (ka, kb) = dampings(slope_24, resonance);
+    if slope_24 { stage(ka) * stage(kb) } else { stage(kb) }
+}
+
+/// Damping of the fixed first stage (24 dB only) and the resonant stage.
+fn dampings(slope_24: bool, resonance: f32) -> (f32, f32) {
+    let squeeze = 1.0 - RESONANCE_SPAN * resonance.clamp(0.0, 1.0);
+    if slope_24 {
+        (1.0 / Q_24_A, squeeze / Q_24_B)
+    } else {
+        (1.0 / Q_12, squeeze / Q_12)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Filter {
+    rate: f32,
+    tempo: RackTempo,
+    mode: FilterMode,
+    slope_24: bool,
+    stages: [SvfStage; 2],
+    /// log2 of the cutoff, smoothed per sample toward `log_target`.
+    log_cutoff: f32,
+    log_target: f32,
+    smooth: f32,
+    resonance: Linear,
+    drive_db: Linear,
+    lfo_sync: LfoSync,
+    lfo_hz: f32,
+    lfo_depth: Linear,
+    lfo_shape: LfoShape,
+    /// Free-running LFO phase, 0..1.
+    phase: f64,
+    glide: u32,
+}
+
+impl Filter {
+    pub fn new(values: &Values, rate: u32, tempo: RackTempo) -> Self {
+        let rate = rate.max(1) as f32;
+        let mut filter = Self {
+            rate,
+            tempo,
+            mode: FilterMode::LowPass,
+            slope_24: true,
+            stages: [SvfStage::default(); 2],
+            log_cutoff: 0.0,
+            log_target: 0.0,
+            smooth: 1.0 - (-1.0 / (CUTOFF_SMOOTH_S * rate)).exp(),
+            resonance: Linear::new(0.0),
+            drive_db: Linear::new(0.0),
+            lfo_sync: LfoSync::Bar,
+            lfo_hz: 1.0,
+            lfo_depth: Linear::new(0.0),
+            lfo_shape: LfoShape::Sine,
+            phase: 0.0,
+            glide: glide_frames(GLIDE_S, rate),
+        };
+        filter.apply(values, 0);
+        filter.log_cutoff = filter.log_target;
+        filter
+    }
+
+    fn apply(&mut self, values: &Values, glide: u32) {
+        self.mode = choice_at(&FilterMode::ALL, values[P::FilterMode.index()]);
+        let slope_24 = values[P::Slope24.index()] >= 0.5;
+        if slope_24 && !self.slope_24 {
+            // The second stage starts from rest, not stale memory.
+            self.stages[1] = SvfStage::default();
+        }
+        self.slope_24 = slope_24;
+        self.log_target = finite_or(values[P::Cutoff.index()], 20_000.0)
+            .clamp(20.0, 20_000.0)
+            .log2();
+        self.resonance.set_target(
+            finite_or(values[P::Resonance.index()], 0.0).clamp(0.0, 1.0),
+            glide,
+        );
+        self.drive_db.set_target(
+            finite_or(values[P::FilterDrive.index()], 0.0).clamp(0.0, 24.0),
+            glide,
+        );
+        self.lfo_sync = choice_at(&LfoSync::ALL, values[P::LfoSync.index()]);
+        self.lfo_hz = finite_or(values[P::LfoHz.index()], 1.0).clamp(0.05, 20.0);
+        self.lfo_depth.set_target(
+            finite_or(values[P::LfoDepth.index()], 0.0).clamp(0.0, 1.0),
+            glide,
+        );
+        self.lfo_shape = choice_at(&LfoShape::ALL, values[P::LfoShape.index()]);
+    }
+
+    pub fn retarget(&mut self, values: &Values) {
+        self.apply(values, self.glide);
+    }
+
+    /// LFO value in -1..=1 for this frame. Synced rates read the phase off
+    /// the song position so every pass of a loop (and an export) is
+    /// identical; free rates run on.
+    #[inline]
+    fn lfo(&mut self, position: u64) -> f32 {
+        let phase = match self.lfo_sync.quarters(self.tempo.quarters_per_bar()) {
+            Some(quarters) => {
+                let period = f64::from(self.tempo.frames(quarters, self.rate)).max(1.0);
+                (position as f64 / period).fract()
+            }
+            None => {
+                let phase = self.phase;
+                self.phase = (self.phase + f64::from(self.lfo_hz / self.rate)).fract();
+                phase
+            }
+        } as f32;
+        match self.lfo_shape {
+            LfoShape::Sine => (std::f32::consts::TAU * phase).sin(),
+            LfoShape::Triangle => 1.0 - 4.0 * (phase - 0.5).abs(),
+            LfoShape::Square => {
+                if phase < 0.5 {
+                    1.0
+                } else {
+                    -1.0
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn process(&mut self, frame: StereoFrame, position: u64) -> StereoFrame {
+        self.log_cutoff += (self.log_target - self.log_cutoff) * self.smooth;
+        let depth = self.lfo_depth.next();
+        let modulation = if depth > 0.0 {
+            depth * 4.0 * self.lfo(position)
+        } else {
+            if self.lfo_sync == LfoSync::Free {
+                self.lfo(position);
+            }
+            0.0
+        };
+        let cutoff = (self.log_cutoff + modulation)
+            .exp2()
+            .clamp(20.0, (self.rate * 0.45).min(20_000.0));
+        let g = (std::f32::consts::PI * cutoff / self.rate).tan();
+        let (ka, kb) = dampings(self.slope_24, self.resonance.next());
+        let drive_db = self.drive_db.next();
+        let drive = (drive_db / 3.0).min(1.0);
+        let gain = db_amp(drive_db);
+        let mut channel = |x: f32, c: usize| {
+            let x = if drive > 0.0 {
+                x + ((x * gain).tanh() - x) * drive
+            } else {
+                x
+            };
+            if self.slope_24 {
+                let a = self.stages[0].run(x, c, g, ka, self.mode);
+                self.stages[1].run(a, c, g, kb, self.mode)
+            } else {
+                self.stages[0].run(x, c, g, kb, self.mode)
+            }
+        };
+        StereoFrame {
+            left: channel(frame.left, 0),
+            right: channel(frame.right, 1),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.stages = [SvfStage::default(); 2];
+        self.phase = 0.0;
+    }
+
+    pub fn copy_state_from(&mut self, other: &Self) {
+        self.stages = other.stages;
+        self.log_cutoff = other.log_cutoff;
+        self.resonance = other.resonance;
+        self.drive_db = other.drive_db;
+        self.lfo_depth = other.lfo_depth;
+        self.phase = other.phase;
+    }
+}
+
+// ---------------------------------------------------------------- SATURATOR
+
+/// Taps of the 2x halfband FIR (odd, centre tap at `HALFBAND_TAPS / 2`).
+const HALFBAND_TAPS: usize = 23;
+const HALFBAND_CENTRE: usize = HALFBAND_TAPS / 2;
+/// Latency of up- plus down-sampling at the base rate.
+pub const SATURATOR_LATENCY: usize = HALFBAND_CENTRE;
+/// Tone tilt crossover.
+const TILT_HZ: f32 = 800.0;
+/// DC blocker corner after the (asymmetric) shaper.
+const DC_HZ: f32 = 5.0;
+
+/// Blackman-windowed sinc halfband (cutoff a quarter of the 2x rate),
+/// normalized to unity DC gain.
+fn halfband() -> [f32; HALFBAND_TAPS] {
+    let mut taps = [0.0_f32; HALFBAND_TAPS];
+    let n = (HALFBAND_TAPS - 1) as f64;
+    for (k, tap) in taps.iter_mut().enumerate() {
+        let t = k as f64 - HALFBAND_CENTRE as f64;
+        let sinc = if t == 0.0 {
+            1.0
+        } else {
+            let x = std::f64::consts::PI * t / 2.0;
+            x.sin() / x
+        };
+        let phase = 2.0 * std::f64::consts::PI * k as f64 / n;
+        let window = 0.42 - 0.5 * phase.cos() + 0.08 * (2.0 * phase).cos();
+        *tap = (0.5 * sinc * window) as f32;
+    }
+    let sum: f32 = taps.iter().sum();
+    for tap in &mut taps {
+        *tap /= sum;
+    }
+    taps
+}
+
+#[inline]
+fn shape(curve: SatCurve, x: f32) -> f32 {
+    match curve {
+        SatCurve::Soft => x.tanh(),
+        SatCurve::Hard => x.clamp(-1.0, 1.0),
+        SatCurve::Tape => {
+            // Biased tanh: softer on one side (even harmonics), unity slope
+            // at zero; the DC it makes is removed after the decimator.
+            const BIAS: f32 = 0.2;
+            const BIAS_TANH: f32 = 0.197_375_32;
+            const SLOPE: f32 = 1.0 - BIAS_TANH * BIAS_TANH;
+            ((x + BIAS).tanh() - BIAS_TANH) / SLOPE
+        }
+    }
+}
+
+#[derive(Debug)]
+struct OversampleChannel {
+    /// Base-rate input history, newest at `input_pos`.
+    input: [f32; HALFBAND_TAPS],
+    input_pos: usize,
+    /// 2x-rate shaped history, newest at `shaped_pos`.
+    shaped: [f32; HALFBAND_TAPS],
+    shaped_pos: usize,
+    /// Dry signal delayed by the oversampler's latency.
+    dry: [f32; SATURATOR_LATENCY],
+    dry_pos: usize,
+    dc_x: f32,
+    dc_y: f32,
+    tilt: f32,
+}
+
+impl OversampleChannel {
+    fn new() -> Self {
+        Self {
+            input: [0.0; HALFBAND_TAPS],
+            input_pos: 0,
+            shaped: [0.0; HALFBAND_TAPS],
+            shaped_pos: 0,
+            dry: [0.0; SATURATOR_LATENCY],
+            dry_pos: 0,
+            dc_x: 0.0,
+            dc_y: 0.0,
+            tilt: 0.0,
+        }
+    }
+
+    #[inline]
+    fn input_at(&self, age: usize) -> f32 {
+        self.input[(self.input_pos + HALFBAND_TAPS - age) % HALFBAND_TAPS]
+    }
+
+    #[inline]
+    fn push_shaped(&mut self, value: f32) {
+        self.shaped_pos = (self.shaped_pos + 1) % HALFBAND_TAPS;
+        self.shaped[self.shaped_pos] = value;
+    }
+
+    /// Upsample `x` 2x, shape both samples, decimate back. Returns the
+    /// shaped sample and the dry sample, both `SATURATOR_LATENCY` late.
+    #[inline]
+    fn run(&mut self, x: f32, taps: &[f32; HALFBAND_TAPS], curve: SatCurve, drive: f32) -> (f32, f32) {
+        self.input_pos = (self.input_pos + 1) % HALFBAND_TAPS;
+        self.input[self.input_pos] = x;
+        // Zero-stuffed input filtered by 2*h: the even phase uses the even
+        // taps, the odd phase only the centre tap (halfband zeros).
+        let mut even = 0.0;
+        for k in (0..HALFBAND_TAPS).step_by(2) {
+            even += taps[k] * self.input_at(k / 2);
+        }
+        let even = 2.0 * even;
+        let odd = 2.0 * taps[HALFBAND_CENTRE] * self.input_at(HALFBAND_CENTRE / 2);
+        self.push_shaped(shape(curve, even * drive));
+        // Decimate on the even phase.
+        let mut out = 0.0;
+        for (k, tap) in taps.iter().enumerate() {
+            if k % 2 == 0 || k == HALFBAND_CENTRE {
+                out += tap * self.shaped[(self.shaped_pos + HALFBAND_TAPS - k) % HALFBAND_TAPS];
+            }
+        }
+        self.push_shaped(shape(curve, odd * drive));
+        self.dry_pos = (self.dry_pos + 1) % self.dry.len();
+        let dry = self.dry[self.dry_pos];
+        self.dry[self.dry_pos] = x;
+        (out, dry)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Saturator {
+    taps: [f32; HALFBAND_TAPS],
+    channels: [OversampleChannel; 2],
+    curve: SatCurve,
+    drive: Geometric,
+    low: Geometric,
+    high: Geometric,
+    output: Geometric,
+    wet: Linear,
+    dc: f32,
+    tilt: f32,
+    glide: u32,
+}
+
+impl Saturator {
+    pub fn new(values: &Values, rate: u32) -> Self {
+        let rate = rate.max(1) as f32;
+        let mut saturator = Self {
+            taps: halfband(),
+            channels: [OversampleChannel::new(), OversampleChannel::new()],
+            curve: SatCurve::Soft,
+            drive: Geometric::new(1.0),
+            low: Geometric::new(1.0),
+            high: Geometric::new(1.0),
+            output: Geometric::new(1.0),
+            wet: Linear::new(1.0),
+            dc: 1.0 - std::f32::consts::TAU * DC_HZ / rate,
+            tilt: one_pole(TILT_HZ, rate),
+            glide: glide_frames(GLIDE_S, rate),
+        };
+        saturator.apply(values, 0);
+        saturator
+    }
+
+    fn apply(&mut self, values: &Values, glide: u32) {
+        self.curve = choice_at(&SatCurve::ALL, values[P::SatCurve.index()]);
+        let drive = finite_or(values[P::SatDrive.index()], 6.0).clamp(0.0, 36.0);
+        let tone = finite_or(values[P::SatTone.index()], 0.0).clamp(-6.0, 6.0);
+        let output = finite_or(values[P::SatOutput.index()], 0.0).clamp(-24.0, 6.0);
+        self.drive.set_target(db_amp(drive), glide);
+        self.low.set_target(db_amp(-tone), glide);
+        self.high.set_target(db_amp(tone), glide);
+        self.output.set_target(db_amp(output), glide);
+        self.wet
+            .set_target(finite_or(values[P::Wet.index()], 1.0).clamp(0.0, 1.0), glide);
+    }
+
+    pub fn retarget(&mut self, values: &Values) {
+        self.apply(values, self.glide);
+    }
+
+    #[inline]
+    pub fn process(&mut self, frame: StereoFrame) -> StereoFrame {
+        let drive = self.drive.next();
+        let low = self.low.next();
+        let high = self.high.next();
+        let output = self.output.next();
+        let wet = self.wet.next();
+        let (curve, dc, tilt) = (self.curve, self.dc, self.tilt);
+        let mut out = [0.0; 2];
+        for (c, x) in [frame.left, frame.right].into_iter().enumerate() {
+            let channel = &mut self.channels[c];
+            let (shaped, dry) = channel.run(x, &self.taps, curve, drive);
+            // DC blocker.
+            let blocked = shaped - channel.dc_x + dc * channel.dc_y;
+            channel.dc_x = shaped;
+            channel.dc_y = if blocked.is_finite() && blocked.abs() > 1e-20 {
+                blocked
+            } else {
+                0.0
+            };
+            // Tilt: lows one way, highs the other.
+            channel.tilt += tilt * (channel.dc_y - channel.tilt);
+            if !channel.tilt.is_finite() || channel.tilt.abs() < 1e-20 {
+                channel.tilt = 0.0;
+            }
+            let toned = channel.tilt * low + (channel.dc_y - channel.tilt) * high;
+            out[c] = dry * (1.0 - wet) + toned * output * wet;
+        }
+        StereoFrame {
+            left: out[0],
+            right: out[1],
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.channels = [OversampleChannel::new(), OversampleChannel::new()];
+    }
+
+    pub fn copy_state_from(&mut self, other: &Self) {
+        for (channel, source) in self.channels.iter_mut().zip(&other.channels) {
+            channel.input = source.input;
+            channel.input_pos = source.input_pos;
+            channel.shaped = source.shaped;
+            channel.shaped_pos = source.shaped_pos;
+            channel.dry = source.dry;
+            channel.dry_pos = source.dry_pos;
+            channel.dc_x = source.dc_x;
+            channel.dc_y = source.dc_y;
+            channel.tilt = source.tilt;
+        }
+        self.drive = other.drive;
+        self.low = other.low;
+        self.high = other.high;
+        self.output = other.output;
+        self.wet = other.wet;
+    }
+}
+
+// ---------------------------------------------------------------- LIMITER
+
+/// Lookahead in frames at `rate` (the latency the limiter reports).
+pub fn limiter_lookahead(rate: u32) -> usize {
+    ((LIMITER_LOOKAHEAD_S * rate as f32).round() as usize).max(1)
+}
+
+/// Brickwall lookahead limiter: per-frame gain needed to keep the louder
+/// channel under the ceiling -> sliding minimum over the lookahead window ->
+/// release follower (instant down, exponential up) -> moving average over
+/// the same window, applied to the input delayed by the lookahead. The
+/// average of values that are all at or below a peak's gain reaches that
+/// gain exactly when the delayed peak arrives, so the gain ramps down
+/// smoothly instead of clipping. A final clamp absorbs float rounding.
+#[derive(Debug)]
+pub(crate) struct Limiter {
+    lookahead: usize,
+    /// Delayed input, `lookahead + 1` frames.
+    delay: Vec<StereoFrame>,
+    delay_pos: usize,
+    /// Monotonic deque of (frame, gain) for the sliding minimum.
+    min_frames: Vec<u64>,
+    min_gains: Vec<f32>,
+    min_head: usize,
+    min_len: usize,
+    /// Moving-average window.
+    average: Vec<f32>,
+    average_pos: usize,
+    sum: f64,
+    held: f32,
+    frame: u64,
+    release: f32,
+    rate: f32,
+    gain: Geometric,
+    ceiling: Linear,
+    glide: u32,
+    /// Lowest gain applied since the meter last read it.
+    pub min_gain: f32,
+}
+
+impl Limiter {
+    pub fn new(values: &Values, rate: u32) -> Self {
+        let lookahead = limiter_lookahead(rate);
+        let window = lookahead + 1;
+        let rate = rate.max(1) as f32;
+        let mut limiter = Self {
+            lookahead,
+            delay: vec![StereoFrame::ZERO; window],
+            delay_pos: 0,
+            min_frames: vec![0; window],
+            min_gains: vec![1.0; window],
+            min_head: 0,
+            min_len: 0,
+            average: vec![1.0; window],
+            average_pos: 0,
+            sum: window as f64,
+            held: 1.0,
+            frame: 0,
+            release: 0.0,
+            rate,
+            gain: Geometric::new(1.0),
+            ceiling: Linear::new(1.0),
+            glide: glide_frames(GLIDE_S, rate),
+            min_gain: 1.0,
+        };
+        limiter.apply(values, 0);
+        limiter
+    }
+
+    pub fn latency(&self) -> usize {
+        self.lookahead
+    }
+
+    fn apply(&mut self, values: &Values, glide: u32) {
+        let gain = finite_or(values[P::LimiterGain.index()], 0.0).clamp(0.0, 24.0);
+        let ceiling = finite_or(values[P::Ceiling.index()], -0.3).clamp(-12.0, 0.0);
+        let release_ms = finite_or(values[P::Release.index()], 100.0).clamp(10.0, 1000.0);
+        self.gain.set_target(db_amp(gain), glide);
+        self.ceiling.set_target(db_amp(ceiling), glide);
+        self.release = (-1.0 / (release_ms * 0.001 * self.rate)).exp();
+    }
+
+    pub fn retarget(&mut self, values: &Values) {
+        self.apply(values, self.glide);
+    }
+
+    #[inline]
+    fn push_min(&mut self, gain: f32) -> f32 {
+        let window = self.min_gains.len();
+        // Drop larger-or-equal values from the back.
+        while self.min_len > 0 {
+            let back = (self.min_head + self.min_len - 1) % window;
+            if self.min_gains[back] >= gain {
+                self.min_len -= 1;
+            } else {
+                break;
+            }
+        }
+        // Drop the front once it leaves the window.
+        if self.min_len > 0 && self.min_frames[self.min_head] + window as u64 <= self.frame {
+            self.min_head = (self.min_head + 1) % window;
+            self.min_len -= 1;
+        }
+        let slot = (self.min_head + self.min_len) % window;
+        self.min_frames[slot] = self.frame;
+        self.min_gains[slot] = gain;
+        self.min_len += 1;
+        self.min_gains[self.min_head]
+    }
+
+    #[inline]
+    pub fn process(&mut self, frame: StereoFrame) -> StereoFrame {
+        let input = frame.scaled(self.gain.next());
+        let ceiling = self.ceiling.next();
+        let peak = input.left.abs().max(input.right.abs());
+        let needed = if peak.is_finite() && peak > ceiling {
+            ceiling / peak
+        } else if peak.is_finite() {
+            1.0
+        } else {
+            0.0
+        };
+        let minimum = self.push_min(needed);
+        self.frame += 1;
+        self.held = if minimum < self.held {
+            minimum
+        } else {
+            minimum + (self.held - minimum) * self.release
+        };
+        self.sum += f64::from(self.held) - f64::from(self.average[self.average_pos]);
+        self.average[self.average_pos] = self.held;
+        self.average_pos = (self.average_pos + 1) % self.average.len();
+        let gain = ((self.sum / self.average.len() as f64) as f32).clamp(0.0, 1.0);
+        self.min_gain = self.min_gain.min(gain);
+        // Delay line: write now, read the frame `lookahead` frames old.
+        self.delay[self.delay_pos] = if input.left.is_finite() && input.right.is_finite() {
+            input
+        } else {
+            StereoFrame::ZERO
+        };
+        self.delay_pos = (self.delay_pos + 1) % self.delay.len();
+        let delayed = self.delay[self.delay_pos];
+        StereoFrame {
+            left: (delayed.left * gain).clamp(-ceiling, ceiling),
+            right: (delayed.right * gain).clamp(-ceiling, ceiling),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.delay.fill(StereoFrame::ZERO);
+        self.min_len = 0;
+        self.average.fill(1.0);
+        self.sum = self.average.len() as f64;
+        self.held = 1.0;
+        self.min_gain = 1.0;
+    }
+
+    pub fn copy_state_from(&mut self, other: &Self) -> bool {
+        if self.delay.len() != other.delay.len() {
+            return false;
+        }
+        self.delay.copy_from_slice(&other.delay);
+        self.delay_pos = other.delay_pos;
+        self.min_frames.copy_from_slice(&other.min_frames);
+        self.min_gains.copy_from_slice(&other.min_gains);
+        self.min_head = other.min_head;
+        self.min_len = other.min_len;
+        self.average.copy_from_slice(&other.average);
+        self.average_pos = other.average_pos;
+        self.sum = other.sum;
+        self.held = other.held;
+        self.frame = other.frame;
+        self.gain = other.gain;
+        self.ceiling = other.ceiling;
+        self.min_gain = other.min_gain;
+        true
+    }
+}
+
+// ---------------------------------------------------------------- BITCRUSH
+
+/// Bit-depth reduction (continuous bits, no dither) after sample-and-hold
+/// downsampling.
+#[derive(Debug)]
+pub(crate) struct Bitcrusher {
+    bits: Linear,
+    downsample: f32,
+    wet: Linear,
+    counter: f32,
+    held: StereoFrame,
+    glide: u32,
+}
+
+impl Bitcrusher {
+    pub fn new(values: &Values, rate: u32) -> Self {
+        let mut crusher = Self {
+            bits: Linear::new(8.0),
+            downsample: 1.0,
+            wet: Linear::new(1.0),
+            counter: f32::MAX,
+            held: StereoFrame::ZERO,
+            glide: glide_frames(GLIDE_S, rate.max(1) as f32),
+        };
+        crusher.apply(values, 0);
+        crusher
+    }
+
+    fn apply(&mut self, values: &Values, glide: u32) {
+        self.bits
+            .set_target(finite_or(values[P::Bits.index()], 8.0).clamp(1.0, 16.0), glide);
+        self.downsample = finite_or(values[P::Downsample.index()], 1.0).clamp(1.0, 50.0);
+        self.wet
+            .set_target(finite_or(values[P::Wet.index()], 1.0).clamp(0.0, 1.0), glide);
+    }
+
+    pub fn retarget(&mut self, values: &Values) {
+        self.apply(values, self.glide);
+    }
+
+    #[inline]
+    pub fn process(&mut self, frame: StereoFrame) -> StereoFrame {
+        self.counter += 1.0;
+        if self.counter >= self.downsample {
+            self.counter -= self.downsample;
+            if self.counter >= self.downsample {
+                // After a reset (or a smaller factor): restart the grid.
+                self.counter = 0.0;
+            }
+            self.held = frame;
+        }
+        let levels = (self.bits.next() - 1.0).exp2();
+        let crush = |x: f32| (x * levels).round() / levels;
+        let wet = self.wet.next();
+        StereoFrame {
+            left: frame.left + (crush(self.held.left) - frame.left) * wet,
+            right: frame.right + (crush(self.held.right) - frame.right) * wet,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.counter = f32::MAX;
+        self.held = StereoFrame::ZERO;
+    }
+
+    pub fn copy_state_from(&mut self, other: &Self) {
+        self.bits = other.bits;
+        self.wet = other.wet;
+        self.counter = other.counter;
+        self.held = other.held;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use daw_core::{BuiltinEffect, BuiltinEffectKind};
+
+    use super::*;
+    use crate::effects::EffectRack;
+    use crate::params::EffectParams;
+
+    const RATE: u32 = 48_000;
+
+    fn spec(kind: BuiltinEffectKind) -> BuiltinEffect {
+        BuiltinEffect::new(kind)
+    }
+
+    fn mono(x: f32) -> StereoFrame {
+        StereoFrame { left: x, right: x }
+    }
+
+    fn sine(freq: f32, i: usize, amp: f32) -> f32 {
+        amp * (std::f32::consts::TAU * freq * i as f32 / RATE as f32).sin()
+    }
+
+    /// Steady-state gain (dB) of `rack` for a sine at `freq`.
+    fn sine_gain_db(rack: &mut EffectRack, freq: f32, amp: f32) -> f32 {
+        let settle = RATE as usize / 4;
+        let measure = RATE as usize / 4;
+        let (mut input, mut output) = (0.0_f64, 0.0_f64);
+        for i in 0..settle + measure {
+            let x = sine(freq, i, amp);
+            let y = rack.process(mono(x)).left;
+            if i >= settle {
+                input += f64::from(x * x);
+                output += f64::from(y * y);
+            }
+        }
+        (10.0 * (output / input).log10()) as f32
+    }
+
+    #[test]
+    fn delay_echo_lands_on_the_synced_frame_at_120_bpm() {
+        // Default 1/8 dotted at 120 BPM, 48 kHz: 0.75 * 0.5 s = 18000 frames.
+        let mut delay = spec(BuiltinEffectKind::Delay);
+        delay.beat.feedback = 0.0;
+        delay.wet = 1.0;
+        let mut rack = EffectRack::prepare_with_tempo(&[delay], RATE, RackTempo::default());
+        let out: Vec<f32> = (0..20_000)
+            .map(|i| rack.process(mono(if i == 0 { 1.0 } else { 0.0 })).left)
+            .collect();
+        let loudest = out
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+            .unwrap();
+        assert_eq!(loudest.0, 18_000);
+        assert!((loudest.1 - 1.0).abs() < 1e-6, "echo level {}", loudest.1);
+        assert!(out[..18_000].iter().all(|x| x.abs() < 1e-9));
+
+        // Quarter note at 90 BPM in a free-standing unit; repeats decay by
+        // the feedback amount.
+        let mut quarter = spec(BuiltinEffectKind::Delay);
+        quarter.beat.delay_sync = daw_core::DelaySync::D4;
+        quarter.beat.delay_hp_hz = 20.0;
+        quarter.wet = 1.0;
+        let tempo = RackTempo {
+            bpm: 90.0,
+            quarters_per_bar: 4.0,
+        };
+        let unit = Delay::new(&quarter.param_values(), RATE, tempo);
+        assert_eq!(unit.delay_frames(), 32_000.0);
+        let mut rack = EffectRack::prepare_with_tempo(&[quarter], RATE, tempo);
+        let out: Vec<f32> = (0..64_010)
+            .map(|i| rack.process(mono(if i == 0 { 1.0 } else { 0.0 })).left)
+            .collect();
+        assert!((out[32_000] - 1.0).abs() < 1e-6);
+        let second = out[63_990..64_010].iter().map(|x| x.abs()).sum::<f32>();
+        assert!((second - 0.35).abs() < 0.02, "second repeat {second}");
+    }
+
+    #[test]
+    fn delay_ping_pong_alternates_channels_and_time_changes_glide() {
+        let mut delay = spec(BuiltinEffectKind::Delay);
+        delay.beat.delay_sync = daw_core::DelaySync::Free;
+        delay.beat.delay_ms = 100.0;
+        delay.beat.ping_pong = true;
+        delay.beat.feedback = 0.5;
+        delay.wet = 1.0;
+        let (mut rack, params) = shared(&delay);
+        let out: Vec<StereoFrame> = (0..10_000)
+            .map(|i| rack.process(mono(if i == 0 { 1.0 } else { 0.0 })))
+            .collect();
+        assert!(out[4_800].left > 0.9 && out[4_800].right.abs() < 1e-6);
+        assert!(out[9_600].right > 0.4 && out[9_600].left.abs() < 1e-6);
+
+        // A steady tone through a time change: no sample-to-sample jump
+        // larger than the tone itself makes.
+        let mut steady = delay.clone();
+        steady.beat.ping_pong = false;
+        steady.beat.feedback = 0.0;
+        let (mut rack, params2) = shared(&steady);
+        drop(params);
+        let mut previous = 0.0;
+        let mut biggest = 0.0_f32;
+        for i in 0..48_000 {
+            if i == 24_000 {
+                params2.set(daw_core::EffectParam::DelayMs.index(), 333.0);
+                rack.begin_block();
+            }
+            let y = rack.process(mono(sine(110.0, i, 0.5))).left;
+            if i > 5_000 {
+                biggest = biggest.max((y - previous).abs());
+            }
+            previous = y;
+        }
+        // 110 Hz at 0.5 moves at most ~0.0072 per sample.
+        assert!(biggest < 0.012, "click of {biggest}");
+    }
+
+    fn shared(effect: &BuiltinEffect) -> (EffectRack, Arc<EffectParams>) {
+        let params = Arc::new(EffectParams::from_effect(effect));
+        let handle = Arc::clone(&params);
+        let rack = EffectRack::prepare_shared(std::slice::from_ref(effect), RATE, move |_, _| {
+            Arc::clone(&handle)
+        });
+        (rack, params)
+    }
+
+    #[test]
+    fn filter_minus_3_db_point_is_within_5_percent_of_cutoff() {
+        for slope_24 in [false, true] {
+            let mut filter = spec(BuiltinEffectKind::Filter);
+            filter.beat.cutoff_hz = 1_000.0;
+            filter.beat.slope_24 = slope_24;
+            let mut below = EffectRack::prepare(std::slice::from_ref(&filter), RATE);
+            let mut above = EffectRack::prepare(std::slice::from_ref(&filter), RATE);
+            let mut at = EffectRack::prepare(std::slice::from_ref(&filter), RATE);
+            let gain_below = sine_gain_db(&mut below, 950.0, 0.25);
+            let gain_above = sine_gain_db(&mut above, 1_050.0, 0.25);
+            let gain_at = sine_gain_db(&mut at, 1_000.0, 0.25);
+            assert!(gain_below > -3.0, "{slope_24}: {gain_below} dB at 950 Hz");
+            assert!(gain_above < -3.0, "{slope_24}: {gain_above} dB at 1050 Hz");
+            assert!((gain_at + 3.01).abs() < 0.2, "{slope_24}: {gain_at} dB at cutoff");
+            let drawn = 20.0
+                * filter_response(FilterMode::LowPass, slope_24, 1_000.0, 0.0, 1_000.0, RATE)
+                    .log10();
+            assert!((drawn - gain_at).abs() < 0.2, "drawn {drawn} vs {gain_at}");
+        }
+        // High-pass removes lows; default LP at 20 kHz is transparent in band.
+        let mut hp = spec(BuiltinEffectKind::Filter);
+        hp.beat.filter_mode = FilterMode::HighPass;
+        hp.beat.cutoff_hz = 2_000.0;
+        assert!(sine_gain_db(&mut EffectRack::prepare(&[hp], RATE), 100.0, 0.25) < -40.0);
+        let default = spec(BuiltinEffectKind::Filter);
+        let gain = sine_gain_db(&mut EffectRack::prepare(&[default], RATE), 1_000.0, 0.25);
+        assert!(gain.abs() < 0.05, "default filter {gain} dB");
+    }
+
+    #[test]
+    fn filter_at_full_resonance_and_drive_stays_bounded() {
+        let mut filter = spec(BuiltinEffectKind::Filter);
+        filter.beat.resonance = 1.0;
+        filter.beat.filter_drive_db = 24.0;
+        filter.beat.cutoff_hz = 300.0;
+        filter.beat.lfo_depth = 1.0;
+        filter.beat.lfo_sync = daw_core::LfoSync::L16;
+        filter.beat.lfo_shape = LfoShape::Square;
+        for mode in FilterMode::ALL {
+            filter.beat.filter_mode = mode;
+            let mut rack = EffectRack::prepare(std::slice::from_ref(&filter), RATE);
+            let mut peak = 0.0_f32;
+            for i in 0..RATE as usize * 2 {
+                // Noise-ish full-scale input.
+                let x = ((i as f32 * 12.9898).sin() * 43_758.547).fract() * 2.0 - 1.0;
+                let y = rack.process(mono(x));
+                assert!(y.left.is_finite() && y.right.is_finite());
+                peak = peak.max(y.left.abs());
+            }
+            assert!(peak < 40.0, "{mode:?} peaked at {peak}");
+        }
+    }
+
+    #[test]
+    fn synced_lfo_follows_the_song_position_not_the_render_history() {
+        let mut filter = spec(BuiltinEffectKind::Filter);
+        filter.beat.cutoff_hz = 800.0;
+        filter.beat.lfo_depth = 0.5;
+        filter.beat.lfo_sync = daw_core::LfoSync::L4;
+        let render = |start: u64, frames: usize| {
+            let mut rack = EffectRack::prepare(std::slice::from_ref(&filter), RATE);
+            let mut out = Vec::new();
+            let mut position = start;
+            for chunk in 0..frames / 64 {
+                rack.begin_block_at(position);
+                for i in 0..64 {
+                    let n = chunk * 64 + i;
+                    out.push(rack.process(mono(sine(440.0, n, 0.3))).left);
+                }
+                position += 64;
+            }
+            out
+        };
+        // Same input, same song position: identical. The quarter note is
+        // 24000 frames; starting a whole period later changes nothing.
+        let a = render(0, 9_600);
+        let b = render(24_000, 9_600);
+        assert_eq!(a, b);
+        // Half a period later the LFO is inverted: different output.
+        let c = render(12_000, 9_600);
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn saturator_at_zero_drive_is_unity_and_reports_its_latency() {
+        let mut sat = spec(BuiltinEffectKind::Saturator);
+        sat.beat.sat_drive_db = 0.0;
+        let mut rack = EffectRack::prepare(std::slice::from_ref(&sat), RATE);
+        assert_eq!(rack.latency_samples(), SATURATOR_LATENCY);
+        let gain = sine_gain_db(&mut rack, 1_000.0, 0.1);
+        assert!(gain.abs() < 0.5, "soft 0 dB gain {gain}");
+        // The wet impulse peaks exactly at the reported latency, aligned
+        // with the delayed dry path (50% wet sums coherently).
+        sat.wet = 0.5;
+        let mut rack = EffectRack::prepare(std::slice::from_ref(&sat), RATE);
+        let out: Vec<f32> = (0..64)
+            .map(|i| rack.process(mono(if i == 0 { 0.05 } else { 0.0 })).left)
+            .collect();
+        let peak = out
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+            .unwrap()
+            .0;
+        assert_eq!(peak, SATURATOR_LATENCY);
+        // Hard curve with drive clips, tone and output change level.
+        sat.wet = 1.0;
+        sat.beat.sat_curve = SatCurve::Hard;
+        sat.beat.sat_drive_db = 24.0;
+        let mut rack = EffectRack::prepare(std::slice::from_ref(&sat), RATE);
+        let peak = (0..9_600)
+            .map(|i| rack.process(mono(sine(100.0, i, 0.5))).left.abs())
+            .fold(0.0, f32::max);
+        assert!(peak < 1.2 && peak > 0.8, "hard clip peak {peak}");
+        for curve in SatCurve::ALL {
+            sat.beat.sat_curve = curve;
+            sat.beat.sat_output_db = -12.0;
+            let gain = sine_gain_db(
+                &mut EffectRack::prepare(std::slice::from_ref(&sat), RATE),
+                200.0,
+                0.5,
+            );
+            assert!(gain < 0.0 && gain.is_finite(), "{curve:?} {gain}");
+        }
+    }
+
+    #[test]
+    fn limiter_holds_the_ceiling_with_24_db_of_full_scale_noise() {
+        let mut limiter = spec(BuiltinEffectKind::Limiter);
+        limiter.beat.limiter_gain_db = 24.0;
+        let mut rack = EffectRack::prepare(std::slice::from_ref(&limiter), RATE);
+        assert_eq!(rack.latency_samples(), 72);
+        assert!(rack.has_compressor(), "GR meter path");
+        let ceiling = db_amp(-0.3);
+        let mut seed = 0x1234_5678_u32;
+        let mut loudest = 0.0_f32;
+        for _ in 0..RATE as usize * 2 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let x = (seed >> 8) as f32 / (1 << 23) as f32 - 1.0;
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let y = (seed >> 8) as f32 / (1 << 23) as f32 - 1.0;
+            let out = rack.process(StereoFrame { left: x, right: y });
+            loudest = loudest.max(out.left.abs()).max(out.right.abs());
+        }
+        assert!(loudest <= ceiling, "{loudest} over {ceiling}");
+        assert!(loudest > ceiling * 0.9);
+        assert!(rack.take_gain_reduction_db() > 20.0);
+        assert_eq!(rack.take_gain_reduction_db(), 0.0, "meter restarts");
+
+        // Without the final clamp the gain ramp alone keeps a single
+        // spike under the ceiling: check the ramp does the work.
+        let mut unit = Limiter::new(&spec(BuiltinEffectKind::Limiter).param_values(), RATE);
+        let mut out = Vec::new();
+        for i in 0..400 {
+            let x = if i == 200 { 4.0 } else { 0.1 };
+            out.push(unit.process(mono(x)).left);
+        }
+        let spike = out[200 + 72];
+        assert!((spike - ceiling).abs() < 1e-3, "spike out {spike}");
+        // The ramp starts a lookahead early and is smooth (no step > 3 dB).
+        assert!(out[200] < 0.1 && out[199] <= 0.1);
+        // Quiet material passes untouched (after the lookahead delay).
+        assert!((out[100] - 0.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bitcrusher_at_16_bits_is_near_transparent_and_downsample_holds() {
+        let mut crush = spec(BuiltinEffectKind::Bitcrusher);
+        crush.beat.bits = 16.0;
+        let mut rack = EffectRack::prepare(std::slice::from_ref(&crush), RATE);
+        let mut error = 0.0_f32;
+        for i in 0..4_800 {
+            let x = sine(997.0, i, 0.8);
+            error = error.max((rack.process(mono(x)).left - x).abs());
+        }
+        assert!(error <= 1.0 / 32_768.0 + 1e-7, "error {error}");
+        crush.beat.bits = 2.0;
+        crush.beat.downsample = 4.0;
+        let mut rack = EffectRack::prepare(std::slice::from_ref(&crush), RATE);
+        let out: Vec<f32> = (0..64)
+            .map(|i| rack.process(mono(i as f32 / 64.0)).left)
+            .collect();
+        assert!(out.chunks(4).all(|c| c.iter().all(|x| *x == c[0])));
+        assert!(out.iter().all(|x| [0.0, 0.5, 1.0].contains(x)), "{out:?}");
+    }
+
+    #[test]
+    fn knobs_reach_every_new_unit_without_a_rebuild() {
+        use daw_core::EffectParam as P;
+        for (kind, index, value) in [
+            (BuiltinEffectKind::Delay, P::Wet, 0.0),
+            (BuiltinEffectKind::Filter, P::Cutoff, 100.0),
+            (BuiltinEffectKind::Saturator, P::SatOutput, -24.0),
+            (BuiltinEffectKind::Limiter, P::Ceiling, -12.0),
+            (BuiltinEffectKind::Bitcrusher, P::Bits, 1.0),
+        ] {
+            let effect = spec(kind);
+            let (mut rack, params) = shared(&effect);
+            let level = |rack: &mut EffectRack| {
+                let mut sum = 0.0;
+                for i in 0..9_600 {
+                    let y = rack.process(mono(sine(1_000.0, i, 0.9))).left;
+                    if i > 4_800 {
+                        sum += y * y;
+                    }
+                }
+                sum
+            };
+            let before = level(&mut rack);
+            params.set(index.index(), value);
+            rack.begin_block();
+            let after = level(&mut rack);
+            assert!(
+                (before - after).abs() > before * 0.05,
+                "{kind:?}: {before} -> {after}"
+            );
+        }
+    }
+}

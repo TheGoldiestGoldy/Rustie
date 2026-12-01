@@ -507,6 +507,16 @@ pub enum BuiltinEffectKind {
     GuitarReverb,
     /// Feed-forward peak compressor with a gain-reduction meter.
     Compressor,
+    /// Tempo-synced stereo delay with filtered feedback and ping-pong.
+    Delay,
+    /// Resonant state-variable filter with drive and a synced LFO.
+    Filter,
+    /// Oversampled waveshaper with tone tilt.
+    Saturator,
+    /// Lookahead brickwall limiter.
+    Limiter,
+    /// Bit depth and sample-rate reducer.
+    Bitcrusher,
 }
 
 impl BuiltinEffectKind {
@@ -517,6 +527,11 @@ impl BuiltinEffectKind {
             Self::VocalReverb => "Vocal Reverb",
             Self::GuitarReverb => "Guitar Reverb",
             Self::Compressor => "COMP",
+            Self::Delay => "DELAY",
+            Self::Filter => "FILTER",
+            Self::Saturator => "SATURATOR",
+            Self::Limiter => "LIMITER",
+            Self::Bitcrusher => "BITCRUSH",
         }
     }
 }
@@ -556,6 +571,10 @@ pub struct BuiltinEffect {
     /// Old projects omit it and keep the self-keyed compressor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidechain: Option<SidechainConfig>,
+    /// DELAY, FILTER, SATURATOR, LIMITER and BITCRUSH knobs. Written only
+    /// when changed; older files load the defaults.
+    #[serde(default, skip_serializing_if = "crate::BeatFxParams::is_default")]
+    pub beat: crate::BeatFxParams,
 }
 
 /// External key for a compressor. The key is the source track's signal
@@ -654,6 +673,8 @@ impl BuiltinEffect {
             gains_db: [0.0; 8],
             wet: match kind {
                 BuiltinEffectKind::GuitarReverb => 0.30,
+                BuiltinEffectKind::Delay => 0.25,
+                BuiltinEffectKind::Saturator | BuiltinEffectKind::Bitcrusher => 1.0,
                 _ => 0.22,
             },
             decay_s: match kind {
@@ -664,9 +685,13 @@ impl BuiltinEffect {
             threshold_db: default_comp_threshold(),
             ratio: default_comp_ratio(),
             attack_ms: default_comp_attack(),
-            release_ms: default_comp_release(),
+            release_ms: match kind {
+                BuiltinEffectKind::Limiter => 100.0,
+                _ => default_comp_release(),
+            },
             makeup_db: 0.0,
             sidechain: None,
+            beat: crate::BeatFxParams::default(),
         }
     }
 }
@@ -881,6 +906,45 @@ mod new_effect_persistence_tests {
             RecordInputChannels::Stereo
         );
         assert!(recovered.tracks[0].instrument.is_none());
+    }
+
+    #[test]
+    fn beat_effects_round_trip_and_old_effects_load_beat_defaults() {
+        use crate::{DelaySync, FilterMode, LfoSync, SatCurve};
+        let mut project = Project::new("Beat FX", Tempo::default());
+        let mut drums = Track::new(1, "Drums", TrackKind::Audio);
+        let mut delay = BuiltinEffect::new(BuiltinEffectKind::Delay);
+        delay.beat.delay_sync = DelaySync::D4Dotted;
+        delay.beat.ping_pong = true;
+        let mut filter = BuiltinEffect::new(BuiltinEffectKind::Filter);
+        filter.beat.filter_mode = FilterMode::BandPass;
+        filter.beat.lfo_sync = LfoSync::L8;
+        filter.beat.lfo_depth = 0.5;
+        let mut sat = BuiltinEffect::new(BuiltinEffectKind::Saturator);
+        sat.beat.sat_curve = SatCurve::Tape;
+        let mut limiter = BuiltinEffect::new(BuiltinEffectKind::Limiter);
+        limiter.beat.ceiling_db = -1.0;
+        let mut crush = BuiltinEffect::new(BuiltinEffectKind::Bitcrusher);
+        crush.beat.bits = 4.5;
+        drums.effects = vec![delay, filter, sat, limiter, crush];
+        project.tracks.push(drums);
+        let json = serde_json::to_string(&project).unwrap();
+        let recovered: Project = serde_json::from_str(&json).unwrap();
+        assert_eq!(recovered, project);
+
+        // Defaults stay out of the file: an untouched EQ writes no `beat`.
+        let eq = BuiltinEffect::new(BuiltinEffectKind::Eq3);
+        assert!(serde_json::to_value(&eq).unwrap().get("beat").is_none());
+        // Effects saved before the pack existed load the pack defaults.
+        let old = r#"{"kind":"Eq3","gains_db":[1,0,0,0,0,0,0,0]}"#;
+        let effect: BuiltinEffect = serde_json::from_str(old).unwrap();
+        assert!(effect.beat.is_default());
+        // Device defaults from the brief.
+        let delay = BuiltinEffect::new(BuiltinEffectKind::Delay);
+        assert_eq!(delay.beat.delay_sync, DelaySync::D8Dotted);
+        assert_eq!((delay.beat.feedback, delay.wet), (0.35, 0.25));
+        let crush = BuiltinEffect::new(BuiltinEffectKind::Bitcrusher);
+        assert_eq!((crush.beat.bits, crush.beat.downsample, crush.wet), (8.0, 1.0, 1.0));
     }
 
     #[test]

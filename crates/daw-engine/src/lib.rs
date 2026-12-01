@@ -1,6 +1,7 @@
 //! Phase 2 native Linux audio engine. No WINE or proprietary plugin code.
 //! Graph is compiled off-thread; one RT thread exclusively owns the render state.
 pub mod arrangement_schedule;
+pub mod beat_effects;
 pub mod audio_file;
 pub mod driver;
 pub mod drum_rack;
