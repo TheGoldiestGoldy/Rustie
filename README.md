@@ -140,7 +140,7 @@ Development is funded by people who choose to support it. Donations pay for deve
 
 Rusty is a **development preview**. Here is what it can't do yet, so nobody is surprised:
 
-- **Small sessions only.** Playback handles up to 48 clips and 48 tracks, and the audio graph up to 128 nodes. The engine renders one sample at a time on one core, and structural edits restart playback.
+- **Mid-size sessions.** Up to 128 tracks and 4,096 Arrangement clips (48 in the Session view). The engine renders one sample at a time on one core, and edits during Session playback or recording restart playback.
 - **Plug-ins process audio only.** They run and save their state, but editor windows, parameter control and plug-in automation aren't there yet.
 - **Export is behind playback.** WAV export ignores automation, and projects with live plug-ins need their tracks printed first.
 - Linux only for now. Beta 1 is waiting on hardware listening tests. ([status](docs/PROJECT_STATUS.md) · [known limitations](docs/KNOWN_LIMITATIONS.md))

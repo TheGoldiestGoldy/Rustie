@@ -383,6 +383,10 @@ pub struct RenderEngine {
     /// The graph being faded out after a live swap, and frames left.
     fading: Option<Box<AudioGraph>>,
     fade_left: u32,
+    /// Output of one rendered block.
+    block: Box<[StereoFrame; crate::graph::MAX_BLOCK]>,
+    /// Worker threads for multi-core block rendering, if enabled.
+    pool: Option<crate::parallel::RenderPool>,
 }
 
 pub fn create_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
@@ -420,6 +424,8 @@ pub fn create_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
         arrangement_seek_revision: 0,
         fading: None,
         fade_left: 0,
+        block: Box::new([StereoFrame::ZERO; crate::graph::MAX_BLOCK]),
+        pool: None,
         loop_range: None,
         timeline_frame: 0,
     };
@@ -783,6 +789,97 @@ impl RenderEngine {
         sample
     }
 
+    /// Render blocks on `pool`'s workers as well as the audio thread. Call on
+    /// the control thread before the engine moves into the audio callback.
+    pub fn set_render_pool(&mut self, pool: Option<crate::parallel::RenderPool>) {
+        self.pool = pool;
+    }
+
+    /// Worker threads rendering alongside the audio thread (0 = single-core).
+    pub fn render_workers(&self) -> usize {
+        self.pool.as_ref().map_or(0, |pool| pool.workers())
+    }
+
+    /// Render one block of the current graph into `self.block[..len]`.
+    fn render_graph_block(&mut self, len: usize, with_audio: bool) {
+        let start = self.project_frame;
+        let Some(pool) = self.pool.as_mut() else {
+            let out = &mut self.block[..len];
+            if with_audio {
+                self.graph.render_block(start, out);
+            } else {
+                self.graph.render_midi_block(start, out);
+            }
+            return;
+        };
+        let job = self.graph.block_job(start, len, with_audio);
+        for level in self.graph.levels() {
+            if level.len() >= crate::parallel::MIN_PARALLEL_NODES {
+                // SAFETY: `job` is this graph's; level nodes are distinct and
+                // only read earlier levels, all finished; the graph is not
+                // touched otherwise until `run_level` returns.
+                unsafe { pool.run_level(&job, level) };
+            } else {
+                for &index in level {
+                    // SAFETY: as above, on this thread alone.
+                    unsafe { job.run_node(index) };
+                }
+            }
+        }
+        self.graph.master_block(&mut self.block[..len]);
+    }
+
+    /// Frames that can render as one block from here: up to `limit`, cut at
+    /// the next queued command and at the loop end. Returns 1 while a ramp or
+    /// a live-swap crossfade runs, so those stay per-frame.
+    fn block_len(&self, limit: usize) -> usize {
+        if self.fading.is_some() || self.gain_ramps.iter().any(Option::is_some) {
+            return 1;
+        }
+        let mut len = limit.min(crate::graph::MAX_BLOCK) as u64;
+        if self.pending_len > 0
+            && let Some(next) = self.pending[0]
+        {
+            len = len.min(next.event.at_engine_frame.saturating_sub(self.engine_frame));
+        }
+        if self.playing
+            && let Some((_, end)) = self.loop_range
+            && self.project_frame < end
+        {
+            len = len.min(end - self.project_frame);
+        }
+        len.max(1) as usize
+    }
+
+    /// Render up to `limit` frames into `self.block` and return how many.
+    /// Commands due now are applied first; the block ends before the next.
+    fn next_block(&mut self, limit: usize) -> usize {
+        self.dispatch_due();
+        let len = self.block_len(limit);
+        if len == 1 {
+            self.block[0] = self.next_stereo_frame();
+            return 1;
+        }
+        if self.playing {
+            self.render_graph_block(len, true);
+            let frames = len as u64;
+            self.project_frame = self.project_frame.saturating_add(frames);
+            self.timeline_frame = self.timeline_frame.saturating_add(frames);
+            if let Some((start, end)) = self.loop_range
+                && self.project_frame == end
+            {
+                self.project_frame = start;
+                self.telemetry.loop_wraps.fetch_add(1, Ordering::Relaxed);
+            }
+        } else if self.monitoring {
+            self.render_graph_block(len, false);
+        } else {
+            self.block[..len].fill(StereoFrame::ZERO);
+        }
+        self.engine_frame = self.engine_frame.saturating_add(len as u64);
+        len
+    }
+
     /// Render interleaved f32. Supports mono, stereo, and multi-channel streams;
     /// mono folds down L/R; extra channels are silent.
     pub fn process_interleaved(&mut self, data: &mut [f32], channels: usize) {
@@ -799,17 +896,22 @@ impl RenderEngine {
         }
         let mut peak = 0.0_f32;
         let mut chunks = data.chunks_exact_mut(channels);
-        for frame in &mut chunks {
-            let sample = self.next_stereo_frame();
-            if channels == 1 {
-                frame[0] = sanitize((sample.left + sample.right) * 0.5);
-            } else {
-                frame[0] = sanitize(sample.left);
-                frame[1] = sanitize(sample.right);
-                frame[2..].fill(0.0);
-            }
-            for &sample in &frame[..channels.min(2)] {
-                peak = peak.max(sample.abs());
+        let total = chunks.len();
+        let mut done = 0;
+        while done < total {
+            let len = self.next_block(total - done);
+            done += len;
+            for (sample, frame) in self.block[..len].iter().zip(&mut chunks) {
+                if channels == 1 {
+                    frame[0] = sanitize((sample.left + sample.right) * 0.5);
+                } else {
+                    frame[0] = sanitize(sample.left);
+                    frame[1] = sanitize(sample.right);
+                    frame[2..].fill(0.0);
+                }
+                for &sample in &frame[..channels.min(2)] {
+                    peak = peak.max(sample.abs());
+                }
             }
         }
         chunks.into_remainder().fill(0.0);
