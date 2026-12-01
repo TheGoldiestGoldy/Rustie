@@ -345,8 +345,8 @@ mod groove_ui_tests {
 
     #[test]
     fn export_render_uses_the_same_swung_events_as_playback() {
-        // Export compiles with compiled_midi_events (studio_export.rs), so the
-        // swung schedule must be what playback hands the engine.
+        // Export and playback both play compiled_arrangement_schedule, which
+        // is built from compiled_midi_events: the swung notes must be in it.
         let mut studio = studio_with_hats();
         studio.project.groove.swing_percent = 62.0;
         let schedule = studio.compiled_arrangement_schedule();
@@ -377,10 +377,10 @@ mod groove_ui_tests {
                 duration: MusicalTime::from_ticks(PPQ / 8),
             });
             let graph = studio.compiled_graph_with_live(false).unwrap();
-            let events = studio.compiled_midi_events();
+            let schedule = studio.compiled_arrangement_schedule();
             let file = std::env::temp_dir()
                 .join(format!("rusty-swing-export-{}-{swing}.wav", std::process::id()));
-            render_mix_to_wav(graph, &events, 24_000, &file, 48_000).unwrap();
+            render_mix_to_wav(graph, &schedule, 24_000, &file, 48_000).unwrap();
             let samples: Vec<f32> = hound::WavReader::open(&file).unwrap()
                 .into_samples::<f32>().map(Result::unwrap).collect();
             let _ = fs::remove_file(file);

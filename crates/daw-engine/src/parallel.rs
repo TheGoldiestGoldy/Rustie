@@ -131,6 +131,16 @@ impl RenderPool {
     /// scheduling, unless `require_realtime` is false (tests and benchmarks).
     /// Control thread only: spawns threads and may call RTKit.
     pub fn start(workers: usize, require_realtime: bool) -> Option<Self> {
+        Self::spawn(workers, true, require_realtime)
+    }
+
+    /// Start `workers` threads at normal priority, for offline rendering
+    /// (export) that must never compete with the live audio thread.
+    pub fn start_offline(workers: usize) -> Option<Self> {
+        Self::spawn(workers, false, false)
+    }
+
+    fn spawn(workers: usize, realtime: bool, require_realtime: bool) -> Option<Self> {
         let workers = workers.min(MAX_WORKERS);
         if workers == 0 {
             return None;
@@ -154,10 +164,14 @@ impl RenderPool {
             let handle = thread::Builder::new()
                 .name(format!("rusty-render-{index}"))
                 .spawn(move || {
-                    let status = realtime::request_realtime_for_tid(
-                        realtime::current_kernel_tid(),
-                        realtime::DEFAULT_RT_PRIORITY,
-                    );
+                    let status = if realtime {
+                        realtime::request_realtime_for_tid(
+                            realtime::current_kernel_tid(),
+                            realtime::DEFAULT_RT_PRIORITY,
+                        )
+                    } else {
+                        PriorityStatus::Unavailable
+                    };
                     if matches!(
                         status,
                         PriorityStatus::GrantedDirect

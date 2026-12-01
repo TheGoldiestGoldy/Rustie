@@ -10,10 +10,12 @@ pub mod engine;
 pub mod graph;
 pub mod health;
 pub mod instruments;
+pub mod live_midi;
 pub mod live_plugin;
 pub mod lnf1;
 pub mod monitor;
 pub mod native;
+pub mod offline;
 pub mod parallel;
 pub mod realtime;
 pub mod sampler;
@@ -43,6 +45,9 @@ pub use instruments::{
     SoundFontHandle, SoundFontInstrument, SoundFontTone, apply_tone, build_synth,
     build_synth_with_tone, load_sound_font,
 };
+pub use live_midi::{
+    LIVE_MIDI_CAPACITY, LiveClock, LiveClockSnapshot, LiveMidiSender, TimedLiveMidi, live_clock_ns,
+};
 pub use lnf1::{
     LNF1_INSTRUMENT_BANK, Lnf1Instrument, Lnf1Page, Lnf1ParamHandle, Lnf1ParamId, Lnf1ParamSpec,
     Lnf1ParamStore, Lnf1Params, PARAM_SPECS,
@@ -51,5 +56,6 @@ pub use native::{
     MAX_NATIVE_PARAMS, NativeCredit, NativeKind, NativePage, NativeParamHandle, NativeParamSpec,
     NativeParamStore, NativePreset, build_native_instrument,
 };
+pub use offline::{OFFLINE_BLOCK, render_offline};
 pub use sampler::{SamplerHandle, SamplerInstrument, SamplerParams, SamplerShared};
 pub use sequencer::ArrangementSequencer;

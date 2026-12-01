@@ -1023,9 +1023,9 @@ mod drum_rack_ui_tests {
             duration: MusicalTime::from_ticks(PPQ / 4),
         });
         let graph = studio.compiled_graph_with_live(false).unwrap();
-        let events = studio.compiled_midi_events();
+        let schedule = studio.compiled_arrangement_schedule();
         let file = std::env::temp_dir().join(format!("rusty-drum-export-{}.wav", std::process::id()));
-        let peak = render_mix_to_wav(graph, &events, 24_000, &file, 48_000).unwrap();
+        let peak = render_mix_to_wav(graph, &schedule, 24_000, &file, 48_000).unwrap();
         let _ = fs::remove_file(file);
         assert!(peak > 0.1, "kick should be audible, peak {peak}");
     }

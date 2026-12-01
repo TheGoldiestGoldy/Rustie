@@ -13,6 +13,9 @@ use std::sync::{
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::graph::{AudioGraph, StereoFrame};
+use crate::live_midi::{
+    LIVE_MIDI_CAPACITY, LiveClock, LiveClockSnapshot, LiveMidiSender, TimedLiveMidi, live_clock_ns,
+};
 use crate::sequencer::ArrangementSequencer;
 
 pub const COMMAND_RING_CAPACITY: usize = 1024;
@@ -94,6 +97,11 @@ pub enum EngineCommand {
         start: u64,
         end: u64,
         enabled: bool,
+    },
+    /// Length of the crossfade audio clips get at the loop wrap (default
+    /// [`LOOP_SEAM_MS`]); 0 gives a hard wrap.
+    SetLoopCrossfade {
+        frames: u32,
     },
     /// Linear pan ramp over exactly duration_frames engine samples.
     RampPan {
@@ -186,6 +194,64 @@ pub struct EngineTelemetry {
     pub live_swap_frame: AtomicU64,
     /// Xruns, device loss and the panic flag (see `health.rs`).
     pub health: crate::health::StreamHealth,
+    /// The callback's live MIDI clock, published under a sequence lock
+    /// (odd while writing); read it with [`EngineTelemetry::live_clock`].
+    clock_seq: AtomicU64,
+    clock_ref_ns: AtomicU64,
+    clock_ref_frame: AtomicU64,
+    clock_rate: AtomicU32,
+    clock_latency: AtomicU64,
+    clock_project_frame: AtomicU64,
+    clock_playing: AtomicU32,
+}
+
+impl EngineTelemetry {
+    /// The latest callback's live MIDI clock, or None before the first
+    /// callback. Retries while the callback is writing it.
+    pub fn live_clock(&self) -> Option<LiveClockSnapshot> {
+        for _ in 0..64 {
+            let start = self.clock_seq.load(Ordering::Acquire);
+            if start == 0 {
+                return None;
+            }
+            if start % 2 == 1 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let mut clock = LiveClock::new(self.clock_rate.load(Ordering::Relaxed));
+            clock.ref_ns = f64::from_bits(self.clock_ref_ns.load(Ordering::Relaxed));
+            clock.ref_frame = self.clock_ref_frame.load(Ordering::Relaxed);
+            let snapshot = LiveClockSnapshot {
+                clock,
+                latency: self.clock_latency.load(Ordering::Relaxed),
+                project_frame: self.clock_project_frame.load(Ordering::Relaxed),
+                playing: self.clock_playing.load(Ordering::Relaxed) != 0,
+            };
+            std::sync::atomic::fence(Ordering::Acquire);
+            if self.clock_seq.load(Ordering::Relaxed) == start {
+                return Some(snapshot);
+            }
+        }
+        None
+    }
+
+    fn publish_live_clock(&self, snapshot: &LiveClockSnapshot) {
+        self.clock_seq.fetch_add(1, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        self.clock_ref_ns
+            .store(snapshot.clock.ref_ns.to_bits(), Ordering::Relaxed);
+        self.clock_ref_frame
+            .store(snapshot.clock.ref_frame, Ordering::Relaxed);
+        self.clock_rate
+            .store(snapshot.clock.sample_rate, Ordering::Relaxed);
+        self.clock_latency
+            .store(snapshot.latency, Ordering::Relaxed);
+        self.clock_project_frame
+            .store(snapshot.project_frame, Ordering::Relaxed);
+        self.clock_playing
+            .store(u32::from(snapshot.playing), Ordering::Relaxed);
+        self.clock_seq.fetch_add(1, Ordering::Release);
+    }
 }
 
 pub struct Controller {
@@ -199,6 +265,7 @@ pub struct Controller {
     retired: Consumer<Box<AudioGraph>>,
     sequencers: Producer<Box<ArrangementSequencer>>,
     retired_sequencers: Consumer<Box<ArrangementSequencer>>,
+    live_midi: LiveMidiSender,
     telemetry: Arc<EngineTelemetry>,
 }
 
@@ -365,6 +432,13 @@ impl Controller {
         &self.telemetry
     }
 
+    /// A sender for timestamped live MIDI that bypasses the command queue
+    /// and plays each event at its stamp plus one buffer (see
+    /// [`crate::live_midi`]). Hand it to the MIDI input thread.
+    pub fn live_midi_sender(&self) -> LiveMidiSender {
+        self.live_midi.clone()
+    }
+
     pub fn engine_frame_snapshot(&self) -> u64 {
         self.telemetry.rendered_frames.load(Ordering::Relaxed)
     }
@@ -395,6 +469,8 @@ pub struct RenderEngine {
     retired: Producer<Box<AudioGraph>>,
     sequencers: Consumer<Box<ArrangementSequencer>>,
     retired_sequencers: Producer<Box<ArrangementSequencer>>,
+    live_midi: Consumer<TimedLiveMidi>,
+    live_clock: LiveClock,
     telemetry: Arc<EngineTelemetry>,
     pending: [Option<PendingCommand>; MAX_PENDING_COMMANDS],
     pending_len: usize,
@@ -420,9 +496,15 @@ pub struct RenderEngine {
     chase_pending: bool,
     /// The loop just wrapped: release the sequencer's notes, then chase.
     wrap_pending: bool,
+    /// Crossfade length for audio clips at the loop wrap.
+    loop_seam_frames: u64,
 }
 
+/// Default loop-wrap crossfade for audio clips.
+pub const LOOP_SEAM_MS: u64 = 5;
+
 pub fn create_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
+    let loop_seam_frames = u64::from(graph.sample_rate()) * LOOP_SEAM_MS / 1000;
     let (queue, commands) = RingBuffer::new(COMMAND_RING_CAPACITY);
     let (session_queue, sessions) = RingBuffer::new(16);
     let (graph_queue, graphs) = RingBuffer::new(GRAPH_SWAP_CAPACITY);
@@ -433,8 +515,13 @@ pub fn create_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
     // Each adoption retires exactly one box (the old or a stale incoming one).
     let (retired_sequencer_queue, retired_sequencers) =
         RingBuffer::new(SEQUENCER_SWAP_CAPACITY + 1);
+    let (live_midi_queue, live_midi) = RingBuffer::new(LIVE_MIDI_CAPACITY);
+    // Start the live clock's epoch here, not on the audio thread.
+    let _ = live_clock_ns();
+    let live_clock = LiveClock::new(graph.sample_rate());
     let telemetry = Arc::new(EngineTelemetry::default());
     let controller = Controller {
+        live_midi: LiveMidiSender::new(live_midi_queue, Arc::clone(&telemetry)),
         queue,
         sessions: session_queue,
         graphs: graph_queue,
@@ -452,6 +539,8 @@ pub fn create_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
         retired: retired_queue,
         sequencers,
         retired_sequencers: retired_sequencer_queue,
+        live_midi,
+        live_clock,
         epoch: 0,
         telemetry,
         pending: [None; MAX_PENDING_COMMANDS],
@@ -469,6 +558,7 @@ pub fn create_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
         pool: None,
         chase_pending: true,
         wrap_pending: false,
+        loop_seam_frames,
         loop_range: None,
         timeline_frame: 0,
     };
@@ -502,6 +592,7 @@ impl RenderEngine {
                 break;
             };
             self.keep_newest_sequencer(&mut next);
+            next.set_loop_seam(self.loop_range, self.loop_seam_frames);
             if let Some(revision) = next.live_swap.take() {
                 let old = std::mem::replace(&mut self.graph, next);
                 self.fading = Some(old);
@@ -678,23 +769,54 @@ impl RenderEngine {
                     continue;
                 }
             };
-            if self.pending_len == MAX_PENDING_COMMANDS {
-                self.telemetry
-                    .pending_overflows
-                    .fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            // Stable insertion order for equal timestamps.
-            let mut index = self.pending_len;
-            while index > 0
-                && self.pending[index - 1]
-                    .is_some_and(|entry| entry.event.at_engine_frame > event.at_engine_frame)
-            {
-                self.pending[index] = self.pending[index - 1];
-                index -= 1;
-            }
-            self.pending[index] = Some(PendingCommand { event, arrangement });
-            self.pending_len += 1;
+            self.insert_pending(event, arrangement);
+        }
+    }
+
+    /// Add a command to the time-ordered pending store (stable for equal
+    /// frames). A full store counts an overflow and drops the command.
+    fn insert_pending(&mut self, event: ScheduledCommand, arrangement: bool) {
+        if self.pending_len == MAX_PENDING_COMMANDS {
+            self.telemetry
+                .pending_overflows
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let mut index = self.pending_len;
+        while index > 0
+            && self.pending[index - 1]
+                .is_some_and(|entry| entry.event.at_engine_frame > event.at_engine_frame)
+        {
+            self.pending[index] = self.pending[index - 1];
+            index -= 1;
+        }
+        self.pending[index] = Some(PendingCommand { event, arrangement });
+        self.pending_len += 1;
+    }
+
+    /// Move timestamped live MIDI into the pending store at the frame its
+    /// stamp maps to, one buffer (`latency` frames) later; late events play
+    /// at the start of this buffer.
+    fn drain_live_midi(&mut self, latency: u64) {
+        for _ in 0..LIVE_MIDI_CAPACITY {
+            let Ok(event) = self.live_midi.pop() else {
+                break;
+            };
+            let at_engine_frame = self
+                .live_clock
+                .frame_at(event.time_ns, latency)
+                .max(self.engine_frame);
+            self.insert_pending(
+                ScheduledCommand {
+                    at_engine_frame,
+                    command: EngineCommand::LiveMidi {
+                        node: event.node,
+                        channel: event.channel,
+                        message: event.message,
+                    },
+                },
+                false,
+            );
         }
     }
 
@@ -757,6 +879,13 @@ impl RenderEngine {
                 enabled,
             } => {
                 self.loop_range = (enabled && end > start).then_some((start, end));
+                self.graph
+                    .set_loop_seam(self.loop_range, self.loop_seam_frames);
+            }
+            EngineCommand::SetLoopCrossfade { frames } => {
+                self.loop_seam_frames = u64::from(frames);
+                self.graph
+                    .set_loop_seam(self.loop_range, self.loop_seam_frames);
             }
             EngineCommand::SetRouteGain { from, to, gain } => {
                 self.graph.set_route_gain(from, to, gain);
@@ -1025,6 +1154,12 @@ impl RenderEngine {
     /// Render interleaved f32. Supports mono, stereo, and multi-channel streams;
     /// mono folds down L/R; extra channels are silent.
     pub fn process_interleaved(&mut self, data: &mut [f32], channels: usize) {
+        self.process_interleaved_at(data, channels, live_clock_ns());
+    }
+
+    /// [`Self::process_interleaved`] for a callback that started at
+    /// `now_ns` on the [`live_clock_ns`] clock, which places live MIDI.
+    pub fn process_interleaved_at(&mut self, data: &mut [f32], channels: usize, now_ns: u64) {
         if channels == 0 {
             data.fill(0.0);
             return;
@@ -1036,6 +1171,15 @@ impl RenderEngine {
             };
             self.graph.queue_session(&launch, self.project_frame);
         }
+        let frames = data.len() / channels;
+        self.live_clock.update(now_ns, self.engine_frame, frames);
+        self.telemetry.publish_live_clock(&LiveClockSnapshot {
+            clock: self.live_clock,
+            latency: frames as u64,
+            project_frame: self.project_frame,
+            playing: self.playing,
+        });
+        self.drain_live_midi(frames as u64);
         let mut peak = 0.0_f32;
         let mut chunks = data.chunks_exact_mut(channels);
         let total = chunks.len();

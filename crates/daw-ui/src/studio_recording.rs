@@ -1715,7 +1715,7 @@ mod recorder_tests {
         builder.route(1, MASTER_ID, 1.0);
         let export = base.join("export.wav");
         let export_frames = clip_frame + frames;
-        let peak = render_mix_to_wav(builder.build().unwrap(), &[], export_frames, &export, rate)
+        let peak = render_mix_to_wav(builder.build().unwrap(), &ArrangementSchedule::default(), export_frames, &export, rate)
             .unwrap();
         assert!(peak > 0.5, "exported take peak {peak}");
         let mut exported = hound::WavReader::open(&export).unwrap();

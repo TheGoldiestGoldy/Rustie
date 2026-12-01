@@ -23,7 +23,7 @@
 | Events dropped, 80 tracks of 1/32 notes plus 8 controller lanes, 5 minutes | About 3,070 events/s needed, so the old store would overflow (from the code) | 0 of 921,442, no stuck notes (test) |
 | Timing after the UI stops for longer than 2 s | Late by the stall | 0 samples: 10 s of events with no UI activity land exactly (test) |
 | Automation or swing edit while playing | Re-seek: every voice and effect tail reset | Only the sequencer is swapped; notes held before and after keep sounding, effects untouched |
-| Tests | 418 passed | 433 passed |
+| Tests | 418 passed | 436 passed |
 
 These are test and code results. Nothing was heard on hardware yet.
 
@@ -33,7 +33,7 @@ These are test and code results. Nothing was heard on hardware yet.
 | --- | --- | --- |
 | Rust format | `cargo fmt --all -- --check` | Passed |
 | Clippy | `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed |
-| Rust tests | `cargo test --workspace --locked` (PulseAudio null sink, `RUSTIE_REQUIRE_AUDIO=1`) | 433 passed, 5 ignored |
+| Rust tests | `cargo test --workspace --locked` (PulseAudio null sink, `RUSTIE_REQUIRE_AUDIO=1`) | 436 passed, 5 ignored |
 | Allocation guard, release | `cargo test -p daw-engine --release --locked --test rt_no_alloc` | 24 passed |
 | Third-party notices | `python3 scripts/generate-third-party-notices.py --check` | Passed |
 | App launch/UI | Not launched in the cloud | Not tested |
@@ -55,7 +55,7 @@ These are test and code results. Nothing was heard on hardware yet.
 
 ## 6. Git state and deliverables
 
-- Branch `claude/project-thread-85wwbu-02-sequencer`, based on the preview branch `claude/project-thread-85wwbu` (main plus briefs 4, 5 and 6), because brief 2 needs the merged code of all of them.
+- Branch `claude/project-thread-85wwbu-02-sequencer`, merged to `main` as PR 22.
 
 ## 7. Next-agent handoff
 

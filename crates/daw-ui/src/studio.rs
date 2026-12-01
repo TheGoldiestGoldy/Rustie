@@ -185,7 +185,9 @@ pub struct Studio {
     /// graph rebuild or a transport restart.
     track_monitors: HashMap<u64, Arc<RecordingMonitor>>,
     midi_connection: Option<MidiInputConnection<()>>,
-    midi_receiver: Option<Receiver<MidiInputEvent>>,
+    midi_receiver: Option<Receiver<RoutedMidi>>,
+    /// Target node and engine sender shared with the MIDI input thread.
+    midi_live: LiveMidiShared,
     midi_name: Option<String>,
     midi_held: HashMap<(u8, u8), u32>,
     midi_sustain_node: [Option<u32>; 16],
@@ -624,6 +626,7 @@ impl Studio {
             track_monitors: HashMap::new(),
             midi_connection: None,
             midi_receiver: None,
+            midi_live: LiveMidiShared::default(),
             midi_name: None,
             midi_held: HashMap::new(),
             midi_sustain_node: [None; 16],
@@ -1614,6 +1617,7 @@ impl Studio {
         self.watchdog_last_callbacks = driver.telemetry().callbacks.load(Ordering::Relaxed);
         self.watchdog_last_change = Instant::now();
         self.driver = Some(driver);
+        self.sync_live_midi();
         self.playing = true;
         self.playback_upkeep();
         self.status = "Playing through the native audio engine".into();

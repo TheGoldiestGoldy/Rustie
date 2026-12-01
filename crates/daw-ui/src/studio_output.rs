@@ -33,12 +33,14 @@ impl Studio {
             callbacks_at_park,
             buffer_frames: self.buffer_frames,
         });
+        self.sync_live_midi();
     }
 
     /// Forget every open stream, e.g. after a stall or a device change.
     fn drop_all_drivers(&mut self) {
         self.driver = None;
         self.parked_driver = None;
+        self.sync_live_midi();
     }
 
     /// Reuse the parked stream when it is alive and matches; otherwise open a

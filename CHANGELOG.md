@@ -1,5 +1,16 @@
 # Changelog
 
+## 1 December 2026: Live MIDI on time (maturity 2, third stage)
+
+- Notes from a hardware MIDI keyboard now go straight from the keyboard to the audio engine, stamped with the time you pressed the key, and play exactly one audio buffer later. Before, they waited for the next window redraw and the next buffer, so timing wobbled by about 5 ms; now it is steady to about 0.04 ms (test with noisy audio callbacks).
+- Recorded MIDI uses the same stamps, so recorded notes sit where you played them, even when the window is busy.
+
+## 1 December 2026: Export matches playback, smooth loops, tight sidechain (maturity 2, second stage)
+
+- WAV export now runs through the same audio engine as playback, so what you export is sample-for-sample what you hear: volume and pan automation, controller lanes and swing are all in the file. The 30-minute limit is gone (the file is written to disk as it renders; the only limit is the WAV format's 4 GB), and a 5-minute 40-track song exports in about half the time it took before on 4 cores.
+- When the loop wraps in the middle of an audio clip, the last 5 ms before the loop end now crossfade into the loop start instead of cutting, so there is no click at the seam.
+- A compressor keyed by another track stays on time when either track has plug-ins that add latency: the key signal is delayed to line up with the track it ducks.
+
 ## 1 December 2026: Notes play from inside the audio engine (maturity 2, first stage)
 
 - Arrangement notes, controller lanes and automation are now played by the audio engine itself, on the exact sample, instead of being sent ahead from the window's redraw loop. Dragging the window, a slow dialog or a busy UI can no longer make notes late, drop them or leave them stuck, and there is no longer a limit of about 500 events a second.
