@@ -226,10 +226,19 @@ pub struct Track {
     pub record_input_id: Option<String>,
     #[serde(default, skip_serializing_if = "RecordInputChannels::is_default")]
     pub record_input_channels: RecordInputChannels,
-    /// Optional isolated CLAP/VST3 insert. Bundle/class and optional opaque
-    /// native state survive save/reopen, subject to plugin format support.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub live_clap: Option<ClapLiveInsert>,
+    /// Isolated CLAP/VST3 inserts, in signal order. Bundle/class and optional
+    /// opaque native state survive save/reopen, subject to plugin format
+    /// support. On a MIDI track the first insert is the instrument and any
+    /// others are effects after it. Projects written before maturity 3 stored
+    /// one optional insert under `live_clap`; it loads as a one-item list.
+    #[serde(
+        default,
+        rename = "live_inserts",
+        alias = "live_clap",
+        deserialize_with = "one_or_many_inserts",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub live_inserts: Vec<ClapLiveInsert>,
     /// Built-in instrument rack assignment for MIDI tracks (SoundFont preset).
     /// `None` keeps the legacy built-in sine synth. Old projects deserialize as
     /// `None`.
@@ -380,7 +389,60 @@ fn default_enabled() -> bool {
     true
 }
 
+impl ClapLiveInsert {
+    /// A stable identity for the plug-in instance this insert describes: the
+    /// same value as long as the track, the insert's place in its chain, the
+    /// bundle and the class stay the same, whatever else in the project
+    /// changes. The saved state is deliberately not part of it, so tweaking
+    /// the plug-in does not make it look like a different instance. A graph
+    /// rebuild can use it to keep a running worker instead of respawning it.
+    pub fn runtime_key(&self, track_id: u64, index: usize) -> u64 {
+        // FNV-1a: fixed, so the value is the same in every run and build.
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        let mut feed = |bytes: &[u8]| {
+            for byte in bytes.iter().copied().chain([0xff]) {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        feed(&track_id.to_le_bytes());
+        feed(&(index as u64).to_le_bytes());
+        feed(self.bundle.as_os_str().as_encoded_bytes());
+        feed(self.class_id.as_bytes());
+        hash
+    }
+}
+
+/// Accepts the new list, the old single insert, or null.
+fn one_or_many_inserts<'de, D>(deserializer: D) -> Result<Vec<ClapLiveInsert>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Shape {
+        Many(Vec<ClapLiveInsert>),
+        One(Box<ClapLiveInsert>),
+        None(()),
+    }
+    Ok(match Shape::deserialize(deserializer)? {
+        Shape::Many(list) => list,
+        Shape::One(one) => vec![*one],
+        Shape::None(()) => Vec::new(),
+    })
+}
+
 impl Track {
+    /// The first live insert: the instrument of a MIDI track, otherwise the
+    /// first plug-in effect.
+    pub fn live_clap(&self) -> Option<&ClapLiveInsert> {
+        self.live_inserts.first()
+    }
+
+    pub fn live_clap_mut(&mut self) -> Option<&mut ClapLiveInsert> {
+        self.live_inserts.first_mut()
+    }
+
     pub fn all_clips(&self) -> impl Iterator<Item = &Clip> {
         self.clips.iter().chain(self.session_slots.values())
     }
@@ -410,7 +472,7 @@ impl Track {
             record_input: None,
             record_input_id: None,
             record_input_channels: RecordInputChannels::default(),
-            live_clap: None,
+            live_inserts: Vec::new(),
             instrument: None,
             automation: Vec::new(),
             armed: false,
@@ -916,7 +978,7 @@ mod live_clap_persistence_tests {
     fn optional_live_clap_insert_survives_save_reopen_without_breaking_old_projects() {
         let mut project = Project::new("Live CLAP session", Tempo::default());
         let mut track = Track::new(100, "Guitar", TrackKind::Audio);
-        track.live_clap = Some(ClapLiveInsert {
+        track.live_inserts.push(ClapLiveInsert {
             bundle: PathBuf::from("/usr/lib/clap/lsp-plugins.clap"),
             class_id: "in.lsp-plug.compressor_stereo".into(),
             enabled: true,
@@ -935,13 +997,12 @@ mod live_clap_persistence_tests {
         let loaded: Project = serde_json::from_str(&text).unwrap();
         assert_eq!(loaded, project);
         assert_eq!(
-            loaded.tracks[0].live_clap.as_ref().unwrap().class_id,
+            loaded.tracks[0].live_clap().unwrap().class_id,
             "in.lsp-plug.compressor_stereo"
         );
         assert_eq!(
             loaded.tracks[0]
-                .live_clap
-                .as_ref()
+                .live_clap()
                 .unwrap()
                 .state
                 .as_ref()
@@ -956,8 +1017,79 @@ mod live_clap_persistence_tests {
         old["tracks"][0]
             .as_object_mut()
             .unwrap()
-            .remove("live_clap");
+            .remove("live_inserts");
         let old_project: Project = serde_json::from_value(old).unwrap();
-        assert!(old_project.tracks[0].live_clap.is_none());
+        assert!(old_project.tracks[0].live_inserts.is_empty());
+    }
+
+    #[test]
+    fn the_runtime_key_follows_the_instance_not_its_settings() {
+        let insert = ClapLiveInsert {
+            bundle: PathBuf::from("/usr/lib/clap/a.clap"),
+            class_id: "a".into(),
+            enabled: true,
+            state: None,
+        };
+        let key = insert.runtime_key(7, 0);
+        let mut tweaked = insert.clone();
+        tweaked.enabled = false;
+        tweaked.state = Some(
+            crate::plugin_state::PluginStateBlob::from_bytes(
+                crate::plugin_state::FORMAT_CLAP,
+                "a",
+                48_000,
+                b"x",
+            )
+            .unwrap(),
+        );
+        assert_eq!(tweaked.runtime_key(7, 0), key, "settings do not change it");
+        assert_ne!(insert.runtime_key(8, 0), key, "another track");
+        assert_ne!(insert.runtime_key(7, 1), key, "another place in the chain");
+        let mut other = insert.clone();
+        other.class_id = "b".into();
+        assert_ne!(other.runtime_key(7, 0), key, "another plug-in");
+        assert_eq!(key, insert.runtime_key(7, 0), "stable");
+    }
+
+    #[test]
+    fn an_old_single_live_clap_field_loads_as_a_one_item_list_with_the_same_state() {
+        let mut project = Project::new("Old", Tempo::default());
+        let mut track = Track::new(100, "Guitar", TrackKind::Audio);
+        let insert = ClapLiveInsert {
+            bundle: PathBuf::from("/usr/lib/clap/a.clap"),
+            class_id: "a".into(),
+            enabled: false,
+            state: Some(
+                crate::plugin_state::PluginStateBlob::from_bytes(
+                    crate::plugin_state::FORMAT_CLAP,
+                    "a",
+                    44_100,
+                    b"blob",
+                )
+                .unwrap(),
+            ),
+        };
+        track.live_inserts.push(insert.clone());
+        project.tracks.push(track);
+        // Rewrite the saved form the way an older Rusty wrote it: one
+        // object under `live_clap`.
+        let mut old = serde_json::to_value(&project).unwrap();
+        let track_json = old["tracks"][0].as_object_mut().unwrap();
+        let list = track_json.remove("live_inserts").unwrap();
+        track_json.insert("live_clap".into(), list[0].clone());
+        let loaded: Project = serde_json::from_value(old).unwrap();
+        assert_eq!(loaded.tracks[0].live_inserts, vec![insert.clone()]);
+        // Several inserts keep their order.
+        let mut two = project.clone();
+        let mut second = insert;
+        second.class_id = "b".into();
+        two.tracks[0].live_inserts.push(second);
+        let again: Project = serde_json::from_str(&serde_json::to_string(&two).unwrap()).unwrap();
+        let ids: Vec<_> = again.tracks[0]
+            .live_inserts
+            .iter()
+            .map(|i| i.class_id.as_str())
+            .collect();
+        assert_eq!(ids, ["a", "b"]);
     }
 }

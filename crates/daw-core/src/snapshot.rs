@@ -234,10 +234,11 @@ pub fn track_bytes(track: &Track) -> usize {
         + track.effects.len() * 256
         + track.instrument.as_ref().map_or(0, |_| 4096)
         + track
-            .live_clap
-            .as_ref()
-            .and_then(|insert| insert.state.as_ref())
-            .map_or(0, |state| state.data_hex.len() + 128)
+            .live_inserts
+            .iter()
+            .filter_map(|insert| insert.state.as_ref())
+            .map(|state| state.data_hex.len() + 128)
+            .sum::<usize>()
 }
 
 #[cfg(test)]

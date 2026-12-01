@@ -403,41 +403,40 @@ impl Studio {
                     // Right side: output meter, scope, then the hover readout,
                     // which takes whatever width is left.
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let peak = self.driver.as_ref().map_or(0.0, |d| f32::from_bits(
-                            d.telemetry().current_peak_bits.load(Ordering::Relaxed)
-                        ));
                         let dt = ui.input(|i| i.stable_dt);
-                        self.master_meter.update(eg_meter_position(peak), dt);
-                        if self.playing || self.driver.is_some() {
-                            self.scope_history.push_back(if self.playing { peak.min(1.0) } else { 0.0 });
-                        }
-                        while self.scope_history.len() > 96 { self.scope_history.pop_front(); }
-                        if !self.master_meter.is_idle() {
+                        let (peak_left, peak_right) = self.update_master_meters(dt);
+                        // Motion rule FX-09: no repaints while stopped and silent.
+                        let live = self.playing || !self.master_meters_idle();
+                        if live {
                             ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
                         }
+                        self.top_bar_meter_rect = Rect::NOTHING;
                         if ui.available_width() < metrics.meter {
                             return;
                         }
                         let (meter_rect, meter_response) = ui.allocate_exact_size(Vec2::new(metrics.meter, 40.0), Sense::hover());
+                        self.top_bar_meter_rect = meter_rect;
                         let painter = ui.painter_at(meter_rect.expand(2.0));
-                        eg_label(&painter, meter_rect.left_top(), egui::Align2::LEFT_TOP, "out · peak", EG_ASH);
-                        eg_segment_meter(&painter, Rect::from_min_size(meter_rect.left_top() + Vec2::new(0.0, 18.0),
-                            Vec2::new(metrics.meter, 10.0)), self.master_meter, 30, false);
-                        meter_response.help("OUTPUT PEAK", format!("Master output peak: {}.",
-                            if peak > 0.0 { format!("{:.1} dBFS", 20.0 * peak.log10()) } else { "silent".into() }));
+                        eg_label(&painter, meter_rect.left_top(), egui::Align2::LEFT_TOP, "out l/r · peak", EG_ASH);
+                        let ladder = Vec2::new(metrics.meter - 10.0, 7.0);
+                        for (row, meter, letter) in [(0.0, self.master_meter_left, "L"), (1.0, self.master_meter_right, "R")] {
+                            let rect = Rect::from_min_size(meter_rect.left_top() + Vec2::new(0.0, 16.0 + row * 10.0), ladder);
+                            eg_segment_meter(&painter, rect, meter, 30, false);
+                            painter.text(Pos2::new(meter_rect.right(), rect.center().y), egui::Align2::RIGHT_CENTER,
+                                letter, eg_mono(8.0), EG_ASH);
+                        }
+                        meter_response.help("OUTPUT PEAK", master_peak_help(peak_left, peak_right));
                         if ui.available_width() < metrics.scope + ui.spacing().item_spacing.x {
                             return;
                         }
                         let (scope_rect, scope_response) = ui.allocate_exact_size(Vec2::new(metrics.scope, 40.0), Sense::hover());
                         self.top_bar_scope_rect = scope_rect;
                         let painter = ui.painter_at(scope_rect.expand(2.0));
-                        // Mirrored peak envelope of the master output, newest on the right.
-                        let samples = self.scope_history.iter().enumerate()
-                            .map(|(index, peak)| if index % 2 == 0 { *peak } else { -*peak })
-                            .collect::<Vec<_>>();
-                        eg_scope(&painter, scope_rect, &samples);
+                        // Live master waveform; a flat centre line when stopped and silent.
+                        self.refresh_master_scope(scope_rect.width().round() as usize, live);
+                        eg_scope(&painter, scope_rect, &self.scope_samples);
                         eg_scanlines(&painter, scope_rect);
-                        scope_response.help("SCOPE", "Envelope of the master output over the last moments.");
+                        scope_response.help("SCOPE", "Master output waveform, live.");
                         self.hover_help_slot(ui);
                     });
                 });
@@ -733,6 +732,7 @@ impl Studio {
         let grid_now_ticks = self.arrange_grid_ticks();
         let key_zoom = self.take_key_zoom(ZoomTarget::Arrangement);
         let primary = self.selected_clip;
+        let master_meter = self.master_meter_mono();
         let selected_ids = &self.arrangement_selection;
         let is_clip_selected = |id| {
             primary == Some(id)
@@ -1116,6 +1116,10 @@ impl Studio {
                             Pos2::new(x, row_y + 6.0),
                             Vec2::new(shown_width, row_h - 12.0));
                         clip_rects.push((track.id, clip.id, clip_rect));
+                        // Content is anchored to the timeline: a move drags it
+                        // along, an edge drag only changes the visible window.
+                        let content_x = if trim_preview.is_some() { start_x }
+                            else { start_x + preview_delta };
                         // Ember/Grid clip: dark body tinted by the track colour,
                         // a solid header band, black mono name, hairline edge.
                         let tone = if track.muted { EG_SMOKE }
@@ -1148,22 +1152,31 @@ impl Studio {
                                         let cols = ((clip_rect.width() / 3.0) as usize).clamp(1, 550);
                                         let middle_y = clip_rect.center().y + 9.0;
                                         let usable_h = clip_rect.height() * 0.28;
+                                        let source_frames = audio.samples.len() as u64;
+                                        let frames_per_pixel = frames_per_tick * PPQ as f64
+                                            / f64::from(self.zoom.max(f32::EPSILON));
+                                        // Fades follow the committed clip; they
+                                        // re-evaluate when the drag is released.
+                                        let length_frames = (clip.duration.ticks() as f64 * frames_per_tick)
+                                            .round().max(1.0) as u64;
+                                        let f_in = a.fade_in_ms as u64 * self.sample_rate as u64 / 1000;
+                                        let f_out = a.fade_out_ms as u64 * self.sample_rate as u64 / 1000;
                                         for col in 0..cols {
-                                            let source_start = a.source_offset_frames.min(audio.samples.len() as u64);
-                                            let length_frames = ((clip.duration.ticks() as f64 * frames_per_tick).round()
-                                                .max(1.0) as u64).min(audio.samples.len() as u64 - source_start);
-                                            let source_frame = source_start.saturating_add(
-                                                length_frames.saturating_mul(col as u64) / cols as u64);
+                                            let sample_x = clip_rect.left() + col as f32 * clip_rect.width() / cols as f32;
+                                            let Some(source_frame) = audio_preview_source_frame(
+                                                sample_x, content_x, a.source_offset_frames,
+                                                frames_per_pixel, source_frames) else { continue };
                                             let index = ((source_frame as u128 * peaks.len() as u128)
-                                                / audio.samples.len().max(1) as u128) as usize;
-                                            let relative = length_frames.saturating_mul(col as u64) / cols as u64;
-                                            let f_in = a.fade_in_ms as u64 * self.sample_rate as u64 / 1000;
-                                            let f_out = a.fade_out_ms as u64 * self.sample_rate as u64 / 1000;
-                                            let fade_in = if f_in==0 {1.0} else {(relative as f32 / f_in as f32).min(1.0)};
-                                            let fade_out = if f_out==0 {1.0} else {(length_frames.saturating_sub(relative) as f32 / f_out as f32).min(1.0)};
+                                                / source_frames.max(1) as u128) as usize;
+                                            let relative = source_frame as i64 - a.source_offset_frames as i64;
+                                            let fade = if (0..length_frames as i64).contains(&relative) {
+                                                let relative = relative as u64;
+                                                let fade_in = if f_in==0 {1.0} else {(relative as f32 / f_in as f32).min(1.0)};
+                                                let fade_out = if f_out==0 {1.0} else {(length_frames.saturating_sub(relative) as f32 / f_out as f32).min(1.0)};
+                                                fade_in.min(fade_out)
+                                            } else { 1.0 };
                                             let amp = (peaks[index.min(peaks.len()-1)].min(1.0)
-                                                * a.gain * fade_in.min(fade_out)).min(1.0);
-                                            let sample_x = x + col as f32 * clip_rect.width() / cols as f32;
+                                                * a.gain * fade).min(1.0);
                                             painter.line_segment([
                                                 Pos2::new(sample_x, middle_y - amp * usable_h),
                                                 Pos2::new(sample_x, middle_y + amp * usable_h),
@@ -1173,18 +1186,24 @@ impl Studio {
                                 }
                             }
                             ClipKind::Midi(midi) => {
-                                let clip_ticks = clip.duration.ticks();
+                                // The window the (possibly previewed) clip shows,
+                                // so notes appear and vanish live during a trim.
+                                let (window_lo, window_hi) = clip_preview_tick_window(
+                                    clip.duration.ticks(), trim_preview.is_some(), content_x,
+                                    preview_left, shown_width, self.zoom);
                                 let clip_painter = painter.with_clip_rect(clip_rect);
                                 for note in &midi.notes {
                                     if note.muted { continue; }
-                                    // Only the part inside the (possibly trimmed) clip shows.
-                                    let Some((begin, end)) = visible_note_span(note, clip_ticks)
-                                        else { continue };
+                                    // Like playback: a note shows when it starts
+                                    // inside the window, cut at the window end.
+                                    let begin = note.start.ticks();
+                                    if !(window_lo..window_hi).contains(&begin) { continue; }
+                                    let end = begin.saturating_add(note.duration.ticks()).min(window_hi);
                                     let rel_x = begin as f32 / PPQ as f32 * self.zoom;
                                     let note_w = ((end - begin) as f32 / PPQ as f32 * self.zoom).max(2.0);
                                     let note_y = (88.0 - note.pitch as f32).clamp(0.0, 38.0) * 0.55;
                                     let note_rect = Rect::from_min_size(
-                                        Pos2::new(x + rel_x, row_y + 26.0 + note_y),
+                                        Pos2::new(content_x + rel_x, row_y + 26.0 + note_y),
                                         Vec2::new(note_w.min(clip_rect.width()), 3.0));
                                     clip_painter.rect_filled(note_rect, 0.0, ink);
                                 }
@@ -1209,7 +1228,7 @@ impl Studio {
                             Rect::from_min_max(clip_rect.min, Pos2::new(clip_rect.left() + edge_width, clip_rect.bottom())),
                             Rect::from_min_max(Pos2::new(clip_rect.right() - edge_width, clip_rect.top()), clip_rect.max),
                         ] {
-                            help_at(ui, edge, "CLIP EDGE", "Drag to trim the clip.");
+                            help_at(ui, edge, "CLIP EDGE", "Drag to trim or extend. Content stays in place; trimmed parts come back when you drag out again.");
                         }
                         if response.hover_pos().is_some_and(|pos| {
                             (pos.x - clip_rect.left()).abs().min(
@@ -1393,7 +1412,7 @@ impl Studio {
                     egui::Align2::LEFT_TOP, "STEREO OUT · 0 DB", eg_mono(9.0), EG_ASH);
                 eg_segment_meter(&painter, Rect::from_min_size(
                     master.min + Vec2::new(14.0, 58.0), Vec2::new(TRACK_HEADER_W - 28.0, 6.0)),
-                    self.master_meter, 24, false);
+                    master_meter, 24, false);
 
                 let play_x = canvas.left() + TRACK_HEADER_W +
                     play_tick as f32 / PPQ as f32 * self.zoom;

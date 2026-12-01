@@ -66,6 +66,19 @@ impl Studio {
         let mut changed_scale = false;
         let mut action: Option<PianoEdit> = None;
         let notes = midi.notes.clone();
+        // Notes hidden by a clip trim (starting before the clip start or at
+        // or after its end) are kept in the clip but are not shown, selected
+        // or edited here. Indices into `notes` stay stable: filter, never
+        // rebuild the vector.
+        let clip_ticks = clip.duration.ticks();
+        let shown = |index: usize| notes.get(index)
+            .is_some_and(|note| visible_note_span(note, clip_ticks).is_some());
+        // The velocity/controller lane sees hidden notes as muted, so no
+        // velocity stem or tool touches them.
+        let lane_notes: Vec<MidiNote> = notes.iter().map(|note| MidiNote {
+            muted: note.muted || visible_note_span(note, clip_ticks).is_none(),
+            ..*note
+        }).collect();
         // Keep the multi-selection valid for this clip and in step with the
         // focused note other editors set or clear.
         if self.piano_selection_clip != Some(clip.id) {
@@ -73,7 +86,8 @@ impl Studio {
             self.piano_selection.clear();
             self.piano_lane_gesture = None;
         }
-        self.piano_selection.retain(|&index| index < notes.len());
+        self.piano_selected = self.piano_selected.filter(|&index| shown(index));
+        self.piano_selection.retain(|&index| shown(index));
         match self.piano_selected.filter(|&index| index < notes.len()) {
             None => self.piano_selection.clear(),
             Some(index) => { self.piano_selection.insert(index); }
@@ -95,7 +109,7 @@ impl Studio {
         // labels that whisper and values that speak.
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("PIANO ROLL").font(eg_display(13.0)).color(EG_BONE));
-            ui.label(egui::RichText::new(format!("{:02} NOTES", notes.len()))
+            ui.label(egui::RichText::new(format!("{:02} NOTES", (0..notes.len()).filter(|&index| shown(index)).count()))
                 .font(eg_mono(9.5)).color(EG_ASH))
                 .help("NOTES", "Number of notes in this clip.");
             ui.add_space(EG_GRID);
@@ -195,7 +209,8 @@ impl Studio {
         let rows = (0_u8..=127_u8).rev()
             .filter(|&note| !self.fold || scale.contains_midi_note(note))
             .collect::<Vec<_>>();
-        let hidden = notes.iter().filter(|note| !rows.contains(&note.pitch)).count();
+        let hidden = (0..notes.len())
+            .filter(|&index| shown(index) && !rows.contains(&notes[index].pitch)).count();
         if hidden > 0 {
             ui.label(egui::RichText::new(format!(
                 "{hidden} notes outside the current fold or MIDI range are hidden, not deleted."
@@ -369,6 +384,7 @@ impl Studio {
                 }
 
                 for (index, note) in notes.iter().enumerate() {
+                    if !shown(index) { continue; }
                     let Some(row) = rows.iter().position(|&p| p == note.pitch) else { continue };
                     let x = rect.left() + PIANO_KEY_W +
                         note.start.ticks() as f32 / PPQ as f32 * px_beat;
@@ -443,10 +459,7 @@ impl Studio {
                     let shown_velocity = velocity_preview.get(&index).copied().unwrap_or(note.velocity);
                     let strength = 0.45 + 0.55 * f32::from(shown_velocity) / 127.0;
                     let dragging = response.dragged() && !alt_drag;
-                    let hidden = visible_note_span(note, clip.duration.ticks()).is_none();
-                    let body = if note.muted || hidden {
-                        // Notes past the clip end (after a trim) are kept so the
-                        // clip can be extended again, but they read as ghosts.
+                    let body = if note.muted {
                         EG_SMOKE
                     } else if selected || dragging {
                         EG_EMBER.gamma_multiply(0.55 + 0.45 * f32::from(shown_velocity) / 127.0)
@@ -612,7 +625,7 @@ impl Studio {
             ui.ctx().request_repaint();
         }
         let origin_x = scroll_output.inner_rect.left() - scroll_output.state.offset.x + PIANO_KEY_W;
-        if let Some(edit) = self.piano_lane_area(ui, clip, &notes, origin_x, px_beat,
+        if let Some(edit) = self.piano_lane_area(ui, clip, &lane_notes, origin_x, px_beat,
             scroll_output.inner_rect) {
             action = Some(edit);
         }
@@ -621,7 +634,7 @@ impl Studio {
             .is_some_and(|p| self.detail_rect.contains(p));
         if pointer_in_editor && !ui.ctx().wants_keyboard_input()
             && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A)) {
-            self.piano_selection = (0..notes.len()).collect();
+            self.piano_selection = (0..notes.len()).filter(|&index| shown(index)).collect();
             self.piano_selected = self.piano_selection.iter().next().copied();
         }
         if !ui.ctx().wants_keyboard_input()
