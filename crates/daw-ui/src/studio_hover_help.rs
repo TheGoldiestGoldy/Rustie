@@ -650,4 +650,46 @@ mod hover_help_tests {
         // Too narrow for a useful readout: hidden, and nothing overlaps.
         assert_eq!(widths[4].1, 0.0, "{widths:?}");
     }
+
+    /// The top bar's output meter is two ladders, labelled L and R, and its
+    /// help names both channels.
+    #[test]
+    fn top_bar_meter_shows_left_and_right() {
+        let ctx = eg_test_context();
+        let creation = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut studio = Studio::new(&creation, None);
+        let frame = |studio: &mut Studio, pointer: Option<Pos2>| ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 900.0))),
+            events: pointer.map(egui::Event::PointerMoved).into_iter().collect(),
+            ..Default::default()
+        }, |ctx| {
+            studio.begin_hover_help(ctx);
+            studio.studio_transport(ctx);
+            studio.finish_hover_help(ctx);
+        });
+        frame(&mut studio, None);
+        let output = frame(&mut studio, None);
+        let meter = studio.top_bar_meter_rect;
+        assert!(meter.is_positive(), "meter shown at 1280 px");
+        assert!(meter.left() >= studio.top_bar_scope_rect.right(), "meter sits right of the scope");
+        let letters: Vec<String> = output.shapes.iter().filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if meter.expand(2.0).contains(text.pos) => Some(text.galley.text().to_owned()),
+            _ => None,
+        }).filter(|text| text == "L" || text == "R").collect();
+        assert_eq!(letters, ["L", "R"]);
+        for _ in 0..3 {
+            frame(&mut studio, Some(meter.center()));
+        }
+        assert_eq!(studio.hover_help.current,
+            Some(text("OUTPUT PEAK", "Master output peak, left and right: silent.")));
+        assert_eq!(master_peak_help(0.5, 0.25),
+            "Master output peak, left and right: L -6.0 dBFS, R -12.0 dBFS.");
+        assert_eq!(master_peak_help(0.5, 0.0),
+            "Master output peak, left and right: L -6.0 dBFS, R silent.");
+        // Without a driver both meters stay idle and the scope is flat.
+        assert!(studio.master_meters_idle());
+        assert!(studio.scope_samples.is_empty());
+        studio.master_meter_right.update(0.7, 0.016);
+        assert_eq!(studio.master_meter_mono(), studio.master_meter_right);
+    }
 }
