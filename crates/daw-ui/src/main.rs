@@ -15,6 +15,16 @@ pub(crate) fn rusty_full_version() -> String {
 /// Installed builds use the Rusty-branded worker; developer workspaces retain
 /// the historical Cargo binary name so existing test commands keep working.
 pub(crate) fn plugin_worker_path() -> Result<std::path::PathBuf, String> {
+    if let Some(path) = std::env::var_os("RUSTY_PLUGIN_WORKER") {
+        let path = std::path::PathBuf::from(path);
+        if path.is_file() {
+            return Ok(path);
+        }
+        return Err(format!(
+            "RUSTY_PLUGIN_WORKER does not name a file: {}",
+            path.display()
+        ));
+    }
     let exe = std::env::current_exe().map_err(|e| format!("Locate plugin worker: {e}"))?;
     let installed = exe.with_file_name("rusty-plugin-host");
     if installed.is_file() {

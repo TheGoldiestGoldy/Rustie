@@ -125,14 +125,22 @@ fn prepare_live_clap(
     insert: &ClapLiveInsert,
     rate: u32,
 ) -> Result<(LivePluginEffect, LivePluginControl, LivePluginRuntime), String> {
-    prepare_live_plugin(insert, rate, false)
+    prepare_live_plugin(insert, rate, false, false)
 }
 
 fn prepare_live_instrument(
     insert: &ClapLiveInsert,
     rate: u32,
 ) -> Result<(LivePluginEffect, LivePluginControl, LivePluginRuntime), String> {
-    prepare_live_plugin(insert, rate, true)
+    prepare_live_plugin(insert, rate, true, false)
+}
+
+fn prepare_offline_plugin(
+    insert: &ClapLiveInsert,
+    rate: u32,
+    instrument: bool,
+) -> Result<(LivePluginEffect, LivePluginControl, LivePluginRuntime), String> {
+    prepare_live_plugin(insert, rate, instrument, true)
 }
 
 /// Validate the *identity* as well as the encoding before handing untrusted
@@ -161,6 +169,7 @@ fn prepare_live_plugin(
     insert: &ClapLiveInsert,
     rate: u32,
     instrument: bool,
+    offline: bool,
 ) -> Result<(LivePluginEffect, LivePluginControl, LivePluginRuntime), String> {
     if !insert.enabled {
         return Err("Inactive live CLAP insert".into());
@@ -184,10 +193,19 @@ fn prepare_live_plugin(
     // A malformed, oversized, wrong-format or wrong-class native state blob
     // is never passed to another plugin. The insert still loads with defaults.
     let state_format = if is_vst3 { FORMAT_VST3 } else { FORMAT_CLAP };
-    let state_path = match decode_state_for_insert(insert, state_format) {
+    let decoded_state = decode_state_for_insert(insert, state_format);
+    if offline
+        && let Err(err) = &decoded_state
+    {
+        return Err(format!("Saved plug-in state is invalid: {err}"));
+    }
+    let state_path = match decoded_state {
         Ok(Some(bytes)) => match write_live_state_file(&bytes) {
             Ok(path) => Some(path),
             Err(err) => {
+                if offline {
+                    return Err(err);
+                }
                 eprintln!("Rusty skipped saved plugin state: {err}");
                 None
             }
@@ -199,7 +217,10 @@ fn prepare_live_plugin(
         }
     };
 
-    let (effect, mut worker) = live_plugin_pair();
+    let (mut effect, mut worker) = live_plugin_pair();
+    if offline {
+        effect.enable_offline_wait();
+    }
     let control = worker.control();
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<String>(1);
     let path = insert.bundle.clone();
@@ -334,7 +355,11 @@ fn prepare_live_plugin(
                 if !write_live_block(
                     &mut input,
                     &encoded[..send_size],
-                    Duration::from_millis(150),
+                    if offline {
+                        Duration::from_secs(5)
+                    } else {
+                        Duration::from_millis(150)
+                    },
                 ) {
                     eprintln!("Live plugin child stopped consuming audio; using dry fallback");
                     if want_state {
@@ -344,7 +369,9 @@ fn prepare_live_plugin(
                     }
                     break;
                 }
-                let timeout = if first_block {
+                let timeout = if offline {
+                    Duration::from_secs(5)
+                } else if first_block {
                     Duration::from_millis(2_500)
                 } else {
                     Duration::from_millis(150)
@@ -449,6 +476,50 @@ fn prepare_live_plugin(
 #[cfg(test)]
 mod live_clap_tests {
     use super::*;
+
+    fn run_real_offline_plugin(insert: ClapLiveInsert, instrument: bool) {
+        let (effect, control, runtime) =
+            prepare_offline_plugin(&insert, 48_000, instrument).unwrap();
+        let missed = effect.missed_counter();
+        let mut builder = GraphBuilder::new(48_000);
+        let mut spec = if instrument {
+            let mut spec = NodeSpec::midi(9);
+            spec.source = Source::Silence;
+            spec
+        } else {
+            NodeSpec::audio(
+                9,
+                Source::Tone {
+                    frequency_hz: 440.0,
+                    phase: 0.0,
+                },
+            )
+        };
+        spec.effects.add_live(effect);
+        spec.latency_samples =
+            daw_engine::live_plugin::LIVE_DELAY + control.latency_samples() as usize;
+        builder
+            .add_node(spec)
+            .add_node(NodeSpec::master(MASTER_ID))
+            .route(9, MASTER_ID, 1.0);
+        let mut graph = builder.build().unwrap();
+        if instrument {
+            graph.live_midi(9, 0, LiveMidiMessage::NoteOn(60, 100));
+        }
+        let mut peak = 0.0_f32;
+        for frame in 0..(daw_engine::live_plugin::LIVE_DELAY as u64 + 8_192) {
+            let out = graph.render_frame(frame);
+            peak = peak.max(out.left.abs()).max(out.right.abs());
+        }
+        if instrument {
+            graph.live_midi(9, 0, LiveMidiMessage::Panic);
+        }
+        drop(graph);
+        runtime.bridge.join().unwrap();
+        assert_eq!(missed.load(Ordering::Relaxed), 0);
+        assert!(peak > 0.001, "real offline plug-in returned peak {peak}");
+    }
+
     #[test]
     fn rejects_missing_clap_without_starting_child() {
         let config = ClapLiveInsert {
@@ -494,6 +565,58 @@ mod live_clap_tests {
 
         insert.state = None;
         assert!(decode_state_for_insert(&insert, FORMAT_CLAP).unwrap().is_none());
+    }
+
+    #[test]
+    #[ignore = "requires /usr/lib/clap/lsp-plugins.clap and the built daw-plugin-host"]
+    fn real_lsp_clap_limiter_processes_non_realtime_without_fallback() {
+        run_real_offline_plugin(
+            ClapLiveInsert {
+                bundle: PathBuf::from("/usr/lib/clap/lsp-plugins.clap"),
+                class_id: "in.lsp-plug.limiter_stereo".into(),
+                enabled: true,
+                state: None,
+            },
+            false,
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an official Surge XT CLAP fixture in RUSTIE_SURGE_CLAP"]
+    fn real_surge_xt_clap_instrument_processes_non_realtime_without_fallback() {
+        let bundle = std::env::var_os("RUSTIE_SURGE_CLAP")
+            .map(PathBuf::from)
+            .expect("RUSTIE_SURGE_CLAP must name the official Surge XT.clap bundle");
+        let class_id = std::env::var("RUSTIE_SURGE_CLAP_CLASS")
+            .unwrap_or_else(|_| "org.surge-synth-team.surge-xt".into());
+        run_real_offline_plugin(
+            ClapLiveInsert {
+                bundle,
+                class_id,
+                enabled: true,
+                state: None,
+            },
+            true,
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an official Surge XT VST3 fixture in RUSTIE_SURGE_VST3"]
+    fn real_surge_xt_vst3_instrument_processes_non_realtime_without_fallback() {
+        let bundle = std::env::var_os("RUSTIE_SURGE_VST3")
+            .map(PathBuf::from)
+            .expect("RUSTIE_SURGE_VST3 must name the official Surge XT.vst3 bundle");
+        let class_id = std::env::var("RUSTIE_SURGE_VST3_CLASS")
+            .unwrap_or_else(|_| "ABCDEF019182FAEB566D624153675854".into());
+        run_real_offline_plugin(
+            ClapLiveInsert {
+                bundle,
+                class_id,
+                enabled: true,
+                state: None,
+            },
+            true,
+        );
     }
 }
 

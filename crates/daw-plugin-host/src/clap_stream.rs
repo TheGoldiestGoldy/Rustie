@@ -20,6 +20,7 @@ use clap_sys::{
         latency::{CLAP_EXT_LATENCY, clap_plugin_latency},
         note_ports::{CLAP_EXT_NOTE_PORTS, CLAP_NOTE_DIALECT_MIDI, clap_plugin_note_ports},
         state::{CLAP_EXT_STATE, clap_plugin_state},
+        tail::{CLAP_EXT_TAIL, clap_plugin_tail},
     },
     plugin::clap_plugin,
 };
@@ -221,6 +222,34 @@ impl PluginLatencyExt {
     }
 }
 
+/// Minimal host-side view of CLAP's optional tail extension. CLAP uses
+/// `i32::MAX` (encoded as `u32`) for an infinite tail; the parent rejects an
+/// unbounded bounce instead of silently truncating it.
+#[derive(Copy, Clone)]
+struct PluginTailExt(RawExtension<PluginExtensionSide, clap_plugin_tail>);
+
+// SAFETY: CLAP_EXT_TAIL identifies the ABI-compatible clap_plugin_tail table.
+unsafe impl Extension for PluginTailExt {
+    const IDENTIFIERS: &[&CStr] = &[CLAP_EXT_TAIL];
+    type ExtensionSide = PluginExtensionSide;
+
+    unsafe fn from_raw(raw: RawExtension<Self::ExtensionSide>) -> Self {
+        Self(unsafe { raw.cast() })
+    }
+}
+
+impl PluginTailExt {
+    fn get(self, plugin: *const clap_plugin) -> u32 {
+        // SAFETY: extension and plugin belong to this live worker instance.
+        let tail = unsafe { self.0.as_ptr().as_ref() };
+        match tail.get {
+            None => 0,
+            // SAFETY: the function pointer comes from this extension table.
+            Some(get) => unsafe { get(plugin) },
+        }
+    }
+}
+
 pub fn run(
     path: &Path,
     class_id: &str,
@@ -297,11 +326,12 @@ fn run_mode(
     // Extensions and state load must happen on the main thread before audio
     // activation. Missing extensions only disable that feature; they never
     // turn a working plugin into an error.
-    let (state_ext, latency_ext) = {
+    let (state_ext, latency_ext, tail_ext) = {
         let shared = plugin.plugin_shared_handle();
         (
             shared.get_extension::<PluginStateExt>(),
             shared.get_extension::<PluginLatencyExt>(),
+            shared.get_extension::<PluginTailExt>(),
         )
     };
     if let Some(path) = state_path {
@@ -312,6 +342,9 @@ fn run_mode(
             .map_err(|e| format!("Restore live CLAP state: {e}"))?;
     }
     let reported_latency = latency_ext
+        .map(|ext| ext.get(plugin.plugin_shared_handle().as_raw()))
+        .unwrap_or(0);
+    let reported_tail = tail_ext
         .map(|ext| ext.get(plugin.plugin_shared_handle().as_raw()))
         .unwrap_or(0);
 
@@ -352,7 +385,7 @@ fn run_mode(
     let mut ready = [0_u8; READY_BYTES];
     ready[0] = b'R';
     ready[1..5].copy_from_slice(&reported_latency.to_le_bytes());
-    ready[5..9].copy_from_slice(&0_u32.to_le_bytes());
+    ready[5..9].copy_from_slice(&reported_tail.to_le_bytes());
     output
         .write_all(&ready)
         .map_err(|e| format!("CLAP worker readiness: {e}"))?;
