@@ -278,6 +278,42 @@ impl ArrangementSequencer {
         self.next = end;
     }
 
+    /// Chase at a live graph swap whose new graph took over some voices from
+    /// the old one. Like [`Self::chase`], but each NoteOn comes with whether
+    /// `previous` (the old graph's sequencer) already holds that note, so
+    /// the caller can skip striking voices that moved over; notes only
+    /// `previous` holds are released. Realtime-safe.
+    pub fn hand_over(
+        &mut self,
+        frame: u64,
+        previous: &mut ArrangementSequencer,
+        mut apply: impl FnMut(EngineCommand, bool),
+    ) {
+        let end = self.restore_state(frame);
+        self.apply_state(frame, &mut |command| apply(command, false));
+        for (pair, &velocity) in self.sounding.iter().enumerate() {
+            if velocity > 0 {
+                let (node, note) = self.pairs[pair];
+                apply(
+                    EngineCommand::NoteOn {
+                        node,
+                        note,
+                        velocity,
+                    },
+                    previous.is_sounding(node, note),
+                );
+            }
+        }
+        for (pair, velocity) in previous.sounding.iter_mut().enumerate() {
+            let (node, note) = previous.pairs[pair];
+            if *velocity > 0 && !self.is_sounding(node, note) {
+                apply(EngineCommand::NoteOff { node, note }, false);
+            }
+            *velocity = 0;
+        }
+        self.next = end;
+    }
+
     fn is_sounding(&self, node: u32, note: u8) -> bool {
         self.pairs
             .binary_search(&(node, note))
