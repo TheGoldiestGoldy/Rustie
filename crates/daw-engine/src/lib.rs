@@ -14,6 +14,7 @@ pub mod live_plugin;
 pub mod lnf1;
 pub mod monitor;
 pub mod native;
+pub mod offline;
 pub mod parallel;
 pub mod realtime;
 pub mod sampler;
@@ -51,5 +52,6 @@ pub use native::{
     MAX_NATIVE_PARAMS, NativeCredit, NativeKind, NativePage, NativeParamHandle, NativeParamSpec,
     NativeParamStore, NativePreset, build_native_instrument,
 };
+pub use offline::{OFFLINE_BLOCK, render_offline};
 pub use sampler::{SamplerHandle, SamplerInstrument, SamplerParams, SamplerShared};
 pub use sequencer::ArrangementSequencer;

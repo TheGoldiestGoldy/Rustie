@@ -431,7 +431,7 @@ mod sidechain_tests {
         let path = dir.join("mix.wav");
         let peak = render_mix_to_wav(
             studio.compiled_graph_with_live(false).unwrap(),
-            &[],
+            &ArrangementSchedule::default(),
             48_000,
             &path,
             48_000,
