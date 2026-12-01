@@ -34,7 +34,7 @@
 
 ## 4. Known issues and limitations
 
-- Behaviour change: an audio track's effects now see all its clips as one stream, so reverb, delay and compressor state carry across clip boundaries (as in other DAWs). Before, each clip had its own effect chain.
+- Behaviour change: an audio track's effects now see all its clips as one stream, so compressor and delay state is shared across clips (as in other DAWs). Before, each clip had its own effect chain.
 - Session view keeps one node per clip and the 48-clip limit.
 - Rendering is still per-sample and single-core.
 - A backward seek rescans the lane from the first clip (linear in clip count, once per seek).

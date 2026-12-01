@@ -3,7 +3,7 @@
 ## 1 December 2026: Bigger projects (maturity 1, second stage)
 
 - The 48-clip and 48-track limits are gone from the Arrangement: projects now hold up to 4,096 clips and 128 tracks. The Session view keeps its 48-clip limit for now.
-- Each audio track plays all its clips through one engine node, so a track's effects run once rather than once per clip. A reverb or delay tail now carries across clip boundaries instead of each clip having its own.
+- Each audio track plays all its clips through one engine node, so a track's effects run once rather than once per clip. Effects now treat the track as one stream, so a compressor reacts to the whole track, as in other DAWs.
 
 ## 30 November 2026: Edits no longer stop playback (maturity 1, first stage)
 
