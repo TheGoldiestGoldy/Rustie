@@ -1,0 +1,480 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Audio-side arrangement sequencer (maturity 2).
+//!
+//! The UI compiles an [`ArrangementSchedule`] (notes, controller lanes,
+//! automation ramps at project frames) and hands it to the engine inside the
+//! graph it plays ([`crate::AudioGraph::set_sequencer`]). The render thread
+//! then dispatches every event at its exact frame, block by block. There is
+//! no lookahead window, no fixed-size queue for arrangement events, and the
+//! UI thread's frame rate no longer affects timing.
+//!
+//! Seeks, loop wraps and graph swaps chase: controllers and automation jump
+//! to their value at the new position and held notes are struck again. Chase
+//! is realtime-safe and bounded: it starts from the nearest checkpoint (one
+//! every [`CHECKPOINT`] events, built on the control thread) and replays at
+//! most that many events into scratch buffers sized at build time.
+
+use crate::arrangement_schedule::{ArrangementSchedule, AutomationCurve, TimedCommand};
+use crate::engine::EngineCommand;
+use crate::live_plugin::LiveMidiMessage;
+
+/// Events between chase checkpoints.
+pub const CHECKPOINT: usize = 1024;
+const NONE: u32 = u32::MAX;
+
+/// See the module docs. Immutable after [`Self::new`] except for its scratch
+/// state, which only the render thread touches.
+#[derive(Debug)]
+pub struct ArrangementSequencer {
+    events: Box<[TimedCommand]>,
+    curves: Box<[AutomationCurve]>,
+    setup: Box<[EngineCommand]>,
+    /// Every moved controller's rest command, sorted by `(node, key)`.
+    rest: Box<[EngineCommand]>,
+    /// Per event: index into `rest` of the controller it sets, or `NONE`.
+    event_controller: Box<[u32]>,
+    /// Per event: index into `pairs` of the note it starts or ends, or `NONE`.
+    event_pair: Box<[u32]>,
+    /// Every distinct `(node, note)` the schedule plays.
+    pairs: Box<[(u32, u8)]>,
+    /// Per checkpoint, per controller: index of the last event before the
+    /// checkpoint that set it, or `NONE`.
+    checkpoint_controllers: Box<[u32]>,
+    /// Per checkpoint: range into `checkpoint_notes`.
+    checkpoint_note_ranges: Box<[(u32, u32)]>,
+    /// `(pair, velocity)` of notes sounding at each checkpoint.
+    checkpoint_notes: Box<[(u32, u8)]>,
+    // Render-thread state.
+    controller_state: Box<[u32]>,
+    /// Velocity of each sounding pair, 0 when silent.
+    sounding: Box<[u8]>,
+    /// Orders replacements: the engine never trades a sequencer for an
+    /// older one (see [`crate::Controller::replace_sequencer`]).
+    revision: u64,
+    next: usize,
+}
+
+fn controller_key(command: &EngineCommand) -> Option<(u32, u16)> {
+    match *command {
+        EngineCommand::LiveMidi { node, message, .. } => match message {
+            LiveMidiMessage::PitchBend(_) => Some((node, 200)),
+            LiveMidiMessage::ChannelPressure(_) => Some((node, 201)),
+            LiveMidiMessage::Sustain(_) => Some((node, 64)),
+            LiveMidiMessage::ControlChange(cc, _) => Some((node, u16::from(cc))),
+            _ => None,
+        },
+        EngineCommand::ControlChange {
+            node, controller, ..
+        } => Some((node, u16::from(controller))),
+        _ => None,
+    }
+}
+
+fn note_of(command: &EngineCommand) -> Option<((u32, u8), u8)> {
+    match *command {
+        EngineCommand::NoteOn {
+            node,
+            note,
+            velocity,
+        } => Some(((node, note), velocity.max(1))),
+        EngineCommand::NoteOff { node, note } => Some(((node, note), 0)),
+        _ => None,
+    }
+}
+
+impl ArrangementSequencer {
+    /// Build on the control thread (allocates).
+    pub fn new(schedule: &ArrangementSchedule) -> Self {
+        let events: Box<[TimedCommand]> = schedule.events().into();
+        let mut keys: Vec<(u32, u16)> = events
+            .iter()
+            .filter_map(|(_, command)| controller_key(command))
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let rest_by_key = schedule.rest_commands();
+        let rest: Box<[EngineCommand]> = keys
+            .iter()
+            .map(|key| {
+                rest_by_key
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, command)| *command)
+                    .unwrap_or(EngineCommand::AllNotesOff { node: key.0 })
+            })
+            .collect();
+        let mut pairs: Vec<(u32, u8)> = events
+            .iter()
+            .filter_map(|(_, command)| note_of(command).map(|(pair, _)| pair))
+            .collect();
+        pairs.sort_unstable();
+        pairs.dedup();
+        let event_controller: Box<[u32]> = events
+            .iter()
+            .map(|(_, command)| {
+                controller_key(command)
+                    .and_then(|key| keys.binary_search(&key).ok())
+                    .map_or(NONE, |i| i as u32)
+            })
+            .collect();
+        let event_pair: Box<[u32]> = events
+            .iter()
+            .map(|(_, command)| {
+                note_of(command)
+                    .and_then(|(pair, _)| pairs.binary_search(&pair).ok())
+                    .map_or(NONE, |i| i as u32)
+            })
+            .collect();
+        // Checkpoints: state before event `c * CHECKPOINT`.
+        let checkpoints = events.len() / CHECKPOINT + 1;
+        let mut checkpoint_controllers = Vec::with_capacity(checkpoints * keys.len());
+        let mut checkpoint_note_ranges = Vec::with_capacity(checkpoints);
+        let mut checkpoint_notes = Vec::new();
+        let mut controllers = vec![NONE; keys.len()];
+        let mut sounding = vec![0_u8; pairs.len()];
+        for index in 0..=events.len() {
+            if index % CHECKPOINT == 0 {
+                checkpoint_controllers.extend_from_slice(&controllers);
+                let start = checkpoint_notes.len() as u32;
+                checkpoint_notes.extend(
+                    sounding
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, v)| **v > 0)
+                        .map(|(pair, v)| (pair as u32, *v)),
+                );
+                checkpoint_note_ranges.push((start, checkpoint_notes.len() as u32));
+            }
+            if index == events.len() {
+                break;
+            }
+            if event_controller[index] != NONE {
+                controllers[event_controller[index] as usize] = index as u32;
+            }
+            if event_pair[index] != NONE
+                && let Some((_, velocity)) = note_of(&events[index].1)
+            {
+                sounding[event_pair[index] as usize] = velocity;
+            }
+        }
+        Self {
+            curves: schedule.curves().into(),
+            setup: schedule.setup().into(),
+            rest,
+            event_controller,
+            event_pair,
+            controller_state: vec![NONE; keys.len()].into(),
+            sounding: vec![0; pairs.len()].into(),
+            pairs: pairs.into(),
+            checkpoint_controllers: checkpoint_controllers.into(),
+            checkpoint_note_ranges: checkpoint_note_ranges.into(),
+            checkpoint_notes: checkpoint_notes.into(),
+            events,
+            next: 0,
+            revision: 0,
+        }
+    }
+
+    /// Tag with the control thread's build counter; higher is newer.
+    pub fn with_revision(mut self, revision: u64) -> Self {
+        self.revision = revision;
+        self
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn len(&self) -> usize {
+        self.events.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty() && self.curves.is_empty() && self.setup.is_empty()
+    }
+
+    /// Project frame of the next event to dispatch.
+    pub fn next_frame(&self) -> Option<u64> {
+        self.events.get(self.next).map(|(frame, _)| *frame)
+    }
+
+    /// Dispatch every event at or before `frame`, in order. Realtime-safe.
+    pub fn dispatch_until(&mut self, frame: u64, mut apply: impl FnMut(EngineCommand)) {
+        while let Some(&(at, command)) = self.events.get(self.next) {
+            if at > frame {
+                break;
+            }
+            if let Some(pair) = self.event_pair.get(self.next).copied()
+                && pair != NONE
+                && let Some((_, velocity)) = note_of(&command)
+            {
+                self.sounding[pair as usize] = velocity;
+            }
+            apply(command);
+            self.next += 1;
+        }
+    }
+
+    /// Release every note this sequencer started that is still sounding.
+    pub fn release_all(&mut self, mut apply: impl FnMut(EngineCommand)) {
+        for (pair, velocity) in self.sounding.iter_mut().enumerate() {
+            if *velocity > 0 {
+                let (node, note) = self.pairs[pair];
+                apply(EngineCommand::NoteOff { node, note });
+                *velocity = 0;
+            }
+        }
+    }
+
+    /// Put the mix into its state at `frame` and continue from there: setup
+    /// commands, every moved controller's value, each automation curve's
+    /// value plus a ramp to its next point, then notes sounding at `frame`.
+    /// Realtime-safe; replays at most [`CHECKPOINT`] events.
+    pub fn chase(&mut self, frame: u64, mut apply: impl FnMut(EngineCommand)) {
+        let end = self.restore_state(frame);
+        self.apply_state(frame, &mut apply);
+        for (pair, &velocity) in self.sounding.iter().enumerate() {
+            if velocity > 0 {
+                let (node, note) = self.pairs[pair];
+                apply(EngineCommand::NoteOn {
+                    node,
+                    note,
+                    velocity,
+                });
+            }
+        }
+        self.next = end;
+    }
+
+    /// Like [`Self::chase`], but `previous` (the sequencer this one replaces
+    /// after an edit) is still playing into the same graph: notes sounding
+    /// in both keep sounding, notes only `previous` holds are released and
+    /// notes only this one holds are struck. Realtime-safe.
+    pub fn take_over(
+        &mut self,
+        frame: u64,
+        previous: &mut ArrangementSequencer,
+        mut apply: impl FnMut(EngineCommand),
+    ) {
+        let end = self.restore_state(frame);
+        self.apply_state(frame, &mut apply);
+        for (pair, &velocity) in self.sounding.iter().enumerate() {
+            let (node, note) = self.pairs[pair];
+            if velocity > 0 && !previous.is_sounding(node, note) {
+                apply(EngineCommand::NoteOn {
+                    node,
+                    note,
+                    velocity,
+                });
+            }
+        }
+        for (pair, velocity) in previous.sounding.iter_mut().enumerate() {
+            let (node, note) = previous.pairs[pair];
+            if *velocity > 0 && !self.is_sounding(node, note) {
+                apply(EngineCommand::NoteOff { node, note });
+            }
+            *velocity = 0;
+        }
+        self.next = end;
+    }
+
+    fn is_sounding(&self, node: u32, note: u8) -> bool {
+        self.pairs
+            .binary_search(&(node, note))
+            .is_ok_and(|pair| self.sounding[pair] > 0)
+    }
+
+    /// Rebuild controller and note state at `frame` from the nearest
+    /// checkpoint. Returns the index of the first event at or after `frame`.
+    fn restore_state(&mut self, frame: u64) -> usize {
+        let end = self.events.partition_point(|(at, _)| *at < frame);
+        let checkpoint = end / CHECKPOINT;
+        let width = self.controller_state.len();
+        self.controller_state.copy_from_slice(
+            &self.checkpoint_controllers[checkpoint * width..(checkpoint + 1) * width],
+        );
+        self.sounding.fill(0);
+        let (start, stop) = self.checkpoint_note_ranges[checkpoint];
+        for &(pair, velocity) in &self.checkpoint_notes[start as usize..stop as usize] {
+            self.sounding[pair as usize] = velocity;
+        }
+        for index in checkpoint * CHECKPOINT..end {
+            let controller = self.event_controller[index];
+            if controller != NONE {
+                self.controller_state[controller as usize] = index as u32;
+            }
+            let pair = self.event_pair[index];
+            if pair != NONE
+                && let Some((_, velocity)) = note_of(&self.events[index].1)
+            {
+                self.sounding[pair as usize] = velocity;
+            }
+        }
+        end
+    }
+
+    /// Setup commands, controller values and automation at `frame`.
+    fn apply_state(&self, frame: u64, apply: &mut impl FnMut(EngineCommand)) {
+        for &command in self.setup.iter() {
+            apply(command);
+        }
+        for (controller, &last) in self.controller_state.iter().enumerate() {
+            apply(if last == NONE {
+                self.rest[controller]
+            } else {
+                self.events[last as usize].1
+            });
+        }
+        for curve in self.curves.iter() {
+            if let Some(value) = curve.value_at(frame) {
+                apply(curve.set_command(value));
+                if let Some((next, target)) = curve.next_point_after(frame) {
+                    apply(curve.ramp_command(target, next - frame));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arrangement_schedule::AutomationParam;
+
+    fn on(node: u32, note: u8, velocity: u8) -> EngineCommand {
+        EngineCommand::NoteOn {
+            node,
+            note,
+            velocity,
+        }
+    }
+    fn off(node: u32, note: u8) -> EngineCommand {
+        EngineCommand::NoteOff { node, note }
+    }
+    fn bend(node: u32, value: u16) -> EngineCommand {
+        EngineCommand::LiveMidi {
+            node,
+            channel: 0,
+            message: LiveMidiMessage::PitchBend(value),
+        }
+    }
+
+    fn many_notes(count: u64) -> ArrangementSchedule {
+        let mut events = Vec::new();
+        for i in 0..count {
+            let note = (i % 24) as u8 + 48;
+            events.push((i * 100, on(1 + (i % 3) as u32, note, 90)));
+            events.push((i * 100 + 250, off(1 + (i % 3) as u32, note)));
+            if i % 7 == 0 {
+                events.push((i * 100 + 10, bend(1, (i * 37 % 16_384) as u16)));
+            }
+        }
+        let curve = AutomationCurve {
+            node: 1,
+            param: AutomationParam::Gain,
+            points: vec![(0, 0.0), (50_000, 1.0), (90_000, 0.5)],
+        };
+        ArrangementSchedule::new(events, vec![curve])
+    }
+
+    fn collect(f: impl FnOnce(&mut dyn FnMut(EngineCommand))) -> Vec<EngineCommand> {
+        let mut out = Vec::new();
+        f(&mut |command| out.push(command));
+        out
+    }
+
+    #[test]
+    fn chase_matches_the_schedule_reference_at_every_position() {
+        let schedule = many_notes(3_000); // several checkpoints
+        let mut sequencer = ArrangementSequencer::new(&schedule);
+        for frame in [
+            0, 1, 99, 100, 101, 102_400, 150_013, 299_999, 300_100, 400_000,
+        ] {
+            let mut got = collect(|apply| sequencer.chase(frame, apply));
+            let mut expected = schedule.chase_at(frame);
+            // Same commands; the reference orders controllers by key too.
+            let key = |c: &EngineCommand| format!("{c:?}");
+            got.sort_by_key(key);
+            expected.sort_by_key(key);
+            assert_eq!(got, expected, "chase at {frame}");
+            assert_eq!(
+                sequencer.next_frame(),
+                schedule
+                    .events()
+                    .iter()
+                    .map(|(f, _)| *f)
+                    .find(|f| *f >= frame),
+            );
+        }
+    }
+
+    #[test]
+    fn dispatch_walks_every_event_once_in_order_and_tracks_sounding_notes() {
+        let schedule = many_notes(500);
+        let mut sequencer = ArrangementSequencer::new(&schedule);
+        let _ = collect(|apply| sequencer.chase(0, apply));
+        let mut seen = Vec::new();
+        let mut frame = 0;
+        while let Some(next) = sequencer.next_frame() {
+            frame = frame.max(next);
+            sequencer.dispatch_until(frame, |command| seen.push((frame, command)));
+            frame += 37;
+        }
+        let expected: Vec<_> = schedule.events().iter().map(|(_, c)| *c).collect();
+        let got: Vec<_> = seen.iter().map(|(_, c)| *c).collect();
+        assert_eq!(got, expected);
+        // Everything released by the end.
+        assert!(collect(|apply| sequencer.release_all(apply)).is_empty());
+    }
+
+    #[test]
+    fn release_all_ends_exactly_the_sounding_notes() {
+        let schedule = ArrangementSchedule::new(
+            vec![(0, on(1, 60, 100)), (10, on(2, 64, 80)), (20, off(1, 60))],
+            Vec::new(),
+        );
+        let mut sequencer = ArrangementSequencer::new(&schedule);
+        sequencer.chase(0, |_| {});
+        sequencer.dispatch_until(15, |_| {});
+        assert_eq!(
+            collect(|apply| sequencer.release_all(apply)),
+            vec![off(1, 60), off(2, 64)]
+        );
+        assert!(collect(|apply| sequencer.release_all(apply)).is_empty());
+    }
+
+    #[test]
+    fn take_over_keeps_shared_notes_and_swaps_the_rest() {
+        // Before the edit: 60 and 62 held at frame 50. After: 60 and 64.
+        let before = ArrangementSchedule::new(
+            vec![
+                (0, on(1, 60, 100)),
+                (10, on(1, 62, 90)),
+                (100, off(1, 60)),
+                (100, off(1, 62)),
+            ],
+            Vec::new(),
+        );
+        let after = ArrangementSchedule::new(
+            vec![
+                (0, on(1, 60, 100)),
+                (20, on(1, 64, 70)),
+                (100, off(1, 60)),
+                (120, off(1, 64)),
+            ],
+            Vec::new(),
+        );
+        let mut old = ArrangementSequencer::new(&before);
+        old.chase(0, |_| {});
+        old.dispatch_until(50, |_| {});
+        let mut new = ArrangementSequencer::new(&after);
+        let commands = collect(|apply| new.take_over(51, &mut old, apply));
+        assert_eq!(commands, vec![on(1, 64, 70), off(1, 62)]);
+        assert!(collect(|apply| old.release_all(apply)).is_empty());
+        assert_eq!(new.next_frame(), Some(100));
+        assert_eq!(
+            collect(|apply| new.release_all(apply)),
+            vec![off(1, 60), off(1, 64)]
+        );
+    }
+}

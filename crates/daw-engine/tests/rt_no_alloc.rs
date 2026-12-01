@@ -1124,3 +1124,80 @@ fn guarded_callbacks_xrun_accounting_and_the_silent_panic_path_do_not_allocate()
     assert!(output.iter().all(|sample| *sample == 0.0));
     assert!(health.xruns.load(std::sync::atomic::Ordering::Relaxed) > 200);
 }
+
+#[test]
+fn arrangement_sequencer_dispatch_chase_wrap_and_replacement_do_not_allocate() {
+    use daw_engine::{ArrangementSchedule, ArrangementSequencer, AutomationCurve, AutomationParam};
+    let build = |revision: u64, offset: u64| {
+        // Over three checkpoints of notes and controller moves, plus a gain
+        // curve, so chase replays from a checkpoint and ramps.
+        let mut events = Vec::new();
+        for i in 0..1_600_u64 {
+            let at = offset + i * 300;
+            let note = 48 + (i % 24) as u8;
+            events.push((
+                at,
+                EngineCommand::NoteOn {
+                    node: 2,
+                    note,
+                    velocity: 90,
+                },
+            ));
+            events.push((at + 900, EngineCommand::NoteOff { node: 2, note }));
+            events.push((
+                at + 10,
+                EngineCommand::ControlChange {
+                    node: 2,
+                    channel: 0,
+                    controller: 1,
+                    value: (i % 128) as u8,
+                },
+            ));
+        }
+        let curve = AutomationCurve {
+            node: 2,
+            param: AutomationParam::Gain,
+            points: vec![(0, 1.0), (240_000, 0.2), (480_000, 0.8)],
+        };
+        ArrangementSequencer::new(&ArrangementSchedule::new(events, vec![curve]))
+            .with_revision(revision)
+    };
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(NodeSpec::midi(2))
+        .add_node(NodeSpec::master(9));
+    builder.route(2, 9, 1.0);
+    let mut graph = builder.build().unwrap();
+    graph.set_sequencer(build(1, 0));
+    let (mut controller, mut engine) = create_engine(graph);
+    controller
+        .immediate(EngineCommand::SetArrangementLoop {
+            start: 100_000,
+            end: 104_000,
+            enabled: true,
+        })
+        .unwrap();
+    controller.seek_arrangement(0, 1).unwrap();
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut output = [0.0_f32; 512];
+    assert_no_alloc(|| {
+        for _ in 0..40 {
+            engine.process_interleaved(&mut output, 2);
+        }
+    });
+    // Chase from a late checkpoint, then several loop wraps.
+    controller.seek_arrangement(99_000, 2).unwrap();
+    assert_no_alloc(|| {
+        for _ in 0..80 {
+            engine.process_interleaved(&mut output, 2);
+        }
+    });
+    // A sequencer-only replacement: release, chase and retirement.
+    assert!(controller.replace_sequencer(build(2, 37)).is_ok());
+    assert_no_alloc(|| {
+        for _ in 0..20 {
+            engine.process_interleaved(&mut output, 2);
+        }
+    });
+    controller.collect_retired();
+}

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1 December 2026: Notes play from inside the audio engine (maturity 2, first stage)
+
+- Arrangement notes, controller lanes and automation are now played by the audio engine itself, on the exact sample, instead of being sent ahead from the window's redraw loop. Dragging the window, a slow dialog or a busy UI can no longer make notes late, drop them or leave them stuck, and there is no longer a limit of about 500 events a second.
+- Editing automation or swing while the song plays no longer restarts the sound: the change takes over at the playhead and notes that are still held keep sounding.
+- If the audio engine ever has to drop a command (for example a flood of live MIDI), the status bar shows DROPPED with a count instead of losing it silently.
+
 ## 1 December 2026: Multi-core rendering (maturity 1, fourth stage)
 
 - Tracks now render on several CPU cores at once. Big projects use about a third of the CPU time on a 4-core machine (80 tracks with EQ and a compressor: 35% of one core before, 12% now). The sound is bit-identical.

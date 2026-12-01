@@ -17,6 +17,7 @@ pub mod native;
 pub mod parallel;
 pub mod realtime;
 pub mod sampler;
+pub mod sequencer;
 pub mod session;
 
 pub use arrangement_schedule::{
@@ -51,3 +52,4 @@ pub use native::{
     NativeParamStore, NativePreset, build_native_instrument,
 };
 pub use sampler::{SamplerHandle, SamplerInstrument, SamplerParams, SamplerShared};
+pub use sequencer::ArrangementSequencer;

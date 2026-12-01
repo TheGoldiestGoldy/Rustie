@@ -787,6 +787,8 @@ pub struct AudioGraph {
     /// transport, crossfading from the old graph. Carries the arrangement
     /// revision the UI uses to recognise the rebase point.
     pub(crate) live_swap: Option<u64>,
+    /// Arrangement events this graph plays (see `sequencer.rs`).
+    sequencer: Option<Box<crate::sequencer::ArrangementSequencer>>,
 }
 
 impl AudioGraph {
@@ -798,6 +800,36 @@ impl AudioGraph {
 
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
+    }
+
+    /// Attach the arrangement events this graph plays. The render thread
+    /// dispatches them at their exact frames and chases on seek, loop wrap
+    /// and adoption. Control thread only, before the graph is handed over.
+    pub fn set_sequencer(&mut self, sequencer: crate::sequencer::ArrangementSequencer) {
+        self.sequencer = Some(Box::new(sequencer));
+    }
+
+    /// Project frame of the sequencer's next event, if any.
+    pub(crate) fn sequencer_next_frame(&self) -> Option<u64> {
+        self.sequencer.as_ref().and_then(|s| s.next_frame())
+    }
+
+    /// Revision of the attached sequencer, if any.
+    pub(crate) fn sequencer_revision(&self) -> Option<u64> {
+        self.sequencer.as_ref().map(|s| s.revision())
+    }
+
+    pub fn has_sequencer(&self) -> bool {
+        self.sequencer.is_some()
+    }
+
+    /// Move the sequencer out while the engine dispatches from it (no allocation).
+    pub(crate) fn take_sequencer(&mut self) -> Option<Box<crate::sequencer::ArrangementSequencer>> {
+        self.sequencer.take()
+    }
+
+    pub(crate) fn put_sequencer(&mut self, sequencer: Box<crate::sequencer::ArrangementSequencer>) {
+        self.sequencer = Some(sequencer);
     }
 
     /// Store each node's peak since the last call into `slots` as
@@ -1484,6 +1516,7 @@ impl GraphBuilder {
             topological_order: order,
             master,
             live_swap: None,
+            sequencer: None,
         })
     }
 }
