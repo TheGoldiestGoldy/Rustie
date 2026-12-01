@@ -22,7 +22,7 @@ Known public repository intended for handoff: `https://github.com/TheGoldiestGol
 ## Historical milestones and verification notes
 
 ### Rust workspace and audio engine
-- Workspace crates: `daw-core`, `daw-engine`, `daw-parser`, `daw-plugin-host`, `daw-host-client`, `daw-ui`.
+- Workspace crates: `daw-core`, `daw-engine`, `daw-plugin-host`, `daw-ui` (the placeholder crates `daw-parser` and `daw-host-client` were removed in the deep clean).
 - Native audio backend paths through CPAL/ALSA/PulseAudio/JACK; audio graph, basic mixing, transport, MIDI event scheduling, 16-voice built-in sine synthesizer and decoded in-memory sample playback.
 - Audio graph supports RAM-backed looped audio sources; core/engine unit tests cover this but not every hardware behavior.
 - Previously observed serious physical-output/startup latency: user reported hearing the first notes only around the fourth of eight demo notes. **The recent UI implementation did not measure or fix external playback latency.** Treat this as a high-priority functional defect and verify end-to-end output, scheduling and buffer behavior rather than guessing.

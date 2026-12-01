@@ -729,20 +729,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "daw-host-client"
-version = "0.1.0"
-dependencies = [
- "daw-core",
-]
-
-[[package]]
-name = "daw-parser"
-version = "0.1.0"
-dependencies = [
- "daw-core",
-]
-
-[[package]]
 name = "daw-plugin-host"
 version = "0.1.0"
 dependencies = [
