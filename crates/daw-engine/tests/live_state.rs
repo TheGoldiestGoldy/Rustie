@@ -301,3 +301,79 @@ fn a_thousand_random_structural_edits_never_allocate_or_go_non_finite() {
         controller.collect_retired();
     }
 }
+
+/// Session (marathon 08): two Session tracks, one lane node each. Lane A
+/// plays a held note; `b_clips` clips sit on lane B.
+fn session_graph(b_clips: u64, a_never: bool) -> AudioGraph {
+    use daw_core::{Clip, ClipKind, MidiClip, MidiNote, MusicalTime, PPQ, TempoMap};
+    use daw_engine::session::{SessionClock, SessionLane, SessionVoice};
+    let clock = Arc::new(SessionClock::new(&TempoMap::default(), 48_000).unwrap());
+    let clip = |id: u64| Clip {
+        id,
+        start: MusicalTime::ZERO,
+        duration: MusicalTime::from_ticks(8 * PPQ),
+        kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+            pitch: 57,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(8 * PPQ),
+            velocity: 100,
+            muted: false,
+        }])),
+        scale_override: None,
+        groove: None,
+    };
+    let mut builder = GraphBuilder::new(48_000);
+    // The UI resumes the playing clip from the playhead at every compile;
+    // here, from 0. Only a carried-over lane keeps its real position.
+    let mut a = NodeSpec::midi(A);
+    a.session = Some(SessionLane::new(
+        Arc::clone(&clock),
+        0,
+        vec![SessionVoice::new(&clip(10))],
+        Some((10, 0)),
+    ));
+    if a_never {
+        a.state_key = daw_engine::graph::STATE_KEY_NEVER;
+    }
+    let mut b = NodeSpec::midi(B);
+    b.session = Some(SessionLane::new(
+        clock,
+        1,
+        (0..b_clips)
+            .map(|n| SessionVoice::new(&clip(20 + n)))
+            .collect(),
+        None,
+    ));
+    builder
+        .add_node(a)
+        .route(A, MASTER, 1.0)
+        .add_node(b)
+        .route(B, MASTER, 1.0)
+        .add_node(NodeSpec::master(MASTER));
+    builder.build().unwrap()
+}
+
+#[test]
+fn adding_a_session_clip_on_b_keeps_the_clip_playing_on_a() {
+    let reference = render(session_graph(1, false), None, 300);
+    // Swap at frame 12,800, mid-note: B gains a clip, A is unchanged.
+    let edited = render(
+        session_graph(1, false),
+        Some((100, session_graph(2, false))),
+        300,
+    );
+    assert!(reference[12_800..13_000].iter().any(|x| x.abs() > 0.01));
+    let kept = max_diff(&edited, &reference);
+    assert!(
+        kept < 1e-5,
+        "A's voice and loop position continue (diff {kept})"
+    );
+
+    // Control: a lane that may not carry over restarts its clip.
+    let restarted = render(
+        session_graph(1, false),
+        Some((100, session_graph(2, true))),
+        300,
+    );
+    assert!(max_diff(&restarted, &reference) > 1e-3);
+}

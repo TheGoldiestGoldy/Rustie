@@ -36,7 +36,7 @@ impl StereoFrame {
         }
     }
 
-    fn add(&mut self, other: Self) {
+    pub(crate) fn add(&mut self, other: Self) {
         self.left += other.left;
         self.right += other.right;
     }
@@ -352,7 +352,7 @@ impl Source {
         }
     }
 
-    fn sample(&mut self, position: u64, sample_rate: u32) -> StereoFrame {
+    pub(crate) fn sample(&mut self, position: u64, sample_rate: u32) -> StereoFrame {
         match self {
             Self::Silence => StereoFrame::ZERO,
             Self::LiveInput { monitor, cursor } => monitor.take(cursor),
@@ -655,7 +655,8 @@ pub struct NodeSpec {
     pub latency_samples: usize,
     pub source: Source,
     pub effects: EffectRack,
-    pub session: Option<crate::session::SessionVoice>,
+    /// Session playback: every slot clip of one track (see `session.rs`).
+    pub session: Option<crate::session::SessionLane>,
     /// Structural identity of this node's sound source for state-preserving
     /// live swaps (see [`AudioGraph::adopt_state_from`]): when the previous
     /// graph had a node with the same id and key, the new graph takes over
@@ -1090,6 +1091,18 @@ impl AudioGraph {
             .map(|&i| self.edges[i].delay.delay_samples())
     }
 
+    /// Nodes in the compiled graph (tests and limits).
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Session lane nodes and the clips they hold, in node order (tests).
+    pub fn session_lanes(&self) -> impl Iterator<Item = (u32, usize)> + '_ {
+        self.nodes
+            .iter()
+            .filter_map(|n| n.session.as_ref().map(|lane| (n.id, lane.clip_count())))
+    }
+
     pub fn gain_of(&self, id: u32) -> Option<f32> {
         self.nodes
             .iter()
@@ -1392,10 +1405,14 @@ impl AudioGraph {
             if self.inherit_source[index]
                 && old.nodes[from].state_key == self.nodes[index].state_key
                 && old.nodes[from].kind == self.nodes[index].kind
-                && old.nodes[from].session.is_none()
-                && self.nodes[index].session.is_none()
+                && old.nodes[from].session.is_some() == self.nodes[index].session.is_some()
             {
                 std::mem::swap(&mut self.nodes[index].source, &mut old.nodes[from].source);
+                if let (Some(lane), Some(old_lane)) =
+                    (&mut self.nodes[index].session, &old.nodes[from].session)
+                {
+                    lane.take_state_from(old_lane);
+                }
                 self.source_delays[index].copy_state_from(&old.source_delays[from]);
                 old.lend_to[from] = index;
                 self.inherited[index] = true;
@@ -1441,7 +1458,7 @@ impl AudioGraph {
         self.scratch.fill(StereoFrame::ZERO);
         for &index in &self.topological_order {
             let node = &mut self.nodes[index];
-            let gate = if let Some(session) = &mut node.session {
+            let (gate, lane_audio) = if let Some(session) = &mut node.session {
                 if with_audio {
                     session.advance(
                         project_frame,
@@ -1450,14 +1467,14 @@ impl AudioGraph {
                         &mut node.effects,
                     )
                 } else {
-                    0.0
+                    (0.0, StereoFrame::ZERO)
                 }
             } else {
-                1.0
+                (1.0, StereoFrame::ZERO)
             };
             // Live input monitors play while stopped too: an armed track is
             // heard as soon as it is armed, not only once the song runs.
-            let source = if with_audio
+            let mut source = if with_audio
                 || node.kind == NodeKind::MidiTrack
                 || matches!(node.source, Source::LiveInput { .. })
             {
@@ -1472,6 +1489,10 @@ impl AudioGraph {
             } else {
                 StereoFrame::ZERO
             };
+            if lender.is_none() || self.lend_to[index] == NONE {
+                // A lent lane's audio is already in the lender's frame.
+                source.add(lane_audio);
+            }
             self.src_frame[index] = source;
             let source = self.source_delays[index].process(source);
             node.effects.begin_block_at(project_frame);
@@ -1576,7 +1597,7 @@ impl BlockJob {
                     let input = *self.node_out.add(edge.source * MAX_BLOCK + i);
                     result.add(edge.delay.process(input.scaled(edge.gain)));
                 }
-                let gate = if let Some(session) = &mut node.session {
+                let (gate, lane_audio) = if let Some(session) = &mut node.session {
                     if self.with_audio {
                         session.advance(
                             project_frame,
@@ -1585,16 +1606,17 @@ impl BlockJob {
                             &mut node.effects,
                         )
                     } else {
-                        0.0
+                        (0.0, StereoFrame::ZERO)
                     }
                 } else {
-                    1.0
+                    (1.0, StereoFrame::ZERO)
                 };
-                let source = if self.with_audio || node.kind == NodeKind::MidiTrack {
+                let mut source = if self.with_audio || node.kind == NodeKind::MidiTrack {
                     node.source.sample(project_frame, self.sample_rate)
                 } else {
                     StereoFrame::ZERO
                 };
+                source.add(lane_audio);
                 result.add(source_delay.process(source));
                 result = if connected == 0 {
                     node.effects.process(result)
@@ -1676,11 +1698,20 @@ impl GraphBuilder {
 
     pub fn build(mut self) -> Result<AudioGraph, GraphError> {
         for node in &mut self.nodes {
-            if node.session.is_some() {
-                // Session voices carry their own clocks: always fresh.
-                node.state_key = STATE_KEY_NEVER;
-            } else if node.state_key == 0 {
+            if node.state_key == 0 {
                 node.state_key = node.source.derived_state_key();
+            }
+            // A Session lane carries over only when its instrument and every
+            // clip it holds are unchanged.
+            if let Some(lane) = &node.session
+                && node.state_key != STATE_KEY_NEVER
+            {
+                let (source, content) = (node.state_key, lane.content_key());
+                node.state_key = hash_key(|h| {
+                    use std::hash::Hash;
+                    source.hash(h);
+                    content.hash(h);
+                });
             }
         }
         let count = self.nodes.len();

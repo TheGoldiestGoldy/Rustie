@@ -32,12 +32,14 @@ const AUDIO_OFFSET: u32 = 10_000;
 const MIDI_OFFSET: u32 = 500_000;
 const GROUP_OFFSET: u32 = 930_000;
 const LIVE_BUS_OFFSET: u32 = 850_000;
-/// Arrangement clips per project; Session clips have their own, smaller limit.
+/// Arrangement clips per project; Session clips have their own sanity bound.
 const MAX_CLIPS: usize = daw_core::session::MAX_ARRANGEMENT_CLIPS;
 const MAX_TRACKS: usize = daw_core::session::MAX_TRACKS;
-const MAX_SESSION_CLIPS: usize = daw_core::session::MAX_SESSION_CLIPS;
+const MAX_SESSION_SLOTS: usize = daw_core::session::MAX_SESSION_SLOTS;
 /// One live-input monitor node per audio track (armed or not; gain gates it).
 const MONITOR_OFFSET: u32 = 870_000;
+/// One Session lane node per MIDI track (beside its monitor node).
+const SESSION_MIDI_OFFSET: u32 = 2_000_000;
 type PluginScanResult = Result<Vec<PluginClass>, String>;
 
 #[derive(Clone)]
@@ -979,7 +981,7 @@ impl Studio {
     /// Clip limit of the current view.
     fn visible_clip_limit(&self) -> usize {
         if self.view == View::Session {
-            MAX_SESSION_CLIPS
+            MAX_SESSION_SLOTS
         } else {
             MAX_CLIPS
         }
@@ -1062,6 +1064,30 @@ impl Studio {
             .ok_or("MIDI track ID out of range".into())
     }
 
+    /// The Session lane node of MIDI track `id`: plays every slot clip of
+    /// the track, beside the track's live-MIDI monitor node.
+    fn session_midi_node(id: u64) -> Result<u32, String> {
+        u32::try_from(id)
+            .ok()
+            .and_then(|n| n.checked_add(SESSION_MIDI_OFFSET))
+            .filter(|id| *id < SESSION_MIDI_OFFSET * 2)
+            .ok_or("MIDI track ID out of range".into())
+    }
+
+    /// One track's Session lane, resuming the clip that is playing now and
+    /// publishing every clip's slot meter.
+    fn session_lane(
+        meters: &mut HashMap<u64, Arc<daw_engine::session::SlotMeter>>,
+        active: Option<(u64, u64)>,
+        clock: &Arc<daw_engine::session::SessionClock>,
+        lane: usize,
+        voices: Vec<daw_engine::session::SessionVoice>,
+    ) -> daw_engine::session::SessionLane {
+        let lane = daw_engine::session::SessionLane::new(clock.clone(), lane, voices, active);
+        meters.extend(lane.meters());
+        lane
+    }
+
     fn group_node(id: u64) -> Result<u32, String> {
         u32::try_from(id)
             .ok()
@@ -1081,20 +1107,10 @@ impl Studio {
     fn track_mix_nodes(track: &Track, session: bool) -> Vec<u32> {
         let mut nodes = Vec::new();
         match track.kind {
-            TrackKind::Audio if session => nodes.extend(
-                track
-                    .playback_clips(true)
-                    .filter(|clip| matches!(clip.kind, ClipKind::Audio(_)))
-                    .filter_map(|clip| Self::clip_audio_node(clip.id).ok()),
-            ),
             TrackKind::Audio => nodes.extend(Self::track_audio_node(track.id).ok()),
             TrackKind::Midi => {
-                if session {
-                    nodes.extend(
-                        track
-                            .playback_clips(true)
-                            .filter_map(|clip| Self::track_midi_node(clip.id).ok()),
-                    );
+                if session && !track.session_slots.is_empty() {
+                    nodes.extend(Self::session_midi_node(track.id).ok());
                 }
                 nodes.extend(Self::track_midi_node(track.id).ok());
             }
@@ -1276,41 +1292,45 @@ impl Studio {
                 .unwrap_or(MASTER_ID);
             match track.kind {
                 TrackKind::Midi => {
-                    // In Session every clip has an independent synth node.
-                    // Preloading them avoids rebuilding/reopening the driver on launch.
-                    let clip_ids: Vec<u64> = if self.view == View::Session {
-                        // Dedicated monitor synth is separate from queued
-                        // Session clip voices and never triggers by itself.
-                        std::iter::once(track.id)
-                            .chain(track.session_slots.values().map(|clip| clip.id))
-                            .collect()
-                    } else {
-                        vec![track.id]
-                    };
-                    for clip_id in clip_ids {
-                        let id = Self::track_midi_node(clip_id)?;
+                    // The track node is the dedicated live-MIDI monitor. In
+                    // Session one more node, the lane, plays every slot clip
+                    // of the track with one instrument and one effect chain.
+                    let mut nodes = vec![(Self::track_midi_node(track.id)?, None)];
+                    if let Some(clock) = &clock
+                        && !track.session_slots.is_empty()
+                    {
+                        let pads = track_pad_grooves(track);
+                        let voices = track
+                            .session_slots
+                            .values()
+                            .map(|clip| {
+                                let groove = self.clip_groove_plan(clip);
+                                daw_engine::session::SessionVoice::new_grooved(
+                                    clip,
+                                    groove.as_ref(),
+                                    pads.as_ref(),
+                                    &self.project.tempo_map,
+                                )
+                            })
+                            .collect();
+                        let session_lane = Self::session_lane(
+                            &mut self.session_meters,
+                            self.session_active
+                                .get(&track.id)
+                                .map(|&clip| (clip, self.playhead_frame)),
+                            clock,
+                            lane,
+                            voices,
+                        );
+                        nodes.push((Self::session_midi_node(track.id)?, Some(session_lane)));
+                    }
+                    for (id, session_lane) in nodes {
+                        // The monitor owns plug-in state capture; the lane's
+                        // instances restore the same saved state independently.
+                        let primary = session_lane.is_none();
                         let mut spec = NodeSpec::midi(id);
                         spec.gain = self.project.source_gain(track);
-                        if let Some(clock) = &clock
-                            && let Some(clip) =
-                                track.session_slots.values().find(|c| c.id == clip_id)
-                        {
-                            let origin = (self.session_active.get(&track.id) == Some(&clip.id))
-                                .then_some(self.playhead_frame);
-                            let groove = self.clip_groove_plan(clip);
-                            let pads = track_pad_grooves(track);
-                            let voice = daw_engine::session::SessionVoice::new_grooved(
-                                clock.clone(),
-                                lane,
-                                clip,
-                                origin,
-                                groove.as_ref(),
-                                pads.as_ref(),
-                                &self.project.tempo_map,
-                            );
-                            self.session_meters.insert(clip.id, voice.meter());
-                            spec.session = Some(voice);
-                        }
+                        spec.session = session_lane;
                         spec.pan = track.pan;
                         spec.effects = effect_rack(
                             &mut self.effect_params,
@@ -1342,7 +1362,7 @@ impl Studio {
                                         0,
                                         control,
                                         runtime,
-                                        clip_id == track.id,
+                                        primary,
                                     );
                                     spec.effects.add_live(instrument);
                                 }
@@ -1369,7 +1389,7 @@ impl Studio {
                                             index,
                                             control,
                                             runtime,
-                                            clip_id == track.id,
+                                            primary,
                                         );
                                         spec.effects.add_live(effect);
                                     }
@@ -1413,7 +1433,8 @@ impl Studio {
                         if track.pitch_bend_range != daw_core::DEFAULT_PITCH_BEND_RANGE {
                             spec.apply_pitch_bend_range(track.pitch_bend_range);
                         }
-                        spec.state_key = if uses_live_instrument || spec.session.is_some() {
+                        // A Session lane adds its clips to this key (graph build).
+                        spec.state_key = if uses_live_instrument {
                             daw_engine::graph::STATE_KEY_NEVER
                         } else {
                             midi_source_state_key(track, &mut self.native_samples, enable_live)
@@ -1546,11 +1567,17 @@ impl Studio {
                         routes.push((id, audio_destination));
                         continue;
                     }
-                    for clip in track.playback_clips(session) {
+                    // Session: one lane node plays every slot clip of the
+                    // track, so the track's effects run once.
+                    let Some(clock) = &clock else { continue };
+                    if track.session_slots.is_empty() {
+                        continue;
+                    }
+                    let mut voices = Vec::with_capacity(track.session_slots.len());
+                    for clip in track.session_slots.values() {
                         let ClipKind::Audio(audio) = &clip.kind else {
                             continue;
                         };
-                        let id = Self::clip_audio_node(clip.id)?;
                         let Some(prepared) = self.media.get(&audio.source) else {
                             return Err(format!("Audio not cached: {}", audio.source.display()));
                         };
@@ -1568,33 +1595,33 @@ impl Studio {
                             start_frame: self.playhead_frame,
                             loop_frames,
                         };
-                        let mut spec = NodeSpec::audio(id, source);
-                        spec.gain = self.project.source_gain(track);
-                        if let Some(clock) = &clock {
-                            let origin = (self.session_active.get(&track.id) == Some(&clip.id))
-                                .then_some(self.playhead_frame);
-                            let voice = daw_engine::session::SessionVoice::new(
-                                clock.clone(),
-                                lane,
-                                clip,
-                                origin,
-                            );
-                            self.session_meters.insert(clip.id, voice.meter());
-                            spec.session = Some(voice);
-                        }
-                        spec.pan = track.pan;
-                        spec.effects = effect_rack(
-                            &mut self.effect_params,
-                            enable_live,
-                            track.id,
-                            &track.effects,
-                            self.sample_rate,
-                            rack_tempo,
-                        );
-                        builder.add_node(spec);
-                        key_nodes.entry(track.id).or_default().push(id);
-                        routes.push((id, audio_destination));
+                        voices
+                            .push(daw_engine::session::SessionVoice::new(clip).with_audio(source));
                     }
+                    let id = Self::track_audio_node(track.id)?;
+                    let mut spec = NodeSpec::audio(id, Source::Silence);
+                    spec.gain = self.project.source_gain(track);
+                    spec.session = Some(Self::session_lane(
+                        &mut self.session_meters,
+                        self.session_active
+                            .get(&track.id)
+                            .map(|&clip| (clip, self.playhead_frame)),
+                        clock,
+                        lane,
+                        voices,
+                    ));
+                    spec.pan = track.pan;
+                    spec.effects = effect_rack(
+                        &mut self.effect_params,
+                        enable_live,
+                        track.id,
+                        &track.effects,
+                        self.sample_rate,
+                        rack_tempo,
+                    );
+                    builder.add_node(spec);
+                    key_nodes.entry(track.id).or_default().push(id);
+                    routes.push((id, audio_destination));
                 }
                 TrackKind::Group | TrackKind::Return | TrackKind::Master => {}
             }
