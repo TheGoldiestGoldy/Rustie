@@ -28,7 +28,7 @@ Branch `claude/project-thread-7mrvtd-05-live-state`.
 ## Numbers
 - Compiles during a 2 s knob drag: before, 1 (on release, which also restarted every tail and voice); after, 0.
 - UI-thread time per knob event (release, demo project): before, 6.3 µs to compile plus a full swap; after, 0.35 µs.
-- Workspace: 480 passed, 0 failed, 6 ignored.
+- Workspace after merging main: 503 passed, 0 failed, 6 ignored.
 
 ## Manual test for Johnny
 1. Loop a beat with a reverb on the snare track and press Play.
