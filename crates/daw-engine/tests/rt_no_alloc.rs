@@ -424,6 +424,89 @@ fn live_effect_parameter_sweeps_render_without_allocations() {
 }
 
 #[test]
+fn beat_effects_pack_sweeps_render_without_allocations() {
+    use daw_core::EffectParam as P;
+    use daw_core::model::{BuiltinEffect, BuiltinEffectKind};
+    use daw_engine::EffectParams;
+    use daw_engine::beat_effects::RackTempo;
+    use daw_engine::effects::EffectRack;
+    use std::sync::Arc;
+
+    let chain = [
+        BuiltinEffectKind::Delay,
+        BuiltinEffectKind::Filter,
+        BuiltinEffectKind::Saturator,
+        BuiltinEffectKind::Limiter,
+        BuiltinEffectKind::Bitcrusher,
+    ]
+    .map(BuiltinEffect::new);
+    let params: Vec<Arc<EffectParams>> = chain
+        .iter()
+        .map(|effect| Arc::new(EffectParams::from_effect(effect)))
+        .collect();
+    let mut builder = GraphBuilder::new(48_000);
+    let mut audio = NodeSpec::audio(
+        1,
+        Source::Tone {
+            frequency_hz: 110.0,
+            phase: 0.0,
+        },
+    );
+    audio.effects = EffectRack::prepare_shared_with_tempo(
+        &chain,
+        48_000,
+        RackTempo {
+            bpm: 92.0,
+            quarters_per_bar: 4.0,
+        },
+        |slot, _| Arc::clone(&params[slot]),
+    );
+    builder.add_node(audio).add_node(NodeSpec::master(2));
+    builder.route(1, 2, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut output = [0.0_f32; 256];
+    assert_no_alloc(|| {
+        for block in 0..600 {
+            // Every knob of every beat device moves while the song plays,
+            // including the discrete ones (sync, mode, curve, shape).
+            let t = block as f32 / 600.0;
+            let step = |count: usize| (block % count) as f32;
+            for bank in &params {
+                bank.set(P::Wet.index(), t);
+                bank.set(P::Release.index(), 10.0 + 990.0 * t);
+                bank.set(P::DelaySync.index(), step(11));
+                bank.set(P::DelayMs.index(), 1.0 + 1999.0 * t);
+                bank.set(P::Feedback.index(), 0.95 * t);
+                bank.set(P::PingPong.index(), step(2));
+                bank.set(P::DelayHp.index(), 20.0 + 1980.0 * t);
+                bank.set(P::DelayLp.index(), 20_000.0 - 19_500.0 * t);
+                bank.set(P::FilterMode.index(), step(4));
+                bank.set(P::Slope24.index(), step(2));
+                bank.set(P::Cutoff.index(), 20.0 + 19_980.0 * t);
+                bank.set(P::Resonance.index(), t);
+                bank.set(P::FilterDrive.index(), 24.0 * t);
+                bank.set(P::LfoSync.index(), step(8));
+                bank.set(P::LfoHz.index(), 0.05 + 19.95 * t);
+                bank.set(P::LfoDepth.index(), t);
+                bank.set(P::LfoShape.index(), step(3));
+                bank.set(P::SatDrive.index(), 36.0 * t);
+                bank.set(P::SatCurve.index(), step(3));
+                bank.set(P::SatTone.index(), -6.0 + 12.0 * t);
+                bank.set(P::SatOutput.index(), -24.0 + 30.0 * t);
+                bank.set(P::Ceiling.index(), -12.0 * t);
+                bank.set(P::LimiterGain.index(), 24.0 * t);
+                bank.set(P::Bits.index(), 1.0 + 15.0 * t);
+                bank.set(P::Downsample.index(), 1.0 + 49.0 * t);
+            }
+            engine.process_interleaved(&mut output, 2);
+            assert!(output.iter().all(|sample| sample.is_finite()));
+        }
+    });
+    assert!(output.iter().any(|sample| sample.abs() > 0.001));
+}
+
+#[test]
 fn lnf1_render_and_atomic_parameter_snapshot_are_allocation_free() {
     let handle = Lnf1ParamStore::new(Lnf1Params::default());
     let mut piano = Lnf1Instrument::with_param_store(48_000, handle.clone());
@@ -1123,6 +1206,52 @@ fn controller_lanes_bend_and_mod_render_and_reset_without_allocating() {
     for _ in 0..200 {
         assert_no_alloc(|| engine.process_interleaved(&mut block, 2));
     }
+}
+
+#[test]
+fn multisampler_notes_pedal_and_release_triggers_are_allocation_free() {
+    use daw_engine::multisample::{
+        MultiSampleSet, MultiSamplerInstrument, MultiSamplerShared, ZoneSample,
+    };
+    use std::sync::Arc;
+    let parsed = daw_core::sfz::parse_sfz(
+        "<region> sample=a.wav lokey=0 hikey=127 seq_length=2 seq_position=1\n\
+         <region> sample=a.wav lokey=0 hikey=127 seq_length=2 seq_position=2 group=1 off_by=1\n\
+         <region> sample=a.wav lokey=0 hikey=127 trigger=release rt_decay=3",
+        &mut |_| None,
+    )
+    .unwrap();
+    let sample = ZoneSample {
+        path: "a.wav".into(),
+        data: vec![1000_i16; 2 * 48_000].into(),
+        channels: 2,
+        rate: 44_100,
+        frames: 48_000,
+        file_loop: Some((100, 40_000)),
+    };
+    let regions = parsed.regions.into_iter().map(|r| (r, 0)).collect();
+    let set = Arc::new(MultiSampleSet::from_parts("t", regions, vec![sample]));
+    let shared = MultiSamplerShared::new(&daw_core::MultiSamplerState::default());
+    let mut inst = MultiSamplerInstrument::new(48_000, set, shared);
+    let mut l = vec![0.0; 512];
+    let mut r = vec![0.0; 512];
+    assert_no_alloc(|| {
+        for round in 0..3 {
+            inst.control_change(64, if round == 1 { 127 } else { 0 });
+            for note in 30..100 {
+                inst.note_on(note, 20 + note);
+            }
+            inst.render(&mut l, &mut r);
+            for note in 30..100 {
+                inst.note_off(note);
+            }
+            inst.control_change(64, 0);
+            inst.pitch_bend(10_000);
+            inst.render(&mut l, &mut r);
+        }
+        inst.all_notes_off();
+        inst.reset();
+    });
 }
 
 #[test]

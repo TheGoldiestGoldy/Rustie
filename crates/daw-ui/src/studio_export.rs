@@ -324,6 +324,51 @@ mod export_tests {
     }
 
     #[test]
+    fn export_matches_playback_with_delay_filter_lfo_and_limiter() {
+        let (mut studio, frames) = automated_studio();
+        let track = studio.project.track_mut(91).unwrap();
+        track.automation.clear();
+        let mut filter = BuiltinEffect::new(BuiltinEffectKind::Filter);
+        filter.beat.cutoff_hz = 1_200.0;
+        filter.beat.resonance = 0.6;
+        filter.beat.lfo_depth = 0.6;
+        filter.beat.lfo_sync = daw_core::LfoSync::L8;
+        let mut delay = BuiltinEffect::new(BuiltinEffectKind::Delay);
+        delay.beat.ping_pong = true;
+        let mut limiter = BuiltinEffect::new(BuiltinEffectKind::Limiter);
+        limiter.beat.limiter_gain_db = 12.0;
+        track.effects = vec![filter, delay, BuiltinEffect::new(BuiltinEffectKind::Saturator), limiter];
+        let file = std::env::temp_dir()
+            .join(format!("rustie-export-beatfx-{}.wav", std::process::id()));
+        let schedule = studio.compiled_arrangement_schedule();
+        let graph = studio.compiled_graph_with_live(false).unwrap();
+        render_mix_to_wav(graph, &schedule, frames, &file, 48_000).unwrap();
+        let exported: Vec<f32> = hound::WavReader::open(&file).unwrap()
+            .into_samples::<f32>().map(Result::unwrap).collect();
+        let _ = fs::remove_file(&file);
+
+        let mut graph = studio.compiled_graph_with_live(false).unwrap();
+        graph.set_sequencer(ArrangementSequencer::new(&schedule));
+        let (mut controller, mut engine) = daw_engine::create_engine(graph);
+        controller.immediate(EngineCommand::SetGain { node: METRONOME_ID, gain: 0.0 }).unwrap();
+        controller.seek_arrangement(0, 1).unwrap();
+        controller.immediate(EngineCommand::Play).unwrap();
+        let mut played = Vec::new();
+        let mut buffer = vec![0.0_f32; 441 * 2];
+        while played.len() < exported.len() {
+            engine.process_interleaved(&mut buffer, 2);
+            played.extend_from_slice(&buffer);
+        }
+        played.truncate(exported.len());
+        assert!(exported.iter().any(|s| s.abs() > 0.05), "audible");
+        let first = exported.iter().zip(&played).position(|(a, b)| a != b);
+        assert_eq!(first, None, "export and playback differ");
+        // The limiter (+12 dB in) holds its -0.3 dB ceiling in the export.
+        let ceiling = 10_f32.powf(-0.3 / 20.0);
+        assert!(exported.iter().all(|s| s.abs() <= ceiling + 1e-6));
+    }
+
+    #[test]
     fn export_is_sample_identical_to_playback_and_carries_automation() {
         let (mut studio, frames) = automated_studio();
         let file = std::env::temp_dir()

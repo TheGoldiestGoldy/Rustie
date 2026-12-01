@@ -82,7 +82,15 @@ impl Studio {
         let mut import_midi: Option<PathBuf> = None;
         let query = self.search.trim().to_lowercase();
 
-        egui::SidePanel::right("studio_browser")
+        // Settings > ARRANGEMENT picks the edge; the id stays the same so
+        // switching sides needs no restart and keeps the explicit width.
+        let on_left = self.settings.library_side == LibrarySide::Left;
+        let panel = if on_left {
+            egui::SidePanel::left("studio_browser")
+        } else {
+            egui::SidePanel::right("studio_browser")
+        };
+        panel
             .frame(egui::Frame::default()
                 .fill(EG_VOID)
                 .stroke(Stroke::new(1.0_f32, EG_LINE))
@@ -101,12 +109,14 @@ impl Studio {
                         if ui.small_button("↻").help("RESCAN", "Look again for new samples and plug-ins.").clicked() {
                             refresh = true;
                         }
-                        // The Library sits on the right: ‹ grows it into
-                        // the arrangement, › shrinks it toward the edge.
-                        if ui.small_button("›").help("NARROWER", "Make the Library narrower.").clicked() {
+                        // The arrows point where the inner edge moves: toward
+                        // the arrangement grows the Library, toward the
+                        // window edge shrinks it. Mirrored on the left.
+                        let (narrower, wider) = if on_left { ("‹", "›") } else { ("›", "‹") };
+                        if ui.small_button(narrower).help("NARROWER", "Make the Library narrower.").clicked() {
                             self.browser_width = (self.browser_width - 24.0).max(220.0);
                         }
-                        if ui.small_button("‹").help("WIDER", "Make the Library wider.").clicked() {
+                        if ui.small_button(wider).help("WIDER", "Make the Library wider.").clicked() {
                             self.browser_width = (self.browser_width + 24.0).min(350.0);
                         }
                     });
@@ -119,6 +129,7 @@ impl Studio {
                 ui.add_space(12.0);
 
                 let counts = [
+                    self.factory.library.as_ref().map(|l| l.asset_count()),
                     None,
                     Some(BUILTIN_EFFECTS.len()),
                     Some(self.plugin_paths.len()),
@@ -127,6 +138,7 @@ impl Studio {
                     None,
                 ];
                 let sections = [
+                    (BrowserSection::Factory, "Factory", "the factory sound library"),
                     (BrowserSection::Instruments, "Instr", "Instruments"),
                     (BrowserSection::Effects, "FX", "Effects"),
                     (BrowserSection::Plugins, "Plug", "Plugins"),
@@ -134,10 +146,10 @@ impl Studio {
                     (BrowserSection::Places, "Places", "Places"),
                     (BrowserSection::All, "All", "All content"),
                 ];
-                // Six category tiles on a 3 x 2 grid.
+                // Seven category tiles on a 4 x 2 grid.
                 let gap = 4.0;
-                let tile_w = ((ui.available_width() - 2.0 * gap) / 3.0).floor();
-                for row in sections.chunks(3).zip(counts.chunks(3)) {
+                let tile_w = ((ui.available_width() - 3.0 * gap) / 4.0).floor();
+                for row in sections.chunks(4).zip(counts.chunks(4)) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
                         for ((value, short, title), count) in row.0.iter().zip(row.1) {
@@ -174,6 +186,10 @@ impl Studio {
                 ui.add_space(10.0);
 
                 let section = self.browser_section;
+                if section == BrowserSection::Factory {
+                    self.factory_browser(ui, &query);
+                    return;
+                }
                 let show_instruments = matches!(section,
                     BrowserSection::All | BrowserSection::Instruments);
                 let show_fx = matches!(section, BrowserSection::All | BrowserSection::Effects);
@@ -199,7 +215,10 @@ impl Studio {
                             // Native devices first: they need no SoundFont.
                             for device in daw_core::NATIVE_DEVICES {
                                 // PNO-1, EPN-1, SYN-1 and FM-1 are listed above.
-                                if daw_engine::NativeKind::from_bank(device.bank).is_some() {
+                                // MULTI-SAMPLER instruments are loaded from the Factory section.
+                                if daw_engine::NativeKind::from_bank(device.bank).is_some()
+                                    || device.bank == MULTISAMPLER_BANK
+                                {
                                     continue;
                                 }
                                 if !format!("{} {}", device.name, device.summary).to_lowercase().contains(&query) {
@@ -402,7 +421,13 @@ mod browser_geometry_tests {
         studio.plugin_paths = vec![PathBuf::from(format!("{}.clap", "LongBundleName".repeat(16)))];
         studio.sample_paths = vec![PathBuf::from(format!("{}.wav", "Loop".repeat(35)))];
         studio.browser_section = BrowserSection::All;
-        for (width, height) in [(980.0, 640.0), (1540.0, 940.0)] {
+        for (side, width, height) in [
+            (LibrarySide::Left, 980.0, 640.0),
+            (LibrarySide::Left, 1540.0, 940.0),
+            (LibrarySide::Right, 980.0, 640.0),
+            (LibrarySide::Right, 1540.0, 940.0),
+        ] {
+            studio.settings.library_side = side;
             let mut first = None;
             for _ in 0..120 {
                 let _ = ctx.run(egui::RawInput {
@@ -410,12 +435,41 @@ mod browser_geometry_tests {
                     ..Default::default()
                 }, |ctx| {
                     studio.studio_browser(ctx);
-                    // Maturity 6: the Library is on the right side.
-                    let boundary = ctx.available_rect().right();
-                    assert!((width - studio.browser_width - boundary).abs() <= 2.0, "sidebar edge {boundary}");
+                    // The Library takes the chosen edge; the free area
+                    // starts right after its inner boundary.
+                    let free = ctx.available_rect();
+                    let boundary = if side == LibrarySide::Left { free.left() } else { free.right() };
+                    let expected = if side == LibrarySide::Left { studio.browser_width } else { width - studio.browser_width };
+                    assert!((expected - boundary).abs() <= 2.0, "{side:?} sidebar edge {boundary}");
                     assert_eq!(*first.get_or_insert(boundary), boundary);
                 });
             }
         }
+    }
+
+    /// Settings > ARRANGEMENT: LEFT by default, and switching to RIGHT moves
+    /// the panel on the very next frame without a restart.
+    #[test]
+    fn library_renders_on_the_chosen_side_and_switches_live() {
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.browser_ready = true;
+        assert_eq!(studio.settings.library_side, LibrarySide::Left, "LEFT is the default");
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0));
+        let frame = |studio: &mut Studio| {
+            let mut panel = None;
+            let _ = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+                studio.studio_browser(ctx);
+                panel = Some(ctx.available_rect());
+            });
+            panel.unwrap()
+        };
+        let free = frame(&mut studio);
+        assert!((free.left() - studio.browser_width).abs() <= 2.0, "Library on the left: {free:?}");
+        assert!((free.right() - screen.right()).abs() <= 1.0);
+        studio.set_library_side(LibrarySide::Right);
+        let free = frame(&mut studio);
+        assert!((free.right() - (screen.right() - studio.browser_width)).abs() <= 2.0, "Library on the right: {free:?}");
+        assert!(free.left().abs() <= 1.0);
     }
 }

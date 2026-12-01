@@ -1527,7 +1527,7 @@ impl AudioGraph {
             };
             self.src_frame[index] = source;
             let source = self.source_delays[index].process(source);
-            node.effects.begin_block();
+            node.effects.begin_block_at(project_frame);
             let mut result = self.scratch[index];
             result.add(source);
             let keys = &mut self.keys[index];
@@ -1627,7 +1627,7 @@ impl BlockJob {
             let base = index * MAX_BLOCK;
             let mut peak = *self.node_peaks.add(index);
             let flags = *self.curve_flags.add(index);
-            node.effects.begin_block();
+            node.effects.begin_block_at(self.start);
             for i in 0..self.len {
                 let project_frame = self.start + i as u64;
                 // Pull inputs in the order the frame path pushes them.
@@ -1721,7 +1721,11 @@ impl GraphBuilder {
         }
     }
 
-    pub fn add_node(&mut self, node: NodeSpec) -> &mut Self {
+    /// Add a node. The built-in effects' own delay (LIMITER lookahead,
+    /// SATURATOR oversampling) joins its reported latency here, so PDC
+    /// aligns it like a plug-in's.
+    pub fn add_node(&mut self, mut node: NodeSpec) -> &mut Self {
+        node.latency_samples += node.effects.latency_samples();
         self.nodes.push(node);
         self
     }

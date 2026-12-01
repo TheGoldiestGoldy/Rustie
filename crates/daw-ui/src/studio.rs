@@ -63,6 +63,7 @@ enum Detail {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BrowserSection {
+    Factory,
     All,
     Instruments,
     Effects,
@@ -230,9 +231,16 @@ pub struct Studio {
     native_panels: HashMap<u64, NativePanelState>,
     /// DRUM RACK / SAMPLER sample buffers and their lock-free handles.
     native_samples: NativeSampleCache,
+    /// Factory library browser, audition and credits (studio_factory.rs).
+    factory: FactoryUi,
+    /// Loaded MULTI-SAMPLER instruments, by SFZ reference.
+    multi_samples: MultiSampleCache,
+    multi_handles: HashMap<u64, MultiSamplerHandle>,
     drum_rack_handles: HashMap<u64, DrumRackHandle>,
     sampler_handles: HashMap<u64, SamplerHandle>,
     drum_ui: DrumRackUi,
+    /// Step sequencer view state (studio_steps.rs).
+    step_ui: StepUi,
     sampler_ui: SamplerUi,
     keyboard_mouse_note: Option<(u32, u8)>,
     keyboard_held: HashMap<egui::Key, (u32, u8)>,
@@ -347,6 +355,8 @@ pub struct Studio {
     loop_drag: Option<LoopDrag>,
     /// Automation breakpoint being dragged: (track, lane, point index).
     automation_drag: Option<(u64, usize, usize)>,
+    /// TAP key burst (studio_tap_tempo.rs).
+    tap: TapTempo,
     dirty: bool,
 }
 
@@ -676,9 +686,13 @@ impl Studio {
             native_handles: HashMap::new(),
             native_panels: HashMap::new(),
             native_samples: NativeSampleCache::default(),
+            factory: FactoryUi::default(),
+            multi_samples: MultiSampleCache::default(),
+            multi_handles: HashMap::new(),
             drum_rack_handles: HashMap::new(),
             sampler_handles: HashMap::new(),
             drum_ui: DrumRackUi::default(),
+            step_ui: StepUi::default(),
             sampler_ui: SamplerUi::default(),
             keyboard_mouse_note: None,
             keyboard_held: HashMap::new(),
@@ -779,6 +793,7 @@ impl Studio {
             play_project_start: 0,
             loop_drag: None,
             automation_drag: None,
+            tap: TapTempo::default(),
             dirty: false,
         };
         if studio.view == View::Session {
@@ -1177,6 +1192,13 @@ impl Studio {
             .tempo_map
             .tempo_at(MusicalTime::ZERO)
             .map_or(120.0, |tempo| tempo.bpm());
+        // DELAY and FILTER LFO sync to the opening tempo; a tempo change
+        // rebuilds the graph.
+        let rack_tempo = daw_engine::beat_effects::RackTempo {
+            bpm: bpm as f32,
+            quarters_per_bar: self.project.time_signature.numerator as f32 * 4.0
+                / self.project.time_signature.denominator.max(1) as f32,
+        };
         let mut click = NodeSpec::audio(
             METRONOME_ID,
             Source::Metronome {
@@ -1211,6 +1233,7 @@ impl Studio {
                 group.id,
                 &group.effects,
                 self.sample_rate,
+                rack_tempo,
             );
             if enable_live {
                 let mut latency = 0;
@@ -1295,6 +1318,7 @@ impl Studio {
                             track.id,
                             &track.effects,
                             self.sample_rate,
+                            rack_tempo,
                         );
                         let mut uses_live_instrument = false;
                         if enable_live
@@ -1372,6 +1396,8 @@ impl Studio {
                                 soundfont_handles: &mut self.soundfont_handles,
                                 soundfont_error: &mut self.soundfont_error,
                                 native_samples: &mut self.native_samples,
+                                multi_samples: &mut self.multi_samples,
+                                multi_handles: &mut self.multi_handles,
                                 drum_rack_handles: &mut self.drum_rack_handles,
                                 sampler_handles: &mut self.sampler_handles,
                             })
@@ -1462,6 +1488,7 @@ impl Studio {
                         track.id,
                         &track.effects,
                         self.sample_rate,
+                        rack_tempo,
                     );
                     builder.add_node(node);
                     key_nodes.entry(track.id).or_default().push(monitor_id);
@@ -1512,6 +1539,7 @@ impl Studio {
                             track.id,
                             &track.effects,
                             self.sample_rate,
+                            rack_tempo,
                         );
                         builder.add_node(spec);
                         key_nodes.entry(track.id).or_default().push(id);
@@ -1561,6 +1589,7 @@ impl Studio {
                             track.id,
                             &track.effects,
                             self.sample_rate,
+                            rack_tempo,
                         );
                         builder.add_node(spec);
                         key_nodes.entry(track.id).or_default().push(id);
@@ -2272,6 +2301,9 @@ impl Studio {
                         ui.weak("Track");
                     } else if let Some((track, _)) = self.selected_clip_pair() {
                         ui.label(&track.name).help("CLIP TRACK", "The track that holds the clip being edited.");
+                        if self.detail == Detail::Clip {
+                            self.step_view_switch(ui);
+                        }
                     } else {
                         ui.weak("Select a clip");
                     }
@@ -2292,8 +2324,12 @@ impl Studio {
                     track.id, track.name.clone(), clip.clone()
                 ));
                 match selection {
-                    Some((_, _, clip)) if matches!(clip.kind, ClipKind::Midi(_)) => {
-                        self.piano_editor(ui, &clip);
+                    Some((track_id, _, clip)) if matches!(clip.kind, ClipKind::Midi(_)) => {
+                        if self.clip_shows_steps(&clip) {
+                            self.step_editor(ui, track_id, &clip);
+                        } else {
+                            self.piano_editor(ui, &clip);
+                        }
                     }
                     Some((track_id, name, clip @ Clip {
                         kind: ClipKind::Audio(_), ..
@@ -2567,6 +2603,8 @@ impl eframe::App for Studio {
         }
         self.sampler_ui.drop_rect = None;
         self.poll_native_samples(ctx);
+        self.poll_factory(ctx);
+        self.factory_credits_window(ctx);
         self.poll_plugin_job();
         self.poll_plugin_scan();
         self.poll_mix_export();
@@ -2782,7 +2820,14 @@ impl eframe::App for Studio {
         {
             self.arrangement_selection.clear();
         }
-        let gesture_active = ctx.input(|i| i.pointer.any_down()) || ctx.wants_keyboard_input();
+        // A live TAP burst is one gesture: one undo step per burst.
+        let tap_now = Instant::now();
+        if let Some(left) = self.tap.burst_remaining(tap_now) {
+            ctx.request_repaint_after(left + Duration::from_millis(20));
+        }
+        let gesture_active = ctx.input(|i| i.pointer.any_down())
+            || ctx.wants_keyboard_input()
+            || self.tap.burst_active(tap_now);
         let selection = self.editor_selection();
         let had_input = ctx.input(|i| !i.events.is_empty() || i.pointer.any_released());
         self.history
@@ -2877,6 +2922,7 @@ include!("studio_recording.rs");
 include!("studio_midi_input.rs");
 include!("studio_midi_recording.rs");
 include!("studio_devices.rs");
+include!("studio_beat_fx.rs");
 include!("studio_audio_editor.rs");
 include!("studio_plugin_discovery.rs");
 include!("studio_plugin_render.rs");
@@ -2896,6 +2942,8 @@ include!("studio_library_dnd.rs");
 include!("studio_sidechain.rs");
 include!("studio_boot.rs");
 include!("studio_groove.rs");
+include!("studio_factory.rs");
+
 include!("studio_track_node_tests.rs");
 include!("studio_input_picker.rs");
 include!("studio_plugins_menu.rs");
@@ -2903,6 +2951,8 @@ include!("studio_channel.rs");
 include!("studio_stress_tests.rs");
 include!("studio_channel_clipboard.rs");
 include!("studio_settings.rs");
+include!("studio_tap_tempo.rs");
+include!("studio_steps.rs");
 
 #[cfg(test)]
 mod sample_rate_selection_tests {
