@@ -1375,6 +1375,11 @@ impl Studio {
                         if track.pitch_bend_range != daw_core::DEFAULT_PITCH_BEND_RANGE {
                             spec.apply_pitch_bend_range(track.pitch_bend_range);
                         }
+                        spec.state_key = if uses_live_instrument || spec.session.is_some() {
+                            daw_engine::graph::STATE_KEY_NEVER
+                        } else {
+                            midi_source_state_key(track, &mut self.native_samples, enable_live)
+                        };
                         builder.add_node(spec);
                         key_nodes.entry(track.id).or_default().push(id);
                         routes.push((id, destination));
@@ -1440,12 +1445,12 @@ impl Studio {
                     node.gain = self.monitor_gain(track);
                     node.pan = track.pan;
                     node.effects = effect_rack(
-                            &mut self.effect_params,
-                            enable_live,
-                            track.id,
-                            &track.effects,
-                            self.sample_rate,
-                        );
+                        &mut self.effect_params,
+                        enable_live,
+                        track.id,
+                        &track.effects,
+                        self.sample_rate,
+                    );
                     builder.add_node(node);
                     key_nodes.entry(track.id).or_default().push(monitor_id);
                     routes.push((monitor_id, audio_destination));

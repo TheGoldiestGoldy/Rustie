@@ -30,6 +30,49 @@ fn effect_rack(
     })
 }
 
+/// Structural identity of a MIDI track node's instrument for
+/// state-preserving live swaps (`NodeSpec::state_key`): which device, which
+/// samples (by buffer identity, so a finished load changes it) and the bend
+/// range sent at build. Knob values are left out: they reach the running
+/// voices through the device's parameter handle. SoundFont presets never
+/// carry over, because their lock-free preset handle belongs to the newly
+/// built instrument.
+fn midi_source_state_key(
+    track: &Track,
+    samples: &mut NativeSampleCache,
+    enable_live: bool,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    track.id.hash(&mut hasher);
+    track.pitch_bend_range.hash(&mut hasher);
+    match &track.instrument {
+        None => "sine".hash(&mut hasher),
+        Some(instrument) if instrument.native_device().is_some() => {
+            instrument.bank.hash(&mut hasher);
+            let mut sample = |reference: Option<&SampleRef>| {
+                let frames = reference.and_then(|r| samples.frames(r, !enable_live));
+                frames
+                    .map_or(0, |frames| frames.as_ptr() as usize)
+                    .hash(&mut hasher);
+            };
+            if let Some(rack) = &instrument.drum_rack {
+                for pad in &rack.pads {
+                    sample(pad.sample.as_ref());
+                }
+            }
+            if let Some(sampler) = &instrument.sampler {
+                sample(sampler.sample.as_ref());
+            }
+        }
+        Some(_) => return daw_engine::graph::STATE_KEY_NEVER,
+    }
+    match hasher.finish() {
+        0 | daw_engine::graph::STATE_KEY_NEVER => 1,
+        key => key,
+    }
+}
+
 /// What about a track's effect chain needs a rebuild when it changes.
 fn effect_chain_structure(
     effects: &[BuiltinEffect],

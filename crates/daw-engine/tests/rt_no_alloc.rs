@@ -376,8 +376,7 @@ fn live_effect_parameter_sweeps_render_without_allocations() {
             phase: 0.0,
         },
     );
-    audio.effects =
-        EffectRack::prepare_shared(&chain, 48_000, |slot, _| Arc::clone(&params[slot]));
+    audio.effects = EffectRack::prepare_shared(&chain, 48_000, |slot, _| Arc::clone(&params[slot]));
     let key = NodeSpec::audio(
         3,
         Source::Tone {
@@ -389,7 +388,10 @@ fn live_effect_parameter_sweeps_render_without_allocations() {
         .add_node(audio)
         .add_node(key)
         .add_node(NodeSpec::master(2));
-    builder.route(1, 2, 1.0).route(3, 2, 0.1).sidechain_slot(3, 1, 2);
+    builder
+        .route(1, 2, 1.0)
+        .route(3, 2, 0.1)
+        .sidechain_slot(3, 1, 2);
     let (mut controller, mut engine) = create_engine(builder.build().unwrap());
     controller.immediate(EngineCommand::Play).unwrap();
     let mut output = [0.0_f32; 256];

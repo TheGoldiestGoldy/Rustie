@@ -526,7 +526,10 @@ impl Eq8 {
     }
     fn retarget(&mut self, values: &Values) {
         for (band, db) in self.db.iter_mut().enumerate() {
-            db.set_target(values[P::Gain0.index() + band].clamp(-24.0, 24.0), self.glide);
+            db.set_target(
+                values[P::Gain0.index() + band].clamp(-24.0, 24.0),
+                self.glide,
+            );
             self.moving |= db.moving();
         }
     }
@@ -1388,7 +1391,10 @@ mod tests {
         for out in &mut block {
             *out = rack.process(dc(0.01)).left;
         }
-        assert!(block[0] > before, "moves on the first frame of the next block");
+        assert!(
+            block[0] > before,
+            "moves on the first frame of the next block"
+        );
         let expected = 0.01 * 10_f32.powf(12.0 / 20.0);
         // The glide is 20 ms: settled after 960 frames.
         for _ in 0..960 {
@@ -1417,7 +1423,11 @@ mod tests {
                 }
             }
         }
-        assert!(max_step_db(&outputs) < 1.0, "EQ3 step {}", max_step_db(&outputs));
+        assert!(
+            max_step_db(&outputs) < 1.0,
+            "EQ3 step {}",
+            max_step_db(&outputs)
+        );
         let settled = *outputs.last().unwrap();
         assert!((20.0 * (settled / 0.1).log10() - 3.0).abs() < 0.05);
 
@@ -1433,7 +1443,11 @@ mod tests {
                 }
             }
         }
-        assert!(max_step_db(&outputs) < 1.0, "makeup step {}", max_step_db(&outputs));
+        assert!(
+            max_step_db(&outputs) < 1.0,
+            "makeup step {}",
+            max_step_db(&outputs)
+        );
 
         // Reverb mix swept fully dry to fully wet stays bounded and finite.
         let (mut rack, params) = shared(&spec(BuiltinEffectKind::VocalReverb));

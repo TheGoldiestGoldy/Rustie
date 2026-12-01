@@ -1371,8 +1371,7 @@ impl AudioGraph {
                     .iter()
                     .position(|&(f, s)| s == slot && old.nodes[f].id == source_id)
                 {
-                    self.key_delays[index][route]
-                        .copy_state_from(&old.key_delays[from][old_route]);
+                    self.key_delays[index][route].copy_state_from(&old.key_delays[from][old_route]);
                 }
             }
         }

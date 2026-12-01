@@ -269,7 +269,9 @@ mod tests {
     #[test]
     fn track_params_lists_mixer_and_each_effect_by_uid() {
         let mut track = Track::new(9, "Pad", TrackKind::Midi);
-        track.effects.push(BuiltinEffect::new(BuiltinEffectKind::Eq3));
+        track
+            .effects
+            .push(BuiltinEffect::new(BuiltinEffectKind::Eq3));
         track
             .effects
             .push(BuiltinEffect::new(BuiltinEffectKind::VocalReverb));
@@ -279,7 +281,11 @@ mod tests {
         assert_eq!(params[2].id.device, track.effects[0].uid);
         assert_eq!(params[5].id.device, track.effects[1].uid);
         assert_eq!(params[5].id.index, EffectParam::Wet as u16);
-        assert!(params.iter().all(|p| p.min <= p.default && p.default <= p.max));
+        assert!(
+            params
+                .iter()
+                .all(|p| p.min <= p.default && p.default <= p.max)
+        );
     }
 
     #[test]
