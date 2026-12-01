@@ -19,6 +19,15 @@
 - While the Arrangement plays, adding or moving clips, adding tracks, adding or removing effects, undo and redo no longer stop and restart playback. The sound crossfades to the edited version in about 5 ms and the playhead keeps going.
 - Held notes are struck again from the edit point, and effect tails restart; live plug-ins still restart on each edit. Session playback and recording keep the old behaviour for now.
 
+## 30 November 2026: Workflow and UI (maturity 6)
+
+- Arm an audio track and you hear its input straight away, through the track's own effects, fader and pan, whether the song is stopped or playing. There is no monitoring checkbox any more. Arming no longer stops or restarts playback, and several audio tracks can be armed and heard at once (a MIDI track's arm stays one at a time).
+- Every audio track has a small input drop-down right on the track (Arrangement header, Mixer strip, Session header and the empty-track panel), listing each input and channel, for example `AIR 192|6 · In 1`, plus Auto. A saved input that is not connected shows in red. Input discovery now runs in the background, so opening the menu never waits on the sound server.
+- The Library moved to the right. Clicking an effect, instrument or plug-in adds it to the selected track; dragging works too. CLAP and VST3 plug-ins insert in one click (a small picker appears only when a bundle has several fitting parts).
+- The bottom panel's DEVICE and FX CHAIN tabs are now one CHANNEL tab that shows only what is on the track, in signal order. The ADD DEVICE row and the plug-in section are gone from it.
+- New Plug-ins menu in the top bar: Rescan, Insert plug-in on selected track, Render selected clip through a plug-in, and Plug-in folders and scan report. Audio / MIDI devices is in the View menu, and F3 still works.
+- Old projects open unchanged.
+
 ## 29 November 2026: Velocity editor, controller lanes and MIDI files
 
 - New VELOCITY lane under the piano roll, with a resizable height. Drag a stem to set one note, or drag through the stems with DRAW on to paint. Shift-drag draws a ramp, and Alt-drag on a note in the grid sets its velocity with a VEL readout. Notes in a chord spread apart so each stem can be grabbed.

@@ -218,6 +218,100 @@ fn live_input_monitor_and_metronome_render_without_allocations() {
 }
 
 #[test]
+fn two_armed_monitors_render_while_stopped_and_arm_ramps_without_allocations() {
+    use daw_engine::monitor::RecordingMonitor;
+    use std::sync::Arc;
+
+    // Two armed audio tracks, each with its own input ring, heard with the
+    // transport stopped (monitoring on). Arm/disarm is a gain ramp only.
+    let first = Arc::new(RecordingMonitor::new());
+    let second = Arc::new(RecordingMonitor::new());
+    let mut builder = GraphBuilder::new(48_000);
+    for (id, monitor) in [(1, &first), (2, &second)] {
+        let mut node = NodeSpec::audio(
+            id,
+            Source::LiveInput {
+                monitor: Arc::clone(monitor),
+                cursor: 0,
+            },
+        );
+        node.gain = 0.0; // disarmed until the ramp below
+        builder.add_node(node);
+    }
+    builder.add_node(NodeSpec::master(3));
+    builder.route(1, 3, 1.0).route(2, 3, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller
+        .immediate(EngineCommand::SetMonitoring(true))
+        .unwrap();
+    for node in [1, 2] {
+        controller
+            .immediate(EngineCommand::RampGain {
+                node,
+                target_gain: 1.0,
+                duration_frames: 128,
+            })
+            .unwrap();
+    }
+    let mut output = [0.0_f32; 256];
+    let mut peak = 0.0_f32;
+    assert_no_alloc(|| {
+        for _ in 0..64 {
+            for _ in 0..128 {
+                first.write(StereoFrame {
+                    left: 0.2,
+                    right: 0.2,
+                });
+                second.write(StereoFrame {
+                    left: 0.1,
+                    right: 0.1,
+                });
+            }
+            engine.process_interleaved(&mut output, 2);
+            for sample in &output {
+                peak = peak.max(sample.abs());
+            }
+        }
+    });
+    assert!(
+        peak > 0.25,
+        "both inputs reach master while stopped: {peak}"
+    );
+    controller
+        .immediate(EngineCommand::RampGain {
+            node: 1,
+            target_gain: 0.0,
+            duration_frames: 128,
+        })
+        .unwrap();
+    controller
+        .immediate(EngineCommand::RampGain {
+            node: 2,
+            target_gain: 0.0,
+            duration_frames: 128,
+        })
+        .unwrap();
+    let mut tail = 0.0_f32;
+    assert_no_alloc(|| {
+        for block in 0..16 {
+            for _ in 0..128 {
+                first.write(StereoFrame {
+                    left: 0.2,
+                    right: 0.2,
+                });
+            }
+            engine.process_interleaved(&mut output, 2);
+            if block > 2 {
+                for sample in &output {
+                    tail = tail.max(sample.abs());
+                }
+            }
+        }
+    });
+    assert!(tail < 1e-6, "disarmed monitors are silent: {tail}");
+}
+
+#[test]
 fn built_in_eq_and_reverb_process_in_audio_callback_without_allocations() {
     use daw_core::model::{BuiltinEffect, BuiltinEffectKind};
     use daw_engine::effects::EffectRack;

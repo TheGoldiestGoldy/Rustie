@@ -1,0 +1,340 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Compact per-channel input drop-down (maturity 6, item 1.A). One small menu
+// lists every physical input and its channel choices, e.g.
+// "AIR 192|6 · In 1", "AIR 192|6 · In 1+2 (stereo)", plus Auto. It reads the
+// cached device list only; discovery runs off the UI thread.
+
+/// What the user picked in an input drop-down.
+#[derive(Clone, Debug, PartialEq)]
+enum InputChoice {
+    /// Let Rusty pick the preferred physical input when a take starts.
+    Auto,
+    Source {
+        id: String,
+        label: String,
+        channels: RecordInputChannels,
+    },
+}
+
+fn input_channel_short(channels: RecordInputChannels) -> &'static str {
+    match channels {
+        RecordInputChannels::Mono1 => "In 1",
+        RecordInputChannels::Mono2 => "In 2",
+        RecordInputChannels::Stereo => "In 1+2 (stereo)",
+    }
+}
+
+fn input_button_text(channels: RecordInputChannels, auto: bool) -> &'static str {
+    if auto {
+        return "AUTO";
+    }
+    match channels {
+        RecordInputChannels::Mono1 => "IN 1",
+        RecordInputChannels::Mono2 => "IN 2",
+        RecordInputChannels::Stereo => "1+2",
+    }
+}
+
+/// Every entry of the drop-down, in order: Auto, then each input's channels.
+fn input_menu_entries(devices: &[CaptureSource]) -> Vec<(String, InputChoice)> {
+    let mut entries = vec![("Auto (first physical input)".to_owned(), InputChoice::Auto)];
+    for source in devices {
+        let duplicate_label = devices
+            .iter()
+            .filter(|other| other.label == source.label)
+            .nth(1)
+            .is_some();
+        let name = if duplicate_label {
+            format!("{} ({})", source.label, source.id.id())
+        } else {
+            source.label.clone()
+        };
+        for &channels in RecordInputChannels::options(source.channels) {
+            entries.push((
+                format!("{name} · {}", input_channel_short(channels)),
+                InputChoice::Source {
+                    id: source.id.id().to_owned(),
+                    label: source.label.clone(),
+                    channels,
+                },
+            ));
+        }
+    }
+    entries
+}
+
+/// The track's saved input, as it appears in the drop-down.
+struct TrackInputView {
+    auto: bool,
+    id: Option<String>,
+    label: Option<String>,
+    channels: RecordInputChannels,
+}
+
+impl TrackInputView {
+    fn of(track: &Track) -> Self {
+        Self {
+            auto: track.record_input_id.is_none() && track.record_input.is_none(),
+            id: track.record_input_id.clone(),
+            label: track.record_input.clone(),
+            channels: track.record_input_channels,
+        }
+    }
+
+    fn matches(&self, choice: &InputChoice) -> bool {
+        match choice {
+            InputChoice::Auto => self.auto,
+            InputChoice::Source { id, label, channels } => {
+                !self.auto
+                    && (self.id.as_deref() == Some(id.as_str())
+                        || (self.id.is_none() && self.label.as_deref() == Some(label.as_str())))
+                    && self.channels == *channels
+            }
+        }
+    }
+
+    /// A saved input that the current device list does not contain.
+    fn missing(&self, devices: Option<&[CaptureSource]>) -> bool {
+        !self.auto
+            && devices.is_some_and(|devices| {
+                select_track_capture_source(self.id.as_deref(), self.label.as_deref(), devices)
+                    .is_err()
+            })
+    }
+}
+
+/// The rows of the open drop-down. `rects` (tests) records each row's area.
+fn input_menu_rows(
+    ui: &mut egui::Ui,
+    devices: &[CaptureSource],
+    current: &TrackInputView,
+    mut rects: Option<&mut Vec<Rect>>,
+) -> Option<InputChoice> {
+    let mut picked = None;
+    for (label, choice) in input_menu_entries(devices) {
+        let row = ui.selectable_label(current.matches(&choice), label);
+        if let Some(rects) = rects.as_deref_mut() {
+            rects.push(row.rect);
+        }
+        if row.clicked() {
+            picked = Some(choice);
+        }
+    }
+    picked
+}
+
+/// Draw the compact drop-down. Returns the user's new choice, if any.
+/// `devices` is `None` until the first background discovery finishes.
+fn input_dropdown(
+    ui: &mut egui::Ui,
+    salt: impl std::hash::Hash,
+    current: &TrackInputView,
+    devices: Option<&Result<Vec<CaptureSource>, String>>,
+    enabled: bool,
+) -> Option<InputChoice> {
+    let list = devices.and_then(|result| result.as_ref().ok()).map(Vec::as_slice);
+    let missing = current.missing(list);
+    let text = egui::RichText::new(input_button_text(current.channels, current.auto))
+        .font(eg_mono(9.0))
+        .color(if missing { RECORDING_RED } else { EG_BONE });
+    let mut picked = None;
+    ui.push_id(salt, |ui| {
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.spacing_mut().button_padding = Vec2::new(4.0, 2.0);
+            let response = ui.menu_button(text, |ui| {
+                ui.set_min_width(220.0);
+                match devices {
+                    None => {
+                        ui.weak("Looking for inputs…");
+                        ui.ctx().request_repaint_after(Duration::from_millis(100));
+                    }
+                    Some(Err(error)) => {
+                        ui.colored_label(RECORDING_RED, format!("Inputs unavailable: {error}"));
+                    }
+                    Some(Ok(_)) => {}
+                }
+                if missing {
+                    ui.colored_label(
+                        RECORDING_RED,
+                        format!(
+                            "Saved input unavailable: {}",
+                            current.label.as_deref().unwrap_or("unknown")
+                        ),
+                    );
+                    ui.separator();
+                }
+                if let Some(choice) = input_menu_rows(ui, list.unwrap_or(&[]), current, None) {
+                    picked = Some(choice);
+                    ui.close();
+                }
+            });
+            let tip = if missing {
+                "The saved input is not connected. Pick another one here.".to_owned()
+            } else if current.auto {
+                "Records and monitors the first physical input. Click to pick one.".to_owned()
+            } else {
+                format!(
+                    "{} · {}. Click to pick another input.",
+                    current.label.as_deref().unwrap_or("Input"),
+                    input_channel_short(current.channels)
+                )
+            };
+            response.response.help("INPUT", tip);
+        });
+    });
+    picked
+}
+
+impl Studio {
+    /// Non-blocking snapshot of the known inputs for drawing a drop-down.
+    fn input_devices_snapshot(&mut self) -> Option<Result<Vec<CaptureSource>, String>> {
+        self.capture_device_cache().cloned()
+    }
+
+    /// Write a drop-down choice to the track, exactly as the Devices window
+    /// does: input id, label and channel selection.
+    fn apply_track_input(&mut self, track_id: u64, choice: InputChoice) {
+        if self.recorder.as_ref().is_some_and(|recording| recording.track_id == track_id) {
+            self.status = "Stop the take before changing its input".into();
+            return;
+        }
+        let Some(track) = self.project.track_mut(track_id) else {
+            return;
+        };
+        if track.kind != TrackKind::Audio {
+            return;
+        }
+        match choice {
+            InputChoice::Auto => {
+                track.record_input = None;
+                track.record_input_id = None;
+                track.record_input_channels = RecordInputChannels::default();
+                self.status = format!("{} • input: Auto", track.name);
+            }
+            InputChoice::Source { id, label, channels } => {
+                self.status = format!("{} • {label} · {}", track.name, input_channel_short(channels));
+                track.record_input = Some(label);
+                track.record_input_id = Some(id);
+                track.record_input_channels = channels;
+            }
+        }
+        self.dirty = true;
+        // The open input (if any) reopens on the new source at the next poll.
+        self.input_probes.remove(&track_id);
+    }
+
+    /// The drop-down for one audio track, applying the choice at once.
+    fn track_input_dropdown(&mut self, ui: &mut egui::Ui, track_id: u64) {
+        let Some(view) = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id && track.kind == TrackKind::Audio)
+            .map(TrackInputView::of)
+        else {
+            return;
+        };
+        let devices = self.input_devices_snapshot();
+        let recording = self.recorder.as_ref().is_some_and(|r| r.track_id == track_id);
+        if let Some(choice) =
+            input_dropdown(ui, ("track-input", track_id), &view, devices.as_ref(), !recording)
+        {
+            self.apply_track_input(track_id, choice);
+        }
+    }
+}
+
+#[cfg(test)]
+mod input_picker_tests {
+    use super::*;
+
+    fn air() -> Vec<CaptureSource> {
+        vec![CaptureSource {
+            id: cpal::DeviceId::new(cpal::HostId::PulseAudio, "alsa_input.usb-AIR_192_6"),
+            label: "AIR 192|6".into(),
+            channels: 2,
+        }]
+    }
+
+    #[test]
+    fn menu_lists_auto_and_each_channel_of_each_input() {
+        let labels: Vec<_> = input_menu_entries(&air()).into_iter().map(|(l, _)| l).collect();
+        assert_eq!(
+            labels,
+            [
+                "Auto (first physical input)",
+                "AIR 192|6 · In 1",
+                "AIR 192|6 · In 2",
+                "AIR 192|6 · In 1+2 (stereo)",
+            ]
+        );
+    }
+
+    #[test]
+    fn picking_in_2_in_the_header_dropdown_writes_the_track_and_round_trips() {
+        let ctx = eg_test_context();
+        let creation = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut studio = Studio::new(&creation, None);
+        studio.project.tracks.clear();
+        studio.add_audio_track();
+        let id = studio.selected_track.unwrap();
+        studio.capture_devices = Some((Instant::now(), Ok(air())));
+        let view = TrackInputView::of(studio.project.tracks.iter().find(|t| t.id == id).unwrap());
+        assert!(view.auto);
+        // Click the "AIR 192|6 · In 2" row of the drop-down's menu.
+        let devices = air();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let mut rects = Vec::new();
+        let mut picked = None;
+        let frame = |events: Vec<egui::Event>, rects: &mut Vec<Rect>| {
+            let mut result = None;
+            let _ = ctx.run(
+                egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        rects.clear();
+                        result = input_menu_rows(ui, &devices, &view, Some(rects));
+                    });
+                },
+            );
+            result
+        };
+        let _ = frame(vec![], &mut rects);
+        assert_eq!(rects.len(), 4);
+        let pos = rects[2].center();
+        for pressed in [true, false] {
+            let mut events = vec![egui::Event::PointerMoved(pos)];
+            events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            if let Some(choice) = frame(events, &mut rects) {
+                picked = Some(choice);
+            }
+        }
+        let choice = picked.expect("clicked In 2 in the drop-down");
+        studio.apply_track_input(id, choice);
+        let track = studio.project.tracks.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(track.record_input_id.as_deref(), Some("alsa_input.usb-AIR_192_6"));
+        assert_eq!(track.record_input_channels, RecordInputChannels::Mono2);
+        let json = serde_json::to_string(&studio.project).unwrap();
+        let reopened: daw_core::Project = serde_json::from_str(&json).unwrap();
+        let track = reopened.tracks.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(track.record_input_id.as_deref(), Some("alsa_input.usb-AIR_192_6"));
+        assert_eq!(track.record_input_channels, RecordInputChannels::Mono2);
+        assert_eq!(track.record_input.as_deref(), Some("AIR 192|6"));
+    }
+
+    #[test]
+    fn a_missing_saved_input_is_flagged() {
+        let mut track = Track::new(1, "Vox", TrackKind::Audio);
+        track.record_input = Some("Old USB mic".into());
+        track.record_input_id = Some("alsa_input.gone".into());
+        let view = TrackInputView::of(&track);
+        assert!(view.missing(Some(&air())));
+        assert!(!view.missing(None), "unknown until discovery finishes");
+        assert!(!TrackInputView::of(&Track::new(2, "A", TrackKind::Audio)).missing(Some(&air())));
+    }
+}
