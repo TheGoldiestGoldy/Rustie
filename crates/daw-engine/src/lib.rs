@@ -31,8 +31,8 @@ pub use engine::{
     ScheduledCommand, create_engine,
 };
 pub use graph::{
-    AudioGraph, ClipLane, GraphBuilder, GraphError, LaneClip, NodeKind, NodeSpec, Route, Source,
-    StereoFrame,
+    AudioGraph, ClipLane, GraphBuilder, GraphError, LaneClip, MAX_BLOCK, NodeKind, NodeSpec, Route,
+    Source, StereoFrame,
 };
 pub use instruments::{
     Instrument, SF16_PARTS, Sf16Instrument, Sf16Listen, Sf16PartState, Sf16Settings, SoundFontBank,

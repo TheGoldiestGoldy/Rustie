@@ -1,5 +1,9 @@
 # Changelog
 
+## 1 December 2026: Block rendering (maturity 1, third stage)
+
+- The engine renders up to 128 frames at a time, track by track, instead of every track one frame at a time. The sound is unchanged (bit-identical in tests), and CPU use is about the same or slightly lower. This prepares rendering on several CPU cores.
+
 ## 1 December 2026: Bigger projects (maturity 1, second stage)
 
 - The 48-clip and 48-track limits are gone from the Arrangement: projects now hold up to 4,096 clips and 128 tracks. The Session view keeps its 48-clip limit for now.

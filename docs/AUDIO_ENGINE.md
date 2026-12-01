@@ -36,6 +36,12 @@ UI / control thread
 - Atomic callback count, rendered/project frames, command overflows, generated peak, block peak, *predicted callback-to-output delay*.
 - Linux real-time scheduling negotiation outside the callback, using existing scheduling permissions/RTKit fallback.
 
+## Block rendering (maturity 1, third stage)
+
+`RenderEngine::process_interleaved` renders in blocks of up to `MAX_BLOCK` (128) frames. A block ends just before the next queued command and at the Arrangement loop end, so every command still lands on its exact frame. Inside a block, `AudioGraph::render_block` runs node by node: each node renders all its frames before the next node starts, which keeps that node's DSP state in cache. The output is bit-identical to rendering frame by frame (`block_rendering_is_bit_identical_to_frame_rendering`). While a gain or pan ramp or a live-swap crossfade runs, the engine falls back to one frame at a time.
+
+The DSP inside each node is still per-sample. The point of this stage is the structure: each node's block is a unit of work that a later stage can hand to worker threads.
+
 ## Tracks as nodes (maturity 1, second stage)
 
 In the Arrangement, each audio track compiles to one engine node whose source is a `Source::ClipLane`: the track's clips sorted by start, with a running maximum of clip ends so finished clips are skipped in amortised constant time and overlapping clips are summed. The track's effects run once per track instead of once per clip, so a clip no longer costs a node or an effect chain. MIDI tracks were already one node per track. Session clips keep one node each (48 at most), because each owns a launch voice.

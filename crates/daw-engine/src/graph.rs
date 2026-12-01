@@ -11,6 +11,10 @@ use std::f32::consts::TAU;
 // groups, returns and master. Matches `NodePeaks::CAPACITY`, so every node is metered.
 const MAX_NODES: usize = 512;
 const MAX_VOICES: usize = 16;
+/// Longest block [`AudioGraph::render_block`] renders in one node-major pass.
+pub const MAX_BLOCK: usize = 128;
+/// `AudioGraph::key_block_index` value for nodes without a sidechain key.
+const NO_KEY: usize = usize::MAX;
 const MAX_DELAY_SAMPLES: usize = 262_144;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -762,6 +766,12 @@ pub struct AudioGraph {
     scratch: Vec<StereoFrame>,
     /// Post-fader peak of each node since the last publish. Sized at build time.
     node_peaks: Vec<f32>,
+    /// Block rendering: `MAX_BLOCK` input frames per node, node-major.
+    block_inputs: Vec<StereoFrame>,
+    /// Block rendering: per keyed node, `MAX_BLOCK` key accumulators.
+    key_blocks: Vec<KeyInputs>,
+    /// Index into `key_blocks` (in units of `MAX_BLOCK`) or `NO_KEY`.
+    key_block_index: Vec<usize>,
     master: usize,
     /// Set by `Controller::replace_graph_live`: adopt without stopping the
     /// transport, crossfading from the old graph. Carries the arrangement
@@ -970,6 +980,96 @@ impl AudioGraph {
         for key in &mut self.keys {
             key.frames = [StereoFrame::ZERO; KEY_SLOTS];
         }
+        for key in &mut self.key_blocks {
+            key.frames = [StereoFrame::ZERO; KEY_SLOTS];
+        }
+    }
+
+    /// Render `out.len()` (at most [`MAX_BLOCK`]) consecutive frames starting
+    /// at `project_frame`, node by node: each node runs its whole block before
+    /// the next, keeping its DSP state hot in cache. Bit-identical to calling
+    /// [`Self::render_frame`] once per frame. Realtime-safe: buffers are sized
+    /// at build time.
+    pub fn render_block(&mut self, project_frame: u64, out: &mut [StereoFrame]) {
+        self.render_block_scoped(project_frame, out, true);
+    }
+
+    /// Block version of [`Self::render_midi_frame`].
+    pub fn render_midi_block(&mut self, project_frame: u64, out: &mut [StereoFrame]) {
+        self.render_block_scoped(project_frame, out, false);
+    }
+
+    fn render_block_scoped(&mut self, start: u64, out: &mut [StereoFrame], with_audio: bool) {
+        let len = out.len().min(MAX_BLOCK);
+        for index in 0..self.nodes.len() {
+            let base = index * MAX_BLOCK;
+            self.block_inputs[base..base + len].fill(StereoFrame::ZERO);
+        }
+        for order in 0..self.topological_order.len() {
+            let index = self.topological_order[order];
+            let base = index * MAX_BLOCK;
+            let key_base = match self.key_block_index[index] {
+                NO_KEY => None,
+                block => Some(block * MAX_BLOCK),
+            };
+            let mut peak = self.node_peaks[index];
+            for i in 0..len {
+                let project_frame = start + i as u64;
+                let node = &mut self.nodes[index];
+                let gate = if let Some(session) = &mut node.session {
+                    if with_audio {
+                        session.advance(
+                            project_frame,
+                            self.sample_rate,
+                            &mut node.source,
+                            &mut node.effects,
+                        )
+                    } else {
+                        0.0
+                    }
+                } else {
+                    1.0
+                };
+                let source = if with_audio || node.kind == NodeKind::MidiTrack {
+                    node.source.sample(project_frame, self.sample_rate)
+                } else {
+                    StereoFrame::ZERO
+                };
+                let mut result = self.block_inputs[base + i];
+                result.add(source);
+                result = match key_base {
+                    None => node.effects.process(result),
+                    Some(key_base) => {
+                        let keys = &mut self.key_blocks[key_base + i];
+                        let keyed = node.effects.process_keyed(result, keys);
+                        keys.frames = [StereoFrame::ZERO; KEY_SLOTS];
+                        keyed
+                    }
+                }
+                .scaled(gate);
+                for &(destination, slot) in &self.key_outgoing[index] {
+                    let block = self.key_block_index[destination];
+                    if block != NO_KEY {
+                        self.key_blocks[block * MAX_BLOCK + i].frames[slot].add(result);
+                    }
+                }
+                result.left *= node.gain * if node.pan > 0.0 { 1.0 - node.pan } else { 1.0 };
+                result.right *= node.gain * if node.pan < 0.0 { 1.0 + node.pan } else { 1.0 };
+                self.block_inputs[base + i] = result;
+                let frame_peak = result.left.abs().max(result.right.abs());
+                if frame_peak.is_finite() && frame_peak > peak {
+                    peak = frame_peak;
+                }
+                for &edge_id in &self.outgoing[index] {
+                    let edge = &mut self.edges[edge_id];
+                    let signal = edge.delay.process(result.scaled(edge.gain));
+                    self.block_inputs[edge.destination * MAX_BLOCK + i].add(signal);
+                }
+            }
+            self.node_peaks[index] = peak;
+        }
+        let master = self.master * MAX_BLOCK;
+        out[..len].copy_from_slice(&self.block_inputs[master..master + len]);
     }
 
     /// One frame of signal flow, no allocation, file IO, locks, or sleeping.
@@ -1227,9 +1327,20 @@ impl GraphBuilder {
             });
         }
 
+        let mut key_block_index = vec![NO_KEY; count];
+        let mut key_blocks = Vec::new();
+        for (index, key) in keys.iter().enumerate() {
+            if key.connected != 0 {
+                key_block_index[index] = key_blocks.len() / MAX_BLOCK;
+                key_blocks.extend(std::iter::repeat_n(key.clone(), MAX_BLOCK));
+            }
+        }
         Ok(AudioGraph {
             sample_rate: self.sample_rate,
             scratch: vec![StereoFrame::ZERO; count],
+            block_inputs: vec![StereoFrame::ZERO; count * MAX_BLOCK],
+            key_blocks,
+            key_block_index,
             node_peaks: vec![0.0; count],
             nodes: self.nodes,
             edges,
@@ -1298,6 +1409,71 @@ mod tests {
             }
             assert_eq!(lane.sample(position, 48_000), expected, "frame {position}");
         }
+    }
+
+    /// Tone, MIDI synth and a clip lane into a delayed return and a keyed
+    /// compressor: rendering in blocks must match rendering frame by frame.
+    fn mixed_graph() -> AudioGraph {
+        let mut b = GraphBuilder::new(48_000);
+        let mut tone = NodeSpec::audio(
+            1,
+            Source::Tone {
+                frequency_hz: 330.0,
+                phase: 0.0,
+            },
+        );
+        tone.latency_samples = 37;
+        tone.pan = 0.3;
+        let mut comp = daw_core::BuiltinEffect::new(daw_core::BuiltinEffectKind::Compressor);
+        comp.threshold_db = -30.0;
+        comp.ratio = 8.0;
+        comp.sidechain = Some(daw_core::SidechainConfig::new(1));
+        let mut lane = NodeSpec::audio(
+            2,
+            Source::clip_lane(vec![ramp_clip(10, 300, 0), ramp_clip(200, 900, 3)]),
+        );
+        lane.effects = crate::effects::EffectRack::prepare(&[comp], 48_000);
+        let mut synth = NodeSpec::midi(3);
+        synth.gain = 0.5;
+        b.add_node(tone)
+            .add_node(lane)
+            .add_node(synth)
+            .add_node(NodeSpec::returns(4))
+            .add_node(NodeSpec::master(9));
+        b.route(1, 4, 0.5)
+            .route(1, 9, 1.0)
+            .route(2, 9, 0.2)
+            .route(3, 4, 0.7)
+            .route(4, 9, 1.0)
+            .sidechain(1, 2);
+        let mut graph = b.build().unwrap();
+        graph.note_on(3, 60, 100);
+        graph
+    }
+
+    #[test]
+    fn block_rendering_is_bit_identical_to_frame_rendering() {
+        let mut per_frame = mixed_graph();
+        let mut blocked = mixed_graph();
+        let mut expected = Vec::new();
+        for frame in 0..1_000 {
+            expected.push(per_frame.render_frame(frame));
+        }
+        let mut got = Vec::new();
+        let mut frame = 0;
+        // Uneven block sizes, including 1 and MAX_BLOCK.
+        for len in [1, 7, MAX_BLOCK, 64, 3, MAX_BLOCK, 100].iter().cycle() {
+            if frame >= 1_000 {
+                break;
+            }
+            let len = (*len).min(1_000 - frame as usize);
+            let mut out = [StereoFrame::ZERO; MAX_BLOCK];
+            blocked.render_block(frame, &mut out[..len]);
+            got.extend_from_slice(&out[..len]);
+            frame += len as u64;
+        }
+        assert_eq!(got, expected);
+        assert!(got.iter().any(|f| f.left != 0.0));
     }
 
     #[test]
