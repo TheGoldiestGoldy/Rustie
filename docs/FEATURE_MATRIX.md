@@ -71,6 +71,7 @@ Legend: Implemented = functional in source and compiled; Partial = usable but wi
 | Stable Library width and explicit resize | Implemented, manual retest pending | Video revealed panel width growth shifting center workspace; explicit browser width and 120-frame stability test; ‹/› resizing instead of mouse edge dragging |
 | Context menu on Arrangement lanes/clips and Session slots | Implemented, manual retest pending | Whole track lane and clip responses get track-specific menu; synthetic secondary-click test passed |
 | Upright mixer strips and real master meter | Implemented, manual visual retest pending | Distinct vertical track faders, pan, M/S, group bus styling; real master peak only; no fake per-track meters |
+| Stereo master meter and master scope | Implemented, manual visual retest pending | Top bar OUT L/R · PEAK: two 30-dot ladders fed by the engine's per-channel block peaks (`current_peak_left_bits` / `current_peak_right_bits`; mono device: both equal), each with its own 1.2 s peak hold. SCOPE · MASTER draws the real master waveform (mono sum, every 4th frame, from a 1024-slot lock-free ring in `EngineTelemetry::scope`); flat and without repaints when stopped and silent. Mixer master strip shows two bars (L, R). Engine and top-bar tests; allocation-free in release. |
 
 ## 2026-11-19 verified engineering pass
 - `cargo test --workspace --quiet`: **74 passing tests**, none failed (18 core, 29 engine, 3 real-time integration, 1 plugin-host, 22 UI).

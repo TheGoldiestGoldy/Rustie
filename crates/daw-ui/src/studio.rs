@@ -150,11 +150,17 @@ pub struct Studio {
     media_other_rate: Option<(u32, HashMap<PathBuf, PreparedAudio>)>,
     driver: Option<AudioDriver>,
     parked_driver: Option<ParkedDriver>,
-    master_meter: EgMeter,
+    /// Master output meters (left / right), fed by the engine's per-channel
+    /// block peaks.
+    master_meter_left: EgMeter,
+    master_meter_right: EgMeter,
     /// Per-track meters fed by engine node peaks.
     track_meters: HashMap<u64, EgMeter>,
     meters_need_repaint: bool,
-    scope_history: std::collections::VecDeque<f32>,
+    /// Newest master scope samples read from the engine ring (reused).
+    scope_buffer: Vec<f32>,
+    /// `scope_buffer` resampled to the scope's width (reused).
+    scope_samples: Vec<f32>,
     output_warm_attempted: bool,
     backend: Backend,
     /// Output buffer size in frames (Audio / MIDI devices).
@@ -181,6 +187,8 @@ pub struct Studio {
     hover_help: HoverHelp,
     top_bar_left_end: f32,
     top_bar_scope_rect: Rect,
+    /// Where the top bar's L/R output meter was drawn (Rect::NOTHING if hidden).
+    top_bar_meter_rect: Rect,
     recorder: Option<ActiveRecording>,
     /// Live-input ring per audio track. The graph keeps a monitor node for
     /// every audio track reading its ring, so arming is a gain ramp, never a
@@ -596,10 +604,12 @@ impl Studio {
             media_other_rate: None,
             driver: None,
             parked_driver: None,
-            master_meter: EgMeter::default(),
+            master_meter_left: EgMeter::default(),
+            master_meter_right: EgMeter::default(),
             track_meters: HashMap::new(),
             meters_need_repaint: false,
-            scope_history: std::collections::VecDeque::with_capacity(128),
+            scope_buffer: vec![0.0; MASTER_SCOPE_SAMPLES],
+            scope_samples: Vec::with_capacity(512),
             output_warm_attempted: false,
             // Desktop PulseAudio usually owns the physical audio interface;
             // direct ALSA often opens a discovered but busy device.
@@ -624,6 +634,7 @@ impl Studio {
             hover_help: HoverHelp::default(),
             top_bar_left_end: 0.0,
             top_bar_scope_rect: Rect::NOTHING,
+            top_bar_meter_rect: Rect::NOTHING,
             recorder: None,
             track_monitors: HashMap::new(),
             midi_connection: None,

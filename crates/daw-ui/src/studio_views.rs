@@ -403,41 +403,40 @@ impl Studio {
                     // Right side: output meter, scope, then the hover readout,
                     // which takes whatever width is left.
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let peak = self.driver.as_ref().map_or(0.0, |d| f32::from_bits(
-                            d.telemetry().current_peak_bits.load(Ordering::Relaxed)
-                        ));
                         let dt = ui.input(|i| i.stable_dt);
-                        self.master_meter.update(eg_meter_position(peak), dt);
-                        if self.playing || self.driver.is_some() {
-                            self.scope_history.push_back(if self.playing { peak.min(1.0) } else { 0.0 });
-                        }
-                        while self.scope_history.len() > 96 { self.scope_history.pop_front(); }
-                        if !self.master_meter.is_idle() {
+                        let (peak_left, peak_right) = self.update_master_meters(dt);
+                        // Motion rule FX-09: no repaints while stopped and silent.
+                        let live = self.playing || !self.master_meters_idle();
+                        if live {
                             ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
                         }
+                        self.top_bar_meter_rect = Rect::NOTHING;
                         if ui.available_width() < metrics.meter {
                             return;
                         }
                         let (meter_rect, meter_response) = ui.allocate_exact_size(Vec2::new(metrics.meter, 40.0), Sense::hover());
+                        self.top_bar_meter_rect = meter_rect;
                         let painter = ui.painter_at(meter_rect.expand(2.0));
-                        eg_label(&painter, meter_rect.left_top(), egui::Align2::LEFT_TOP, "out · peak", EG_ASH);
-                        eg_segment_meter(&painter, Rect::from_min_size(meter_rect.left_top() + Vec2::new(0.0, 18.0),
-                            Vec2::new(metrics.meter, 10.0)), self.master_meter, 30, false);
-                        meter_response.help("OUTPUT PEAK", format!("Master output peak: {}.",
-                            if peak > 0.0 { format!("{:.1} dBFS", 20.0 * peak.log10()) } else { "silent".into() }));
+                        eg_label(&painter, meter_rect.left_top(), egui::Align2::LEFT_TOP, "out l/r · peak", EG_ASH);
+                        let ladder = Vec2::new(metrics.meter - 10.0, 7.0);
+                        for (row, meter, letter) in [(0.0, self.master_meter_left, "L"), (1.0, self.master_meter_right, "R")] {
+                            let rect = Rect::from_min_size(meter_rect.left_top() + Vec2::new(0.0, 16.0 + row * 10.0), ladder);
+                            eg_segment_meter(&painter, rect, meter, 30, false);
+                            painter.text(Pos2::new(meter_rect.right(), rect.center().y), egui::Align2::RIGHT_CENTER,
+                                letter, eg_mono(8.0), EG_ASH);
+                        }
+                        meter_response.help("OUTPUT PEAK", master_peak_help(peak_left, peak_right));
                         if ui.available_width() < metrics.scope + ui.spacing().item_spacing.x {
                             return;
                         }
                         let (scope_rect, scope_response) = ui.allocate_exact_size(Vec2::new(metrics.scope, 40.0), Sense::hover());
                         self.top_bar_scope_rect = scope_rect;
                         let painter = ui.painter_at(scope_rect.expand(2.0));
-                        // Mirrored peak envelope of the master output, newest on the right.
-                        let samples = self.scope_history.iter().enumerate()
-                            .map(|(index, peak)| if index % 2 == 0 { *peak } else { -*peak })
-                            .collect::<Vec<_>>();
-                        eg_scope(&painter, scope_rect, &samples);
+                        // Live master waveform; a flat centre line when stopped and silent.
+                        self.refresh_master_scope(scope_rect.width().round() as usize, live);
+                        eg_scope(&painter, scope_rect, &self.scope_samples);
                         eg_scanlines(&painter, scope_rect);
-                        scope_response.help("SCOPE", "Envelope of the master output over the last moments.");
+                        scope_response.help("SCOPE", "Master output waveform, live.");
                         self.hover_help_slot(ui);
                     });
                 });
@@ -733,6 +732,7 @@ impl Studio {
         let grid_now_ticks = self.arrange_grid_ticks();
         let key_zoom = self.take_key_zoom(ZoomTarget::Arrangement);
         let primary = self.selected_clip;
+        let master_meter = self.master_meter_mono();
         let selected_ids = &self.arrangement_selection;
         let is_clip_selected = |id| {
             primary == Some(id)
@@ -1393,7 +1393,7 @@ impl Studio {
                     egui::Align2::LEFT_TOP, "STEREO OUT · 0 DB", eg_mono(9.0), EG_ASH);
                 eg_segment_meter(&painter, Rect::from_min_size(
                     master.min + Vec2::new(14.0, 58.0), Vec2::new(TRACK_HEADER_W - 28.0, 6.0)),
-                    self.master_meter, 24, false);
+                    master_meter, 24, false);
 
                 let play_x = canvas.left() + TRACK_HEADER_W +
                     play_tick as f32 / PPQ as f32 * self.zoom;
