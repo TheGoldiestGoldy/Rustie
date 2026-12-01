@@ -498,7 +498,8 @@ fn eg_key(
         EgKeyStyle::Record => EG_REC,
         _ => EG_EMBER,
     };
-    if style != EgKeyStyle::Primary {
+    // Small step keys (under 24 pt) have no room for an LED.
+    if style != EgKeyStyle::Primary && size.x >= 24.0 {
         eg_led(&painter, Pos2::new(body.right() - 7.0, body.top() + 7.0), on, led_color);
     }
     let text_color = if style == EgKeyStyle::Record { EG_REC } else if on && style == EgKeyStyle::Toggle { EG_EMBER } else { text };
