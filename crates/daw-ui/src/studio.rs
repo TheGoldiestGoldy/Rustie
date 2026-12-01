@@ -744,7 +744,7 @@ impl Studio {
             status: "Ready • Start with ▶ Play to hear the built-in MIDI demo".into(),
             zoom: 56.0,
             snap: true,
-            grid: ArrangeGrid::Sixteenth,
+            grid: load_arrange_grid(),
             selected_tracks: Vec::new(),
             piano_zoom: PIANO_ZOOM_DEFAULT,
             audio_zoom: 1.0,

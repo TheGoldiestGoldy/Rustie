@@ -115,6 +115,91 @@ impl ArrangeGrid {
             Self::ThirtySecond => "1/32",
         }
     }
+
+    /// Short label for the top bar's dot-matrix GRID readout.
+    fn lcd_label(self) -> &'static str {
+        match self {
+            Self::FourBars => "4BAR",
+            Self::TwoBars => "2BAR",
+            Self::Bar => "1BAR",
+            other => other.label(),
+        }
+    }
+
+    /// Word stored in the grid preference file.
+    fn key(self) -> &'static str {
+        match self {
+            Self::FourBars => "4bars",
+            Self::TwoBars => "2bars",
+            Self::Bar => "bar",
+            Self::Half => "1/2",
+            Self::Quarter => "1/4",
+            Self::Eighth => "1/8",
+            Self::Sixteenth => "1/16",
+            Self::ThirtySecond => "1/32",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        ARRANGE_GRIDS.into_iter().find(|grid| grid.key() == text.trim())
+    }
+
+    /// The next finer (`finer`) or coarser spacing; stays put at either end.
+    fn step(self, finer: bool) -> Self {
+        let index = ARRANGE_GRIDS.iter().position(|grid| *grid == self).unwrap_or(0);
+        let next = if finer {
+            (index + 1).min(ARRANGE_GRIDS.len() - 1)
+        } else {
+            index.saturating_sub(1)
+        };
+        ARRANGE_GRIDS[next]
+    }
+}
+
+/// Smallest on-screen gap, in points, between drawn grid steps.
+const GRID_MIN_PX: f32 = 6.0;
+
+/// Spacing in ticks of the grid drawn in the lanes: the chosen grid, or the
+/// next coarser one while its steps would be closer than `GRID_MIN_PX`.
+fn visible_grid_ticks(grid: ArrangeGrid, bar_ticks: i64, pixels_per_beat: f32) -> i64 {
+    let mut grid = grid;
+    loop {
+        let ticks = grid.ticks(bar_ticks);
+        let coarser = grid.step(false);
+        if ticks as f32 / PPQ as f32 * pixels_per_beat >= GRID_MIN_PX || coarser == grid {
+            return ticks;
+        }
+        grid = coarser;
+    }
+}
+
+/// Where the arrangement grid choice is remembered between sessions.
+fn arrange_grid_pref_path() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default()
+        .join(".config/rustie/arrange-grid")
+}
+
+/// The remembered grid, or 1/16 when there is none (always 1/16 in tests).
+fn load_arrange_grid() -> ArrangeGrid {
+    if cfg!(test) {
+        return ArrangeGrid::Sixteenth;
+    }
+    std::fs::read_to_string(arrange_grid_pref_path())
+        .ok()
+        .and_then(|text| ArrangeGrid::parse(&text))
+        .unwrap_or(ArrangeGrid::Sixteenth)
+}
+
+fn save_arrange_grid(grid: ArrangeGrid) {
+    let path = arrange_grid_pref_path();
+    if !cfg!(test)
+        && let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_ok()
+    {
+        let _ = std::fs::write(path, grid.key());
+    }
 }
 
 /// A grid choice made in a right-click menu.
@@ -370,6 +455,9 @@ impl Studio {
     fn apply_grid_choice(&mut self, choice: GridChoice) {
         match choice {
             GridChoice::Spacing(grid) => {
+                if self.grid != grid {
+                    save_arrange_grid(grid);
+                }
                 self.grid = grid;
                 self.snap = true;
                 self.status = format!("Grid {} • snap on", grid.label());
@@ -378,6 +466,14 @@ impl Studio {
                 self.snap = false;
                 self.status = "Snap off • clips move freely".into();
             }
+        }
+    }
+
+    /// Top-bar GRID ‹ › keys and scroll: one step finer or coarser.
+    fn step_arrange_grid(&mut self, finer: bool) {
+        let next = self.grid.step(finer);
+        if next != self.grid {
+            self.apply_grid_choice(GridChoice::Spacing(next));
         }
     }
 }
@@ -688,6 +784,86 @@ mod editing_tests {
     fn clip_start(studio: &Studio, id: u64) -> i64 {
         studio.project.tracks.iter().flat_map(|t| &t.clips)
             .find(|clip| clip.id == id).unwrap().start.ticks()
+    }
+
+    #[test]
+    fn grid_selector_steps_through_all_eight_resolutions_in_order() {
+        let (mut studio, _) = studio_with_clip();
+        studio.apply_grid_choice(GridChoice::Spacing(ArrangeGrid::FourBars));
+        let mut seen = vec![studio.grid];
+        for _ in 0..7 {
+            studio.step_arrange_grid(true);
+            seen.push(studio.grid);
+        }
+        assert_eq!(seen, ARRANGE_GRIDS.to_vec(), "finer walks 4 bars down to 1/32");
+        studio.step_arrange_grid(true);
+        assert_eq!(studio.grid, ArrangeGrid::ThirtySecond, "finer stops at 1/32");
+        for expected in ARRANGE_GRIDS.iter().rev().skip(1) {
+            studio.step_arrange_grid(false);
+            assert_eq!(studio.grid, *expected);
+        }
+        studio.step_arrange_grid(false);
+        assert_eq!(studio.grid, ArrangeGrid::FourBars, "coarser stops at 4 bars");
+        // Stepping goes through apply_grid_choice: snap on, same status.
+        studio.apply_grid_choice(GridChoice::SnapOff);
+        studio.step_arrange_grid(true);
+        assert!(studio.snap);
+        assert_eq!(studio.status, "Grid 2 bars • snap on");
+        // Readout labels and the preference words round-trip.
+        let lcd: Vec<&str> = ARRANGE_GRIDS.iter().map(|grid| grid.lcd_label()).collect();
+        assert_eq!(lcd, ["4BAR", "2BAR", "1BAR", "1/2", "1/4", "1/8", "1/16", "1/32"]);
+        for grid in ARRANGE_GRIDS {
+            assert_eq!(ArrangeGrid::parse(grid.key()), Some(grid));
+        }
+        assert_eq!(ArrangeGrid::parse("nonsense"), None);
+    }
+
+    #[test]
+    fn visible_grid_follows_the_choice_and_coarsens_when_too_dense() {
+        let bar = 4 * PPQ;
+        // 56 px per beat: a 1/16 is 14 px, drawn as chosen.
+        assert_eq!(visible_grid_ticks(ArrangeGrid::Sixteenth, bar, 56.0), PPQ / 4);
+        // 8 px per beat: 1/32 (1 px) coarsens to 1/4 (8 px), never below 6 px.
+        assert_eq!(visible_grid_ticks(ArrangeGrid::ThirtySecond, bar, 8.0), PPQ);
+        assert_eq!(visible_grid_ticks(ArrangeGrid::Eighth, bar, 12.0), PPQ / 2);
+        assert_eq!(visible_grid_ticks(ArrangeGrid::FourBars, bar, 8.0), 4 * bar);
+    }
+
+    #[test]
+    fn grid_change_never_changes_project() {
+        let (mut studio, _) = studio_with_clip();
+        let selection = studio.editor_selection();
+        studio.history.observe(&mut studio.project, selection.clone(), false);
+        let before = studio.project.clone();
+        let revision = studio.history.revision();
+        studio.step_arrange_grid(true);
+        studio.step_arrange_grid(false);
+        studio.step_arrange_grid(false);
+        studio.apply_grid_choice(GridChoice::Spacing(ArrangeGrid::Bar));
+        studio.apply_grid_choice(GridChoice::SnapOff);
+        studio.snap = !studio.snap;
+        studio.history.observe(&mut studio.project, selection, false);
+        assert_eq!(studio.project, before);
+        assert_eq!(studio.history.revision(), revision, "no edit detected");
+        assert!(!studio.history.can_undo(), "no undo entry");
+    }
+
+    #[test]
+    fn snap_uses_selected_grid_for_clip_moves() {
+        let (mut studio, clip) = studio_with_clip();
+        let bar = studio.bar_ticks();
+        studio.project.tracks.iter_mut().flat_map(|t| &mut t.clips)
+            .find(|c| c.id == clip).unwrap().start = MusicalTime::from_ticks(PPQ + 37);
+        studio.apply_grid_choice(GridChoice::Spacing(ArrangeGrid::Bar));
+        studio.zoom = 56.0;
+        // Drag right by a bit more than one bar's worth of pixels.
+        let pixels = 4.3 * studio.zoom;
+        studio.move_arrangement_selection(studio.arrangement_move_delta(pixels));
+        assert_eq!(clip_start(&studio, clip), bar, "lands on bar 2");
+        // A 1/4 grid lands the same drag on a beat instead.
+        studio.apply_grid_choice(GridChoice::Spacing(ArrangeGrid::Quarter));
+        studio.move_arrangement_selection(studio.arrangement_move_delta(1.4 * studio.zoom));
+        assert_eq!(clip_start(&studio, clip), bar + PPQ);
     }
 
     #[test]
