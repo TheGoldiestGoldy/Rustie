@@ -517,7 +517,10 @@ mod crop_tests {
         let events = clip_controller_events(&[lane], 480, false);
         let first = events.first().unwrap();
         assert_eq!(first.tick, 0);
-        assert_eq!(first.raw, ControllerTarget::Cc(CC_MOD_WHEEL).to_raw(at_zero));
+        assert_eq!(
+            first.raw,
+            ControllerTarget::Cc(CC_MOD_WHEEL).to_raw(at_zero)
+        );
         assert!(events.iter().all(|e| (0..480).contains(&e.tick)));
         // The ramp toward the hidden point at 960 is cut at the clip end.
         let last = events.last().unwrap();
