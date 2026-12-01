@@ -347,6 +347,8 @@ pub struct Studio {
     loop_drag: Option<LoopDrag>,
     /// Automation breakpoint being dragged: (track, lane, point index).
     automation_drag: Option<(u64, usize, usize)>,
+    /// TAP key burst (studio_tap_tempo.rs).
+    tap: TapTempo,
     dirty: bool,
 }
 
@@ -779,6 +781,7 @@ impl Studio {
             play_project_start: 0,
             loop_drag: None,
             automation_drag: None,
+            tap: TapTempo::default(),
             dirty: false,
         };
         if studio.view == View::Session {
@@ -2782,7 +2785,14 @@ impl eframe::App for Studio {
         {
             self.arrangement_selection.clear();
         }
-        let gesture_active = ctx.input(|i| i.pointer.any_down()) || ctx.wants_keyboard_input();
+        // A live TAP burst is one gesture: one undo step per burst.
+        let tap_now = Instant::now();
+        if let Some(left) = self.tap.burst_remaining(tap_now) {
+            ctx.request_repaint_after(left + Duration::from_millis(20));
+        }
+        let gesture_active = ctx.input(|i| i.pointer.any_down())
+            || ctx.wants_keyboard_input()
+            || self.tap.burst_active(tap_now);
         let selection = self.editor_selection();
         let had_input = ctx.input(|i| !i.events.is_empty() || i.pointer.any_released());
         self.history
@@ -2903,6 +2913,7 @@ include!("studio_channel.rs");
 include!("studio_stress_tests.rs");
 include!("studio_channel_clipboard.rs");
 include!("studio_settings.rs");
+include!("studio_tap_tempo.rs");
 
 #[cfg(test)]
 mod sample_rate_selection_tests {
