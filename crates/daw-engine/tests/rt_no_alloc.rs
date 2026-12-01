@@ -145,6 +145,33 @@ fn clip_lane_renders_seeks_and_loops_without_allocation() {
 }
 
 #[test]
+fn multi_core_block_rendering_is_allocation_free_on_the_audio_thread() {
+    let mut builder = GraphBuilder::new(48_000);
+    for id in 1..=12_u32 {
+        builder
+            .add_node(NodeSpec::audio(
+                id,
+                Source::Tone {
+                    frequency_hz: 100.0 * id as f32,
+                    phase: 0.0,
+                },
+            ))
+            .route(id, 99, 0.1);
+    }
+    builder.add_node(NodeSpec::master(99));
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    engine.set_render_pool(daw_engine::parallel::RenderPool::start(2, false));
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut output = [0.0_f32; 512];
+    assert_no_alloc(|| {
+        for _ in 0..16 {
+            engine.process_interleaved(&mut output, 2);
+        }
+    });
+    assert!(output.iter().any(|sample| *sample != 0.0));
+}
+
+#[test]
 fn live_input_monitor_and_metronome_render_without_allocations() {
     use daw_engine::monitor::RecordingMonitor;
     use std::sync::Arc;

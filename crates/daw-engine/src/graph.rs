@@ -13,7 +13,7 @@ const MAX_NODES: usize = 512;
 const MAX_VOICES: usize = 16;
 /// Longest block [`AudioGraph::render_block`] renders in one node-major pass.
 pub const MAX_BLOCK: usize = 128;
-/// `AudioGraph::key_block_index` value for nodes without a sidechain key.
+/// `AudioGraph::key_out_index` value for nodes that key nothing.
 const NO_KEY: usize = usize::MAX;
 const MAX_DELAY_SAMPLES: usize = 262_144;
 
@@ -747,6 +747,7 @@ impl DelayLine {
 
 #[derive(Debug)]
 struct Edge {
+    source: usize,
     destination: usize,
     gain: f32,
     delay: DelayLine,
@@ -766,12 +767,21 @@ pub struct AudioGraph {
     scratch: Vec<StereoFrame>,
     /// Post-fader peak of each node since the last publish. Sized at build time.
     node_peaks: Vec<f32>,
-    /// Block rendering: `MAX_BLOCK` input frames per node, node-major.
-    block_inputs: Vec<StereoFrame>,
-    /// Block rendering: per keyed node, `MAX_BLOCK` key accumulators.
-    key_blocks: Vec<KeyInputs>,
-    /// Index into `key_blocks` (in units of `MAX_BLOCK`) or `NO_KEY`.
-    key_block_index: Vec<usize>,
+    /// Block rendering pulls: each node reads its inputs from the outputs of
+    /// earlier nodes, so nodes of one level never write shared memory.
+    /// `MAX_BLOCK` post-fader output frames per node.
+    node_out: Vec<StereoFrame>,
+    /// `MAX_BLOCK` post-effects, pre-fader frames per node that keys others.
+    key_out: Vec<StereoFrame>,
+    /// Block index into `key_out`, or `NO_KEY`.
+    key_out_index: Vec<usize>,
+    /// Incoming edge ids per node, in the order the frame path sums them.
+    incoming: Vec<Vec<usize>>,
+    /// Incoming `(source, slot)` keys per node, in frame-path order.
+    key_incoming: Vec<Vec<(usize, usize)>>,
+    /// Nodes grouped by dependency depth: a node only reads nodes of earlier
+    /// levels, so the nodes of one level can render in parallel.
+    levels: Vec<Vec<usize>>,
     master: usize,
     /// Set by `Controller::replace_graph_live`: adopt without stopping the
     /// transport, crossfading from the old graph. Carries the arrangement
@@ -980,9 +990,6 @@ impl AudioGraph {
         for key in &mut self.keys {
             key.frames = [StereoFrame::ZERO; KEY_SLOTS];
         }
-        for key in &mut self.key_blocks {
-            key.frames = [StereoFrame::ZERO; KEY_SLOTS];
-        }
     }
 
     /// Render `out.len()` (at most [`MAX_BLOCK`]) consecutive frames starting
@@ -1001,75 +1008,48 @@ impl AudioGraph {
 
     fn render_block_scoped(&mut self, start: u64, out: &mut [StereoFrame], with_audio: bool) {
         let len = out.len().min(MAX_BLOCK);
-        for index in 0..self.nodes.len() {
-            let base = index * MAX_BLOCK;
-            self.block_inputs[base..base + len].fill(StereoFrame::ZERO);
-        }
-        for order in 0..self.topological_order.len() {
-            let index = self.topological_order[order];
-            let base = index * MAX_BLOCK;
-            let key_base = match self.key_block_index[index] {
-                NO_KEY => None,
-                block => Some(block * MAX_BLOCK),
-            };
-            let mut peak = self.node_peaks[index];
-            for i in 0..len {
-                let project_frame = start + i as u64;
-                let node = &mut self.nodes[index];
-                let gate = if let Some(session) = &mut node.session {
-                    if with_audio {
-                        session.advance(
-                            project_frame,
-                            self.sample_rate,
-                            &mut node.source,
-                            &mut node.effects,
-                        )
-                    } else {
-                        0.0
-                    }
-                } else {
-                    1.0
-                };
-                let source = if with_audio || node.kind == NodeKind::MidiTrack {
-                    node.source.sample(project_frame, self.sample_rate)
-                } else {
-                    StereoFrame::ZERO
-                };
-                let mut result = self.block_inputs[base + i];
-                result.add(source);
-                result = match key_base {
-                    None => node.effects.process(result),
-                    Some(key_base) => {
-                        let keys = &mut self.key_blocks[key_base + i];
-                        let keyed = node.effects.process_keyed(result, keys);
-                        keys.frames = [StereoFrame::ZERO; KEY_SLOTS];
-                        keyed
-                    }
-                }
-                .scaled(gate);
-                for &(destination, slot) in &self.key_outgoing[index] {
-                    let block = self.key_block_index[destination];
-                    if block != NO_KEY {
-                        self.key_blocks[block * MAX_BLOCK + i].frames[slot].add(result);
-                    }
-                }
-                result.left *= node.gain * if node.pan > 0.0 { 1.0 - node.pan } else { 1.0 };
-                result.right *= node.gain * if node.pan < 0.0 { 1.0 + node.pan } else { 1.0 };
-                self.block_inputs[base + i] = result;
-                let frame_peak = result.left.abs().max(result.right.abs());
-                if frame_peak.is_finite() && frame_peak > peak {
-                    peak = frame_peak;
-                }
-                for &edge_id in &self.outgoing[index] {
-                    let edge = &mut self.edges[edge_id];
-                    let signal = edge.delay.process(result.scaled(edge.gain));
-                    self.block_inputs[edge.destination * MAX_BLOCK + i].add(signal);
-                }
+        let job = self.block_job(start, len, with_audio);
+        for level in &self.levels {
+            for &index in level {
+                // SAFETY: `job` points into `self`, which is not otherwise
+                // used until the loop ends; nodes run one at a time here, and
+                // each level only reads outputs of finished earlier levels.
+                unsafe { job.run_node(index) };
             }
-            self.node_peaks[index] = peak;
         }
         let master = self.master * MAX_BLOCK;
-        out[..len].copy_from_slice(&self.block_inputs[master..master + len]);
+        out[..len].copy_from_slice(&self.node_out[master..master + len]);
+    }
+
+    /// Raw view of the per-node state one block touches. See [`BlockJob`].
+    pub(crate) fn block_job(&mut self, start: u64, len: usize, with_audio: bool) -> BlockJob {
+        BlockJob {
+            nodes: self.nodes.as_mut_ptr(),
+            edges: self.edges.as_mut_ptr(),
+            incoming: self.incoming.as_ptr(),
+            key_incoming: self.key_incoming.as_ptr(),
+            keys: self.keys.as_ptr(),
+            key_out_index: self.key_out_index.as_ptr(),
+            node_out: self.node_out.as_mut_ptr(),
+            key_out: self.key_out.as_mut_ptr(),
+            node_peaks: self.node_peaks.as_mut_ptr(),
+            sample_rate: self.sample_rate,
+            start,
+            len: len.min(MAX_BLOCK),
+            with_audio,
+        }
+    }
+
+    /// Nodes grouped by dependency level (see the `levels` field).
+    pub(crate) fn levels(&self) -> &[Vec<usize>] {
+        &self.levels
+    }
+
+    /// Copy the master's output of the block last run through a [`BlockJob`].
+    pub(crate) fn master_block(&self, out: &mut [StereoFrame]) {
+        let len = out.len().min(MAX_BLOCK);
+        let master = self.master * MAX_BLOCK;
+        out[..len].copy_from_slice(&self.node_out[master..master + len]);
     }
 
     /// One frame of signal flow, no allocation, file IO, locks, or sleeping.
@@ -1137,6 +1117,117 @@ impl AudioGraph {
             }
         }
         self.scratch[self.master]
+    }
+}
+
+/// Raw pointers to one graph's per-node state for rendering a block, so
+/// several threads can each render different nodes of the same level.
+///
+/// Ownership rule that makes this sound: while a job runs, a node index is
+/// rendered by exactly one thread. That thread alone touches the node, its
+/// incoming edges (each edge has one destination), its `node_out`/`key_out`
+/// block and its peak. Everything else it reads (`incoming`, `key_incoming`,
+/// `keys[..].connected`, other nodes' outputs) is either never written during
+/// the job or was written by an earlier level that finished before this
+/// level started (the caller orders levels with acquire/release).
+#[derive(Clone, Copy)]
+pub(crate) struct BlockJob {
+    nodes: *mut NodeSpec,
+    edges: *mut Edge,
+    incoming: *const Vec<usize>,
+    key_incoming: *const Vec<(usize, usize)>,
+    keys: *const KeyInputs,
+    key_out_index: *const usize,
+    node_out: *mut StereoFrame,
+    key_out: *mut StereoFrame,
+    node_peaks: *mut f32,
+    sample_rate: u32,
+    start: u64,
+    len: usize,
+    with_audio: bool,
+}
+
+// SAFETY: see the ownership rule on `BlockJob`; the pointed-to graph outlives
+// every use because the render thread waits for all workers before it
+// touches or swaps the graph again.
+unsafe impl Send for BlockJob {}
+// SAFETY: as above; shared access is limited to the read-only parts.
+unsafe impl Sync for BlockJob {}
+
+impl BlockJob {
+    /// Render node `index` for this job's block.
+    ///
+    /// # Safety
+    /// `index` must be a node of the job's graph, rendered by no other thread
+    /// during this job, and every node it reads (its edge and key sources)
+    /// must have finished this block before the call (an earlier level).
+    pub(crate) unsafe fn run_node(&self, index: usize) {
+        // SAFETY (whole body): exclusive per the caller contract and the
+        // ownership rule on `BlockJob`.
+        unsafe {
+            let node = &mut *self.nodes.add(index);
+            let incoming = &*self.incoming.add(index);
+            let key_incoming = &*self.key_incoming.add(index);
+            let connected = (*self.keys.add(index)).connected;
+            let own_key = *self.key_out_index.add(index);
+            let base = index * MAX_BLOCK;
+            let mut peak = *self.node_peaks.add(index);
+            for i in 0..self.len {
+                let project_frame = self.start + i as u64;
+                // Pull inputs in the order the frame path pushes them.
+                let mut result = StereoFrame::ZERO;
+                for &edge_id in incoming {
+                    let edge = &mut *self.edges.add(edge_id);
+                    let input = *self.node_out.add(edge.source * MAX_BLOCK + i);
+                    result.add(edge.delay.process(input.scaled(edge.gain)));
+                }
+                let gate = if let Some(session) = &mut node.session {
+                    if self.with_audio {
+                        session.advance(
+                            project_frame,
+                            self.sample_rate,
+                            &mut node.source,
+                            &mut node.effects,
+                        )
+                    } else {
+                        0.0
+                    }
+                } else {
+                    1.0
+                };
+                let source = if self.with_audio || node.kind == NodeKind::MidiTrack {
+                    node.source.sample(project_frame, self.sample_rate)
+                } else {
+                    StereoFrame::ZERO
+                };
+                result.add(source);
+                result = if connected == 0 {
+                    node.effects.process(result)
+                } else {
+                    let mut keys = KeyInputs {
+                        frames: [StereoFrame::ZERO; KEY_SLOTS],
+                        connected,
+                    };
+                    for &(from, slot) in key_incoming {
+                        let block = *self.key_out_index.add(from);
+                        keys.frames[slot].add(*self.key_out.add(block * MAX_BLOCK + i));
+                    }
+                    node.effects.process_keyed(result, &keys)
+                }
+                .scaled(gate);
+                if own_key != NO_KEY {
+                    *self.key_out.add(own_key * MAX_BLOCK + i) = result;
+                }
+                result.left *= node.gain * if node.pan > 0.0 { 1.0 - node.pan } else { 1.0 };
+                result.right *= node.gain * if node.pan < 0.0 { 1.0 + node.pan } else { 1.0 };
+                *self.node_out.add(base + i) = result;
+                let frame_peak = result.left.abs().max(result.right.abs());
+                if frame_peak.is_finite() && frame_peak > peak {
+                    peak = frame_peak;
+                }
+            }
+            *self.node_peaks.add(index) = peak;
+        }
     }
 }
 
@@ -1321,26 +1412,64 @@ impl GraphBuilder {
                 return Err(GraphError::ExcessiveLatency);
             }
             edges.push(Edge {
+                source: a,
                 destination: b,
                 gain,
                 delay: DelayLine::new(compensation),
             });
         }
 
-        let mut key_block_index = vec![NO_KEY; count];
-        let mut key_blocks = Vec::new();
-        for (index, key) in keys.iter().enumerate() {
-            if key.connected != 0 {
-                key_block_index[index] = key_blocks.len() / MAX_BLOCK;
-                key_blocks.extend(std::iter::repeat_n(*key, MAX_BLOCK));
+        // Pull lists for block rendering, in the frame path's summing order
+        // (source topological position, then route order).
+        let mut position = vec![0_usize; count];
+        for (pos, &node) in order.iter().enumerate() {
+            position[node] = pos;
+        }
+        let mut incoming = vec![Vec::<usize>::new(); count];
+        for (id, edge) in edges.iter().enumerate() {
+            incoming[edge.destination].push(id);
+        }
+        for list in &mut incoming {
+            list.sort_by_key(|&id| (position[edges[id].source], id));
+        }
+        let mut key_incoming = vec![Vec::<(usize, usize)>::new(); count];
+        let mut key_out_index = vec![NO_KEY; count];
+        let mut key_sources = 0;
+        for (from, list) in key_outgoing.iter().enumerate() {
+            if !list.is_empty() {
+                key_out_index[from] = key_sources;
+                key_sources += 1;
             }
+            for &(to, slot) in list {
+                key_incoming[to].push((from, slot));
+            }
+        }
+        for list in &mut key_incoming {
+            list.sort_by_key(|&(from, _)| position[from]);
+        }
+        let mut depth = vec![0_usize; count];
+        for &node in &order {
+            let from_edges = incoming[node].iter().map(|&id| edges[id].source);
+            let from_keys = key_incoming[node].iter().map(|&(from, _)| from);
+            depth[node] = from_edges
+                .chain(from_keys)
+                .map(|from| depth[from] + 1)
+                .max()
+                .unwrap_or(0);
+        }
+        let mut levels = vec![Vec::new(); depth.iter().copied().max().unwrap_or(0) + 1];
+        for &node in &order {
+            levels[depth[node]].push(node);
         }
         Ok(AudioGraph {
             sample_rate: self.sample_rate,
             scratch: vec![StereoFrame::ZERO; count],
-            block_inputs: vec![StereoFrame::ZERO; count * MAX_BLOCK],
-            key_blocks,
-            key_block_index,
+            node_out: vec![StereoFrame::ZERO; count * MAX_BLOCK],
+            key_out: vec![StereoFrame::ZERO; key_sources * MAX_BLOCK],
+            key_out_index,
+            incoming,
+            key_incoming,
+            levels,
             node_peaks: vec![0.0; count],
             nodes: self.nodes,
             edges,

@@ -36,6 +36,14 @@ UI / control thread
 - Atomic callback count, rendered/project frames, command overflows, generated peak, block peak, *predicted callback-to-output delay*.
 - Linux real-time scheduling negotiation outside the callback, using existing scheduling permissions/RTKit fallback.
 
+## Multi-core rendering (maturity 1, fourth stage)
+
+Blocks render level by level. A node's level is one more than the deepest node it reads (audio routes and sidechain keys), so the nodes of a level are independent: typically every track is level 0, groups and returns level 1, and the master last. Block rendering pulls inputs (each node sums its incoming routes and keys from earlier nodes' output blocks), so two nodes of one level never write the same memory. Each route's delay line belongs to its destination.
+
+`parallel::RenderPool` runs worker threads at real-time priority (`SCHED_FIFO` or RTKit). For a level with at least two nodes, the audio thread publishes it with one atomic store and an unpark, renders nodes itself alongside the workers (each node is claimed by a compare-exchange on a generation-tagged counter), and spins until the level is done. Workers spin for 60 µs after a level so the next level of the same block finds them awake, then park. Nothing on the audio thread allocates or locks (`rt_no_alloc.rs`). Results are bit-identical to single-core rendering (`tests/parallel_render.rs`).
+
+Workers: one fewer than the CPU cores, at most 7, none on dual-cores. `RUSTIE_RENDER_THREADS=N` overrides it (0 = single-core). If any worker cannot get real-time priority, the pool is not used, because a preempted worker would stall the audio thread. `DriverInfo::render_workers` reports the count.
+
 ## Block rendering (maturity 1, third stage)
 
 `RenderEngine::process_interleaved` renders in blocks of up to `MAX_BLOCK` (128) frames. A block ends just before the next queued command and at the Arrangement loop end, so every command still lands on its exact frame. Inside a block, `AudioGraph::render_block` runs node by node: each node renders all its frames before the next node starts, which keeps that node's DSP state in cache. The output is bit-identical to rendering frame by frame (`block_rendering_is_bit_identical_to_frame_rendering`). While a gain or pan ramp or a live-swap crossfade runs, the engine falls back to one frame at a time.

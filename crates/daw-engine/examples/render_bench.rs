@@ -7,6 +7,7 @@
 //! `RenderEngine::process_interleaved` (the same path the audio callback
 //! uses) and prints the time as a percentage of one core: 100% means the
 //! render took as long as the audio lasts. No audio device is touched.
+//! `RUSTIE_BENCH_THREADS=N` adds N render worker threads (multi-core).
 
 use std::time::{Duration, Instant};
 
@@ -59,6 +60,11 @@ fn run(build: impl FnOnce(&mut GraphBuilder)) -> Outcome {
         Err(error) => return Outcome::Refused(format!("{error:?}")),
     };
     let (mut controller, mut engine) = create_engine(graph);
+    let workers = std::env::var("RUSTIE_BENCH_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    engine.set_render_pool(daw_engine::parallel::RenderPool::start(workers, false));
     controller.immediate(EngineCommand::Play).unwrap();
     let mut block = vec![0.0_f32; BLOCK * 2];
     // Warm up caches and lazily sized state.
@@ -197,6 +203,13 @@ fn main() {
             "Track nodes: 80 tracks x 5 clips, EQ8 + comp per track",
             Box::new(|b| {
                 track_lanes(b, 80, 5, true);
+                master(b, false);
+            }),
+        ),
+        (
+            "Small: 4 tracks x 5 clips, EQ8 + comp per track",
+            Box::new(|b| {
+                track_lanes(b, 4, 5, true);
                 master(b, false);
             }),
         ),
