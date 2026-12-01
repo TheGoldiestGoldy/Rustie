@@ -174,7 +174,9 @@ pub struct Studio {
     live_plugin_runtimes: HashMap<u64, Vec<LivePluginRuntime>>,
     /// UI-side handles to live worker instances, used only for native-state
     /// capture at project save. The audio callback never touches this map.
-    live_clap_controls: HashMap<u64, LivePluginControl>,
+    /// Per track: one control per live insert, by position in `live_inserts`.
+    /// The control and the position of its runtime in `live_plugin_runtimes`.
+    live_clap_controls: HashMap<(u64, usize), (LivePluginControl, usize)>,
     show_tutorial: bool,
     hover_help: HoverHelp,
     top_bar_left_end: f32,
@@ -1168,23 +1170,34 @@ impl Studio {
             bus.gain = if group.muted { 0.0 } else { group.volume };
             bus.pan = group.pan;
             bus.effects = EffectRack::prepare(&group.effects, self.sample_rate);
-            if enable_live
-                && let Some(insert) = group.live_clap.as_ref()
-                && insert.enabled
-            {
-                match prepare_live_clap(insert, self.sample_rate) {
-                    Ok((effect, control, runtime)) => {
-                        self.live_plugin_runtimes.insert(group.id, vec![runtime]);
-                        let plugin_latency = control.latency_samples() as usize;
-                        self.live_clap_controls.insert(group.id, control);
-                        bus.effects.add_live(effect);
-                        bus.latency_samples = daw_engine::live_plugin::LIVE_DELAY + plugin_latency;
+            if enable_live {
+                let mut latency = 0;
+                for (index, insert) in group.live_inserts.iter().enumerate() {
+                    if !insert.enabled {
+                        continue;
                     }
-                    Err(err) => {
-                        eprintln!("Rusty skipped unavailable group plug-in: {err}");
-                        self.live_plugin_errors.insert(group.id, err);
+                    match prepare_live_clap(insert, self.sample_rate) {
+                        Ok((effect, control, runtime)) => {
+                            latency += daw_engine::live_plugin::LIVE_DELAY
+                                + control.latency_samples() as usize;
+                            Self::register_live_insert(
+                                &mut self.live_plugin_runtimes,
+                                &mut self.live_clap_controls,
+                                group.id,
+                                index,
+                                control,
+                                runtime,
+                                true,
+                            );
+                            bus.effects.add_live(effect);
+                        }
+                        Err(err) => {
+                            eprintln!("Rusty skipped unavailable group plug-in: {err}");
+                            self.live_plugin_errors.insert(group.id, err);
+                        }
                     }
                 }
+                bus.latency_samples = latency;
             }
             builder.add_node(bus);
             key_nodes.entry(group.id).or_default().push(node_id);
@@ -1235,31 +1248,63 @@ impl Studio {
                         spec.effects = EffectRack::prepare(&track.effects, self.sample_rate);
                         let mut uses_live_instrument = false;
                         if enable_live
-                            && let Some(insert) = track.live_clap.as_ref()
+                            && let Some(insert) = track.live_clap()
                             && insert.enabled
                         {
                             match prepare_live_instrument(insert, self.sample_rate) {
                                 Ok((instrument, control, runtime)) => {
-                                    self.live_plugin_runtimes
-                                        .entry(track.id)
-                                        .or_default()
-                                        .push(runtime);
                                     // The external plugin is the sound source: no doubled sine.
                                     spec.source = Source::Silence;
                                     uses_live_instrument = true;
                                     spec.latency_samples = daw_engine::live_plugin::LIVE_DELAY
                                         + control.latency_samples() as usize;
-                                    if clip_id == track.id {
-                                        // State capture addresses the track's monitor
-                                        // instance; transient Session voices restore the
-                                        // same saved state independently.
-                                        self.live_clap_controls.insert(track.id, control);
-                                    }
+                                    // State capture addresses the track's monitor
+                                    // instance; transient Session voices restore the
+                                    // same saved state independently.
+                                    Self::register_live_insert(
+                                        &mut self.live_plugin_runtimes,
+                                        &mut self.live_clap_controls,
+                                        track.id,
+                                        0,
+                                        control,
+                                        runtime,
+                                        clip_id == track.id,
+                                    );
                                     spec.effects.add_live(instrument);
                                 }
                                 Err(err) => {
                                     eprintln!("Rusty skipped unavailable instrument: {err}");
                                     self.live_plugin_errors.insert(track.id, err);
+                                }
+                            }
+                        }
+                        // Plug-in effects after the instrument, in order.
+                        if enable_live {
+                            for (index, insert) in track.live_inserts.iter().enumerate().skip(1) {
+                                if !insert.enabled {
+                                    continue;
+                                }
+                                match prepare_live_clap(insert, self.sample_rate) {
+                                    Ok((effect, control, runtime)) => {
+                                        spec.latency_samples += daw_engine::live_plugin::LIVE_DELAY
+                                            + control.latency_samples() as usize;
+                                        Self::register_live_insert(
+                                            &mut self.live_plugin_runtimes,
+                                            &mut self.live_clap_controls,
+                                            track.id,
+                                            index,
+                                            control,
+                                            runtime,
+                                            clip_id == track.id,
+                                        );
+                                        spec.effects.add_live(effect);
+                                    }
+                                    Err(err) => {
+                                        eprintln!(
+                                            "Rusty skipped unavailable plug-in effect: {err}"
+                                        );
+                                        self.live_plugin_errors.insert(track.id, err);
+                                    }
                                 }
                             }
                         }
@@ -1301,29 +1346,41 @@ impl Studio {
                     // One isolated CLAP worker per audio TRACK, not per clip.
                     // Existing individual clip DSP/gain feeds the shared bus.
                     let mut audio_destination = destination;
-                    if enable_live
-                        && let Some(insert) = track.live_clap.as_ref()
-                        && insert.enabled
-                    {
-                        match prepare_live_clap(insert, self.sample_rate) {
-                            Ok((effect, control, runtime)) => {
-                                self.live_plugin_runtimes.insert(track.id, vec![runtime]);
-                                let plugin_latency = control.latency_samples() as usize;
-                                self.live_clap_controls.insert(track.id, control);
-                                let node_id = Self::live_audio_bus_node(track.id)?;
-                                let mut bus = NodeSpec::returns(node_id);
-                                bus.effects.add_live(effect);
-                                bus.latency_samples =
-                                    daw_engine::live_plugin::LIVE_DELAY + plugin_latency;
-                                builder.add_node(bus);
-                                routes.push((node_id, destination));
-                                live_buses.insert(track.id, node_id);
-                                audio_destination = node_id;
+                    if enable_live && track.live_inserts.iter().any(|insert| insert.enabled) {
+                        let node_id = Self::live_audio_bus_node(track.id)?;
+                        let mut bus = NodeSpec::returns(node_id);
+                        let mut loaded = false;
+                        for (index, insert) in track.live_inserts.iter().enumerate() {
+                            if !insert.enabled {
+                                continue;
                             }
-                            Err(err) => {
-                                eprintln!("Rusty skipped unavailable audio plug-in: {err}");
-                                self.live_plugin_errors.insert(track.id, err);
+                            match prepare_live_clap(insert, self.sample_rate) {
+                                Ok((effect, control, runtime)) => {
+                                    bus.latency_samples += daw_engine::live_plugin::LIVE_DELAY
+                                        + control.latency_samples() as usize;
+                                    Self::register_live_insert(
+                                        &mut self.live_plugin_runtimes,
+                                        &mut self.live_clap_controls,
+                                        track.id,
+                                        index,
+                                        control,
+                                        runtime,
+                                        true,
+                                    );
+                                    bus.effects.add_live(effect);
+                                    loaded = true;
+                                }
+                                Err(err) => {
+                                    eprintln!("Rusty skipped unavailable audio plug-in: {err}");
+                                    self.live_plugin_errors.insert(track.id, err);
+                                }
                             }
+                        }
+                        if loaded {
+                            builder.add_node(bus);
+                            routes.push((node_id, destination));
+                            live_buses.insert(track.id, node_id);
+                            audio_destination = node_id;
                         }
                     }
                     // Input monitoring: always present, gated by arm. The
@@ -1789,6 +1846,23 @@ impl Studio {
     /// Ask each running isolated worker for its opaque native state and store
     /// a validated, size-limited blob in the project. Failure keeps the last
     /// known-good state (or none) and never removes clips or devices.
+    fn register_live_insert(
+        runtimes: &mut HashMap<u64, Vec<LivePluginRuntime>>,
+        controls: &mut HashMap<(u64, usize), (LivePluginControl, usize)>,
+        track: u64,
+        index: usize,
+        control: LivePluginControl,
+        runtime: LivePluginRuntime,
+        keep_control: bool,
+    ) {
+        let list = runtimes.entry(track).or_default();
+        let slot = list.len();
+        list.push(runtime);
+        if keep_control {
+            controls.insert((track, index), (control, slot));
+        }
+    }
+
     fn capture_live_plugin_states(&mut self, track_filter: Option<u64>) {
         if self.driver.is_none() {
             return;
@@ -1799,62 +1873,59 @@ impl Studio {
             if track_filter.is_some_and(|id| id != track.id) {
                 continue;
             }
-            let Some(insert) = track.live_clap.as_mut() else {
-                continue;
-            };
-            if !insert.enabled {
-                continue;
-            }
-            let Some(control) = self.live_clap_controls.get(&track.id) else {
-                continue;
-            };
-            let Some(runtime) = self
-                .live_plugin_runtimes
-                .get(&track.id)
-                .and_then(|runtimes| runtimes.first())
-            else {
-                continue;
-            };
-            if runtime.bridge.is_finished() {
-                warnings.push(format!(
-                    "{}: kept previous plugin state (worker stopped)",
-                    track.name
-                ));
-                continue;
-            }
-            let format = if insert.bundle.extension().is_some_and(|ext| ext == "vst3") {
-                daw_core::plugin_state::FORMAT_VST3
-            } else {
-                daw_core::plugin_state::FORMAT_CLAP
-            };
-            match control.capture_state(Duration::from_millis(1_200)) {
-                Ok(bytes) if bytes.is_empty() => {
-                    // A plugin without opaque state is valid; keep the
-                    // persisted identity but do not claim a state blob.
-                    insert.class_id.clone_from(&runtime.class_id);
-                    insert.state = None;
+            let name = track.name.clone();
+            for (index, insert) in track.live_inserts.iter_mut().enumerate() {
+                if !insert.enabled {
+                    continue;
                 }
-                Ok(bytes) => {
-                    match daw_core::plugin_state::PluginStateBlob::from_bytes(
-                        format,
-                        runtime.class_id.clone(),
-                        rate,
-                        &bytes,
-                    ) {
-                        Ok(blob) => {
-                            insert.class_id.clone_from(&runtime.class_id);
-                            insert.state = Some(blob);
+                let Some((control, slot)) = self.live_clap_controls.get(&(track.id, index)) else {
+                    continue;
+                };
+                let Some(runtime) = self
+                    .live_plugin_runtimes
+                    .get(&track.id)
+                    .and_then(|runtimes| runtimes.get(*slot))
+                else {
+                    continue;
+                };
+                if runtime.bridge.is_finished() {
+                    warnings.push(format!(
+                        "{}: kept previous plugin state (worker stopped)",
+                        name
+                    ));
+                    continue;
+                }
+                let format = if insert.bundle.extension().is_some_and(|ext| ext == "vst3") {
+                    daw_core::plugin_state::FORMAT_VST3
+                } else {
+                    daw_core::plugin_state::FORMAT_CLAP
+                };
+                match control.capture_state(Duration::from_millis(1_200)) {
+                    Ok(bytes) if bytes.is_empty() => {
+                        // A plugin without opaque state is valid; keep the
+                        // persisted identity but do not claim a state blob.
+                        insert.class_id.clone_from(&runtime.class_id);
+                        insert.state = None;
+                    }
+                    Ok(bytes) => {
+                        match daw_core::plugin_state::PluginStateBlob::from_bytes(
+                            format,
+                            runtime.class_id.clone(),
+                            rate,
+                            &bytes,
+                        ) {
+                            Ok(blob) => {
+                                insert.class_id.clone_from(&runtime.class_id);
+                                insert.state = Some(blob);
+                            }
+                            Err(err) => warnings
+                                .push(format!("{}: saved without new plugin state ({err})", name)),
                         }
-                        Err(err) => warnings.push(format!(
-                            "{}: saved without new plugin state ({err})",
-                            track.name
-                        )),
+                    }
+                    Err(err) => {
+                        warnings.push(format!("{}: kept previous plugin state ({err})", name))
                     }
                 }
-                Err(err) => warnings.push(format!(
-                    "{}: kept previous plugin state ({err})",
-                    track.name
-                )),
             }
         }
         if !warnings.is_empty() {
