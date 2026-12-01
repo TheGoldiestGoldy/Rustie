@@ -330,7 +330,7 @@ impl Studio {
         let midi_track = track_id.is_some_and(|id| self.project.tracks.iter()
             .any(|track| track.id == id && track.kind == TrackKind::Midi));
         let saved = track_id.and_then(|id| self.project.tracks.iter()
-            .find(|track| track.id == id)).and_then(|track| track.live_clap.as_ref());
+            .find(|track| track.id == id)).and_then(|track| track.live_clap());
         let selected_class = self.plugin_classes.iter()
             .find(|class| Some(&class.id) == self.selected_class_id.as_ref());
         let class_fits = selected_class.is_some_and(|class| class.supports_track(midi_track));
@@ -390,7 +390,8 @@ impl Studio {
                 });
                 if let Some((bundle, class_id)) = choice
                     && let Some(track) = self.project.track_mut(id) {
-                        track.live_clap = Some(ClapLiveInsert {
+                        track.live_inserts.clear();
+                        track.live_inserts.push(ClapLiveInsert {
                             bundle, class_id, enabled: true, state: None,
                         });
                         self.live_plugin_errors.remove(&id);
@@ -407,7 +408,7 @@ impl Studio {
                 if saved.is_some_and(|insert| insert.enabled) {
                     self.capture_live_plugin_states(Some(id));
                 }
-                if let Some(insert) = self.project.track_mut(id).and_then(|t| t.live_clap.as_mut()) {
+                if let Some(insert) = self.project.track_mut(id).and_then(|t| t.live_clap_mut()) {
                     insert.enabled = !insert.enabled;
                     self.dirty = true;
                     self.restart_for_edit();
@@ -415,7 +416,7 @@ impl Studio {
             }
             (Some("remove"), Some(id)) => {
                 if let Some(track) = self.project.track_mut(id) {
-                    track.live_clap = None;
+                    track.live_inserts.clear();
                     self.live_plugin_errors.remove(&id);
                     self.dirty = true;
                     self.status = "Live plugin effect removed".into();

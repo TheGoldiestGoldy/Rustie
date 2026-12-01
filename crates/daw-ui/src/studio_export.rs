@@ -45,7 +45,7 @@ impl Studio {
             return;
         }
         if self.project.tracks.iter().any(|track| {
-            track.live_clap.as_ref().is_some_and(|insert| insert.enabled)
+            track.live_inserts.iter().any(|insert| insert.enabled)
         }) {
             self.error = Some("Arrangement export requires bypassing live plug-ins. Import printed audio first if the mix needs those parts.".into());
             return;
