@@ -25,8 +25,9 @@ fn atomic_save_project(path:&Path, bytes:&[u8])->Result<(),String> {
     result
 }
 
-/// How many autosaves each project keeps.
-const AUTOSAVE_KEEP: usize = 5;
+/// How many autosaves each project keeps unless Settings > GENERAL says
+/// otherwise.
+const AUTOSAVE_KEEP_DEFAULT: usize = 5;
 
 /// A save running on a background thread.
 struct SaveJob {
@@ -94,7 +95,7 @@ fn rotate_autosaves(dir: &Path, keep: usize) {
 
 /// Write a fresh timestamped autosave into `dir` and rotate. Runs on the
 /// autosave thread.
-fn write_autosave(dir: &Path, bytes: &[u8], now: u64) -> Result<PathBuf, String> {
+fn write_autosave(dir: &Path, bytes: &[u8], now: u64, keep: usize) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let mut path = dir.join(format!("autosave-{now}.slate.json"));
     let mut bump = now;
@@ -103,7 +104,7 @@ fn write_autosave(dir: &Path, bytes: &[u8], now: u64) -> Result<PathBuf, String>
         path = dir.join(format!("autosave-{bump}.slate.json"));
     }
     atomic_save_project(&path, bytes)?;
-    rotate_autosaves(dir, AUTOSAVE_KEEP);
+    rotate_autosaves(dir, keep);
     Ok(path)
 }
 
@@ -203,13 +204,14 @@ impl Studio {
         }
         let snapshot=self.history.snapshot(&mut self.project);
         let dir=self.autosave_dir();
+        let keep=self.settings.autosave_keep;
         let (tx,rx)=autosave_mpsc::channel();
         self.autosave_job=Some(rx);
         self.last_autosave=Instant::now();
         std::thread::spawn(move||{
             // Compact JSON: autosaves are for recovery, not for reading.
             let result=snapshot.to_json(false)
-                .and_then(|data|write_autosave(&dir,&data,unix_now()));
+                .and_then(|data|write_autosave(&dir,&data,unix_now(),keep));
             let _=tx.send(result);
         });
         self.autosaved_revision=self.history.revision();

@@ -14,26 +14,79 @@ struct PluginWindows {
     /// The former bottom-panel plug-in section: bundle, classes, offline
     /// render and the track's live insert.
     tools: bool,
-    /// Plug-in folders and what the last scan found.
-    report: bool,
     /// Track waiting for a background class inspection to finish.
     pending_insert: Option<u64>,
     /// Track that needs the user to choose one of several fitting classes.
     class_choice: Option<u64>,
 }
 
-fn plugin_scan_roots() -> Vec<PathBuf> {
+/// One folder the plug-in scan searches, with the bundle extensions it
+/// looks for there.
+#[derive(Clone, Debug, PartialEq)]
+struct PluginScanRoot {
+    path: PathBuf,
+    extensions: &'static [&'static str],
+    /// Added by the user in Settings > PLUG-INS.
+    user: bool,
+}
+
+/// Every bundle extension: user folders may hold any format.
+const PLUGIN_EXTENSIONS: [&str; 4] = ["clap", "vst3", "lv2", "so"];
+
+/// The folders every plug-in scan searches: the standard CLAP/VST3/LV2/VST
+/// folders, CLAP_PATH, then the user's own folders. The single list used by
+/// the boot scan, Rescan and the scan report.
+fn plugin_scan_roots(user_folders: &[PathBuf]) -> Vec<PluginScanRoot> {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    plugin_scan_roots_from(&home, std::env::var_os("CLAP_PATH"), user_folders)
+}
+
+fn plugin_scan_roots_from(
+    home: &Path,
+    clap_path: Option<std::ffi::OsString>,
+    user_folders: &[PathBuf],
+) -> Vec<PluginScanRoot> {
     let mut roots = Vec::new();
-    for format_dir in ["clap", "vst3", "lv2", "vst"] {
-        roots.push(home.join(format!(".{format_dir}")));
-        roots.push(Path::new("/usr/lib").join(format_dir));
-        roots.push(Path::new("/usr/local/lib").join(format_dir));
+    for (format_dir, extensions) in [
+        ("clap", &["clap"][..]),
+        ("vst3", &["vst3"][..]),
+        ("lv2", &["lv2"][..]),
+        ("vst", &["so"][..]),
+    ] {
+        for path in [
+            home.join(format!(".{format_dir}")),
+            Path::new("/usr/lib").join(format_dir),
+            Path::new("/usr/local/lib").join(format_dir),
+        ] {
+            roots.push(PluginScanRoot { path, extensions, user: false });
+        }
     }
-    if let Some(paths) = std::env::var_os("CLAP_PATH") {
-        roots.extend(std::env::split_paths(&paths).filter(|p| !p.as_os_str().is_empty()));
+    if let Some(paths) = clap_path {
+        roots.extend(
+            std::env::split_paths(&paths)
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|path| PluginScanRoot { path, extensions: &["clap"], user: false }),
+        );
+    }
+    for folder in user_folders {
+        if !roots.iter().any(|root| root.path == *folder) {
+            roots.push(PluginScanRoot { path: folder.clone(), extensions: &PLUGIN_EXTENSIONS, user: true });
+        }
     }
     roots
+}
+
+/// Bundles found in `roots`, sorted and without duplicates.
+fn scan_plugin_roots(roots: &[PluginScanRoot]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for root in roots {
+        for extension in root.extensions {
+            discover_plugin_bundles(&root.path, extension, &mut found);
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
 }
 
 fn plugin_format(path: &Path) -> Option<&'static str> {
@@ -87,10 +140,10 @@ impl Studio {
             ui.separator();
             if ui
                 .button("Plug-in folders and scan report…")
-                .help("SCAN REPORT", "Where Rusty looks for plug-ins and what it found.")
+                .help("SCAN REPORT", "Opens Settings > PLUG-INS: where Rusty looks for plug-ins, your own folders, and what it found.")
                 .clicked()
             {
-                self.plugin_windows.report = true;
+                self.open_settings(SettingsSection::Plugins);
                 ui.close();
             }
             // Room for maturity 3: plug-in windows, manager, recently used.
@@ -331,41 +384,6 @@ impl Studio {
             if !open {
                 self.plugin_windows.class_choice = None;
             }
-        }
-        if self.plugin_windows.report {
-            let mut open = true;
-            egui::Window::new("Plug-in folders")
-                .id(egui::Id::new("plugin_report_window"))
-                .default_width(460.0)
-                .open(&mut open)
-                .show(ctx, |ui| {
-                    let mut counts = BTreeMap::<&str, usize>::new();
-                    for path in &self.plugin_paths {
-                        *counts.entry(plugin_format(path).unwrap_or("other")).or_default() += 1;
-                    }
-                    ui.label(format!(
-                        "Found {} plug-ins: {}",
-                        self.plugin_paths.len(),
-                        counts
-                            .iter()
-                            .map(|(format, count)| format!("{count} {format}"))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ));
-                    ui.weak("LV2 bundles are listed but cannot be loaded yet.");
-                    ui.separator();
-                    ui.label(egui::RichText::new("FOLDERS SEARCHED").size(10.0).color(STUDIO_DIM));
-                    for root in plugin_scan_roots() {
-                        let exists = root.is_dir();
-                        ui.label(egui::RichText::new(root.display().to_string()).color(
-                            if exists { STUDIO_TEXT } else { STUDIO_DIM },
-                        ));
-                    }
-                    if ui.button("Rescan").clicked() {
-                        self.refresh_library();
-                    }
-                });
-            self.plugin_windows.report &= open;
         }
     }
 }
