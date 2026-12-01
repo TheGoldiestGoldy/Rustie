@@ -54,6 +54,13 @@ enum View {
     Session,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PluginGraphMode {
+    Disabled,
+    Realtime,
+    Offline,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Detail {
     Clip,
@@ -1149,13 +1156,27 @@ impl Studio {
     }
 
     fn compiled_graph(&mut self) -> Result<daw_engine::AudioGraph, String> {
-        self.compiled_graph_with_live(true)
+        self.compiled_graph_with_plugins(PluginGraphMode::Realtime)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn compiled_graph_with_live(
         &mut self,
         enable_live: bool,
     ) -> Result<daw_engine::AudioGraph, String> {
+        self.compiled_graph_with_plugins(if enable_live {
+            PluginGraphMode::Realtime
+        } else {
+            PluginGraphMode::Disabled
+        })
+    }
+
+    fn compiled_graph_with_plugins(
+        &mut self,
+        plugin_mode: PluginGraphMode,
+    ) -> Result<daw_engine::AudioGraph, String> {
+        let enable_live = plugin_mode == PluginGraphMode::Realtime;
+        let enable_plugins = plugin_mode != PluginGraphMode::Disabled;
         self.graph_compiles += 1;
         // Pasted or hand-built inserts may lack a unique id; live parameters
         // are addressed by it.
@@ -1163,12 +1184,14 @@ impl Studio {
         if enable_live {
             self.prune_effect_params();
         }
-        if enable_live {
+        if enable_plugins {
             // Graph rebuild replaces every worker; old control handles would
             // address dead children and must not be reused for state capture.
             self.live_plugin_errors.clear();
             self.live_plugin_runtimes.clear();
             self.live_clap_controls.clear();
+        }
+        if enable_live {
             self.soundfont_handles.clear();
         }
         let session = self.view == View::Session;
@@ -1240,13 +1263,18 @@ impl Studio {
                 &group.effects,
                 self.sample_rate,
             );
-            if enable_live {
+            if enable_plugins {
                 let mut latency = 0;
                 for (index, insert) in group.live_inserts.iter().enumerate() {
                     if !insert.enabled {
                         continue;
                     }
-                    match prepare_live_clap(insert, self.sample_rate) {
+                    let prepared = if plugin_mode == PluginGraphMode::Offline {
+                        prepare_offline_plugin(insert, self.sample_rate, false)
+                    } else {
+                        prepare_live_clap(insert, self.sample_rate)
+                    };
+                    match prepared {
                         Ok((effect, control, runtime)) => {
                             latency += daw_engine::live_plugin::LIVE_DELAY
                                 + control.latency_samples() as usize;
@@ -1262,6 +1290,12 @@ impl Studio {
                             bus.effects.add_live(effect);
                         }
                         Err(err) => {
+                            if plugin_mode == PluginGraphMode::Offline {
+                                return Err(format!(
+                                    "Offline export could not load plug-in on '{}': {err}",
+                                    group.name
+                                ));
+                            }
                             eprintln!("Rusty skipped unavailable group plug-in: {err}");
                             self.live_plugin_errors.insert(group.id, err);
                         }
@@ -1329,11 +1363,16 @@ impl Studio {
                             self.sample_rate,
                         );
                         let mut uses_live_instrument = false;
-                        if enable_live
+                        if enable_plugins
                             && let Some(insert) = track.live_clap()
                             && insert.enabled
                         {
-                            match prepare_live_instrument(insert, self.sample_rate) {
+                            let prepared = if plugin_mode == PluginGraphMode::Offline {
+                                prepare_offline_plugin(insert, self.sample_rate, true)
+                            } else {
+                                prepare_live_instrument(insert, self.sample_rate)
+                            };
+                            match prepared {
                                 Ok((instrument, control, runtime)) => {
                                     // The external plugin is the sound source: no doubled sine.
                                     spec.source = Source::Silence;
@@ -1355,18 +1394,29 @@ impl Studio {
                                     spec.effects.add_live(instrument);
                                 }
                                 Err(err) => {
+                                    if plugin_mode == PluginGraphMode::Offline {
+                                        return Err(format!(
+                                            "Offline export could not load instrument on '{}': {err}",
+                                            track.name
+                                        ));
+                                    }
                                     eprintln!("Rusty skipped unavailable instrument: {err}");
                                     self.live_plugin_errors.insert(track.id, err);
                                 }
                             }
                         }
                         // Plug-in effects after the instrument, in order.
-                        if enable_live {
+                        if enable_plugins {
                             for (index, insert) in track.live_inserts.iter().enumerate().skip(1) {
                                 if !insert.enabled {
                                     continue;
                                 }
-                                match prepare_live_clap(insert, self.sample_rate) {
+                                let prepared = if plugin_mode == PluginGraphMode::Offline {
+                                    prepare_offline_plugin(insert, self.sample_rate, false)
+                                } else {
+                                    prepare_live_clap(insert, self.sample_rate)
+                                };
+                                match prepared {
                                     Ok((effect, control, runtime)) => {
                                         spec.latency_samples += daw_engine::live_plugin::LIVE_DELAY
                                             + control.latency_samples() as usize;
@@ -1382,6 +1432,12 @@ impl Studio {
                                         spec.effects.add_live(effect);
                                     }
                                     Err(err) => {
+                                        if plugin_mode == PluginGraphMode::Offline {
+                                            return Err(format!(
+                                                "Offline export could not load plug-in on '{}': {err}",
+                                                track.name
+                                            ));
+                                        }
                                         eprintln!(
                                             "Rusty skipped unavailable plug-in effect: {err}"
                                         );
@@ -1436,7 +1492,7 @@ impl Studio {
                     // One isolated CLAP worker per audio TRACK, not per clip.
                     // Existing individual clip DSP/gain feeds the shared bus.
                     let mut audio_destination = destination;
-                    if enable_live && track.live_inserts.iter().any(|insert| insert.enabled) {
+                    if enable_plugins && track.live_inserts.iter().any(|insert| insert.enabled) {
                         let node_id = Self::live_audio_bus_node(track.id)?;
                         let mut bus = NodeSpec::returns(node_id);
                         let mut loaded = false;
@@ -1444,7 +1500,12 @@ impl Studio {
                             if !insert.enabled {
                                 continue;
                             }
-                            match prepare_live_clap(insert, self.sample_rate) {
+                            let prepared = if plugin_mode == PluginGraphMode::Offline {
+                                prepare_offline_plugin(insert, self.sample_rate, false)
+                            } else {
+                                prepare_live_clap(insert, self.sample_rate)
+                            };
+                            match prepared {
                                 Ok((effect, control, runtime)) => {
                                     bus.latency_samples += daw_engine::live_plugin::LIVE_DELAY
                                         + control.latency_samples() as usize;
@@ -1461,6 +1522,12 @@ impl Studio {
                                     loaded = true;
                                 }
                                 Err(err) => {
+                                    if plugin_mode == PluginGraphMode::Offline {
+                                        return Err(format!(
+                                            "Offline export could not load plug-in on '{}': {err}",
+                                            track.name
+                                        ));
+                                    }
                                     eprintln!("Rusty skipped unavailable audio plug-in: {err}");
                                     self.live_plugin_errors.insert(track.id, err);
                                 }

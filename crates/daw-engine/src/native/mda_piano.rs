@@ -26,8 +26,10 @@ static PIANO_BYTES: &[u8] = include_bytes!("../../assets/mda/piano.i16");
 
 pub(super) fn decode_table(bytes: &[u8]) -> Box<[i16]> {
     bytes
-        .chunks_exact(2)
-        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| i16::from_le_bytes(*pair))
         .collect()
 }
 

@@ -144,9 +144,9 @@ Development is funded by people who choose to support it. Donations pay for deve
 
 Rusty is a **development preview**. Here is what it can't do yet, so nobody is surprised:
 
-- **Mid-size sessions.** Up to 128 tracks and 4,096 Arrangement clips (48 in the Session view). The engine renders blocks across real-time workers when scheduling permits, falling back to one core otherwise. Session playback and recording edits can still restart playback.
-- **Plug-in support is partial.** Live CLAP/VST3 instruments and effects, including multiple inserts on audio tracks and groups, are implemented for limited tested combinations. Native editor windows, parameter control and automation remain unfinished.
-- **Export shares the playback engine.** Arrangement automation is included; enabled live plug-in inserts still block WAV export.
+- **Mid-size sessions.** Up to 128 tracks, 4,096 Arrangement clips and 8,192 Session clips (1,024 scenes). The engine renders blocks across real-time workers when scheduling permits, falling back to one core otherwise. Real hardware qualification is pending.
+- **Plug-in support is partial.** Live CLAP/VST3 instruments and effects, including multiple inserts on audio tracks and groups, are implemented for limited tested combinations. Native editor windows and third-party parameter automation remain unfinished.
+- **Export compatibility is still narrow.** WAV export follows the Arrangement graph, automation and enabled CLAP/VST3 inserts with fresh isolated instances, summed latency compensation and finite reported tails. Named LSP/Surge fixtures passed headless PCM tests on the pre-integration branch; the combined revision still needs qualification.
 - Linux only for now. Beta 1 is waiting on hardware listening tests. ([status](docs/PROJECT_STATUS.md) · [known limitations](docs/KNOWN_LIMITATIONS.md))
 
 <br>
