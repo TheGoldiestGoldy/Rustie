@@ -56,11 +56,13 @@ mod studio_stress_tests {
                     &kits[index % kits.len()],
                 ))),
                 1 => {
-                    let mut sampler = daw_core::SamplerState::default();
-                    sampler.sample = Some(SampleRef::Factory {
-                        kit: kits[0].name.to_string(),
-                        voice: "Conga".to_string(),
-                    });
+                    let sampler = daw_core::SamplerState {
+                        sample: Some(SampleRef::Factory {
+                            kit: kits[0].name.to_string(),
+                            voice: "Conga".to_string(),
+                        }),
+                        ..Default::default()
+                    };
                     Some(BuiltinInstrument::sampler(sampler))
                 }
                 2 => {
@@ -135,7 +137,12 @@ mod studio_stress_tests {
     }
 
     fn stress_studio(tag: &str) -> (Studio, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("rusty-stress-{tag}-{}", std::process::id()));
+        // RUSTIE_STRESS_OUT keeps the benchmark's project and WAV there, for
+        // opening the stress project in the real app.
+        let dir = match std::env::var_os("RUSTIE_STRESS_OUT") {
+            Some(out) if tag == "bench" => std::path::PathBuf::from(out),
+            _ => std::env::temp_dir().join(format!("rusty-stress-{tag}-{}", std::process::id())),
+        };
         std::fs::create_dir_all(&dir).unwrap();
         let wav = dir.join("loop.wav");
         write_loop_wav(&wav);
@@ -299,6 +306,8 @@ mod studio_stress_tests {
                 ms(median(times))
             );
         }
-        let _ = std::fs::remove_dir_all(dir);
+        if std::env::var_os("RUSTIE_STRESS_OUT").is_none() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }

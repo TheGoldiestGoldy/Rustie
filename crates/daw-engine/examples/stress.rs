@@ -394,7 +394,7 @@ fn profile(seconds: u64, assets: &Assets) {
             *ns as f64 * 100.0 / audio_ns / f64::from(*count)
         );
     }
-    rows.sort_by(|a, b| b.1.cmp(&a.1));
+    rows.sort_by_key(|row| std::cmp::Reverse(row.1));
     println!("| Heaviest nodes | Kind | % of one core |");
     println!("| --- | --- | --- |");
     for (id, ns) in rows.iter().take(10) {

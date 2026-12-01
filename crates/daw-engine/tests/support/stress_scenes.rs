@@ -390,7 +390,7 @@ fn melodic_events(events: &mut Vec<TimedCommand>, track: u32) {
                 let degree = (lcg(&mut seed).abs() * 7.0) as usize;
                 let at = step * SIXTEENTH * 2;
                 note(events, id, at, SIXTEENTH, pitch(60, degree), 96);
-                if slot % 2 == 0 {
+                if slot.is_multiple_of(2) {
                     note(events, id, at, SIXTEENTH, pitch(60, degree + 2), 80);
                 }
             }
