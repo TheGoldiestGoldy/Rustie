@@ -1332,7 +1332,7 @@ impl GraphBuilder {
         for (index, key) in keys.iter().enumerate() {
             if key.connected != 0 {
                 key_block_index[index] = key_blocks.len() / MAX_BLOCK;
-                key_blocks.extend(std::iter::repeat_n(key.clone(), MAX_BLOCK));
+                key_blocks.extend(std::iter::repeat_n(*key, MAX_BLOCK));
             }
         }
         Ok(AudioGraph {
