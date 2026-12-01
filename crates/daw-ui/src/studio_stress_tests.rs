@@ -191,6 +191,52 @@ mod studio_stress_tests {
         );
     }
 
+    /// Shapes and the clip widgets of one full app frame.
+    fn frame_shapes(studio: &mut Studio, view: View, detail: Detail) -> usize {
+        let ctx = eg_test_context();
+        let mut frame = eframe::Frame::_new_kittest();
+        studio.view = view;
+        studio.detail = detail;
+        let mut shapes = 0;
+        for _ in 0..3 {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 1000.0))),
+                    ..Default::default()
+                },
+                |ctx| eframe::App::update(studio, ctx, &mut frame),
+            );
+            shapes = output.shapes.len();
+        }
+        shapes
+    }
+
+    /// Off-screen clips and mixer strips are not laid out: a frame of the
+    /// 128-track, 4,000-clip project paints about what a 16-track one does
+    /// (each used to cost 29 ms and 36 ms a frame in release).
+    #[test]
+    fn off_screen_clips_and_strips_cost_nothing_per_frame() {
+        let (mut big, dir) = stress_studio("frame");
+        let (mut small, _) = stress_studio("frame");
+        small.project.tracks.truncate(16);
+        for track in &mut small.project.tracks {
+            track.clips.truncate(4);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+        for (view, detail, name) in [
+            (View::Arrangement, Detail::Clip, "Arrangement"),
+            (View::Arrangement, Detail::Mixer, "Mixer"),
+        ] {
+            let small_shapes = frame_shapes(&mut small, view, detail);
+            let big_shapes = frame_shapes(&mut big, view, detail);
+            println!("{name}: {small_shapes} shapes for 16 tracks, {big_shapes} for 128");
+            assert!(
+                big_shapes < small_shapes * 2,
+                "{name}: {big_shapes} shapes for 128 tracks vs {small_shapes} for 16"
+            );
+        }
+    }
+
     #[test]
     #[ignore = "benchmark: prints UI-thread timings for the stress project"]
     fn studio_stress_benchmark() {

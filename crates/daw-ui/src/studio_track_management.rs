@@ -312,7 +312,17 @@ impl Studio {
             .show(ui, |ui| {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 7.0;
+                    // Strips share one size. Off-screen strips keep their
+                    // place without being laid out, so 128 tracks cost what
+                    // the visible handful costs.
+                    let mut strip_size: Option<Vec2> = None;
                     for (index, track) in self.project.tracks.iter_mut().enumerate() {
+                        if let Some(size) = strip_size
+                            && !ui.is_rect_visible(Rect::from_min_size(ui.cursor().min, size))
+                        {
+                            ui.allocate_exact_size(size, Sense::hover());
+                            continue;
+                        }
                         let is_group = track.kind == TrackKind::Group;
                         let kind = track.kind;
                         let id = track.id;
@@ -412,6 +422,7 @@ impl Studio {
                                         .help("ROUTING", "Where this channel's audio goes.");
                                 });
                             }).response.rect;
+                        strip_size.get_or_insert(strip.size());
                         if let Some(item) = library_drop_on(ui, strip, Some(kind)) {
                             strip_drop = Some((id, item));
                         }

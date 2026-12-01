@@ -829,6 +829,24 @@ impl Studio {
                         Pos2::new(canvas.left(), row_y),
                         Vec2::new(canvas.width(), row_h),
                     );
+                    // A row scrolled out of view gets no widgets or paint,
+                    // only its span and clip rectangles for band selection.
+                    let row_seen = Rect::from_min_size(row_rect.min, Vec2::new(
+                        canvas.width(), row_h + automation_lanes_height(track)));
+                    if !ui.is_rect_visible(row_seen) && !ui.ctx().is_being_dragged(
+                        egui::Id::new(("arrangement_track_head", track.id)))
+                    {
+                        row_spans.push((track.id, row_y, row_seen.bottom()));
+                        for clip in &track.clips {
+                            let start = clip.start.ticks() as f32 / PPQ as f32;
+                            let duration = clip.duration.ticks() as f32 / PPQ as f32;
+                            let x = canvas.left() + TRACK_HEADER_W + start * self.zoom;
+                            clip_rects.push((track.id, clip.id, Rect::from_min_size(
+                                Pos2::new(x, row_y + 6.0),
+                                Vec2::new((duration * self.zoom).max(14.0), row_h - 12.0))));
+                        }
+                        continue;
+                    }
                     // Pure black lanes; beats are dots, not lines.
                     painter.rect_filled(row_rect, 0.0, EG_VOID);
                     let lane_dots = Rect::from_min_max(
@@ -1116,6 +1134,16 @@ impl Studio {
                             Pos2::new(x, row_y + 6.0),
                             Vec2::new(shown_width, row_h - 12.0));
                         clip_rects.push((track.id, clip.id, clip_rect));
+                        // Off-screen clips are neither painted nor given
+                        // widgets: 4,000 clips cost what the visible ones cost.
+                        // A selected or dragged clip keeps its widget so a
+                        // drag that leaves the view still ends normally.
+                        if !is_selected
+                            && !ui.is_rect_visible(clip_rect)
+                            && !ui.ctx().is_being_dragged(egui::Id::new(("slate-clip", clip.id)))
+                        {
+                            continue;
+                        }
                         // Content is anchored to the timeline: a move drags it
                         // along, an edge drag only changes the visible window.
                         let content_x = if trim_preview.is_some() { start_x }
