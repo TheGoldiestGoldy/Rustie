@@ -319,6 +319,9 @@ pub struct Controller {
     retired_sequencers: Consumer<Box<ArrangementSequencer>>,
     live_midi: LiveMidiSender,
     telemetry: Arc<EngineTelemetry>,
+    /// `(id, state key)` of the last graph sent, so the next live swap
+    /// knows which nodes keep their state (see `AudioGraph::set_previous`).
+    last_nodes: Vec<(u32, u64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -404,11 +407,13 @@ impl Controller {
     /// audio, so playback restarts reuse the open stream through this path.
     pub fn replace_graph(&mut self, graph: AudioGraph) -> Result<(), Box<AudioGraph>> {
         self.collect_retired();
+        let keys = graph.node_keys();
         self.graphs
             .push(Box::new(graph))
             .map_err(|error| match error {
                 rtrb::PushError::Full(graph) => graph,
             })?;
+        self.last_nodes = keys;
         self.epoch += 1;
         Ok(())
     }
@@ -428,6 +433,8 @@ impl Controller {
     ) -> Result<(), Box<AudioGraph>> {
         self.collect_retired();
         graph.live_swap = Some(revision);
+        graph.set_previous(&self.last_nodes);
+        let keys = graph.node_keys();
         self.graphs
             .push(Box::new(graph))
             .map_err(|error| match error {
@@ -435,7 +442,9 @@ impl Controller {
                     graph.live_swap = None;
                     graph
                 }
-            })
+            })?;
+        self.last_nodes = keys;
+        Ok(())
     }
 
     /// Replace the playing graph's arrangement sequencer after an edit that
@@ -548,6 +557,9 @@ pub struct RenderEngine {
     chase_pending: bool,
     /// The loop just wrapped: release the sequencer's notes, then chase.
     wrap_pending: bool,
+    /// A live swap was adopted: the next chase hands notes over from the
+    /// fading graph's sequencer instead of striking inherited voices again.
+    handover_pending: bool,
     /// Crossfade length for audio clips at the loop wrap.
     loop_seam_frames: u64,
     /// Frames until the next scope sample (see [`ScopeRing::DECIMATION`]).
@@ -574,7 +586,9 @@ pub fn create_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
     let _ = live_clock_ns();
     let live_clock = LiveClock::new(graph.sample_rate());
     let telemetry = Arc::new(EngineTelemetry::default());
+    let last_nodes = graph.node_keys();
     let controller = Controller {
+        last_nodes,
         live_midi: LiveMidiSender::new(live_midi_queue, Arc::clone(&telemetry)),
         queue,
         sessions: session_queue,
@@ -612,6 +626,7 @@ pub fn create_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
         pool: None,
         chase_pending: true,
         wrap_pending: false,
+        handover_pending: false,
         loop_seam_frames,
         loop_range: None,
         timeline_frame: 0,
@@ -649,8 +664,13 @@ impl RenderEngine {
             self.keep_newest_sequencer(&mut next);
             next.set_loop_seam(self.loop_range, self.loop_seam_frames);
             if let Some(revision) = next.live_swap.take() {
-                let old = std::mem::replace(&mut self.graph, next);
+                let mut old = std::mem::replace(&mut self.graph, next);
+                // Unchanged nodes keep their voices, tails and cursors.
+                self.graph.adopt_state_from(&mut old);
+                self.graph
+                    .set_loop_seam(self.loop_range, self.loop_seam_frames);
                 self.fading = Some(old);
+                self.handover_pending = true;
                 self.fade_left = LIVE_SWAP_FADE_FRAMES;
                 self.drop_arrangement_pending();
                 self.gain_ramps.fill(None);
@@ -755,12 +775,14 @@ impl RenderEngine {
     fn crossfade(
         &mut self,
         sample: StereoFrame,
-        render_old: impl FnOnce(&mut AudioGraph) -> StereoFrame,
+        render_old: impl FnOnce(&mut AudioGraph, &AudioGraph) -> StereoFrame,
     ) -> StereoFrame {
         let Some(old) = self.fading.as_mut() else {
             return sample;
         };
-        let previous = render_old(old);
+        // The new graph rendered this frame first; sources it took over
+        // lend their frames to the old one.
+        let previous = render_old(old, &self.graph);
         let t = self.fade_left as f32 / LIVE_SWAP_FADE_FRAMES as f32;
         self.fade_left -= 1;
         if self.fade_left == 0
@@ -770,9 +792,10 @@ impl RenderEngine {
             // Unreachable: adoption reserved this slot.
             std::mem::forget(old);
         }
+        // Written so a signal equal in both graphs passes bit-exactly.
         StereoFrame {
-            left: sample.left * (1.0 - t) + previous.left * t,
-            right: sample.right * (1.0 - t) + previous.right * t,
+            left: previous.left + (sample.left - previous.left) * (1.0 - t),
+            right: previous.right + (sample.right - previous.right) * (1.0 - t),
         }
     }
 
@@ -1057,7 +1080,9 @@ impl RenderEngine {
         let sample = if self.playing {
             let frame = self.project_frame;
             let result = self.graph.render_frame(frame);
-            let result = self.crossfade(result, |old| old.render_frame(frame));
+            let result = self.crossfade(result, |old, new| {
+                old.render_frame_lent(frame, true, new.source_frames())
+            });
             self.project_frame = self.project_frame.saturating_add(1);
             self.timeline_frame = self.timeline_frame.saturating_add(1);
             if let Some((start, end)) = self.loop_range
@@ -1071,12 +1096,14 @@ impl RenderEngine {
         } else if self.monitoring {
             let frame = self.project_frame;
             let result = self.graph.render_midi_frame(frame);
-            self.crossfade(result, |old| old.render_midi_frame(frame))
+            self.crossfade(result, |old, new| {
+                old.render_frame_lent(frame, false, new.source_frames())
+            })
         } else {
             // Stopped mid-fade: nothing to blend, finish the fade.
             if self.fading.is_some() {
                 self.fade_left = 1;
-                let _ = self.crossfade(StereoFrame::ZERO, |_| StereoFrame::ZERO);
+                let _ = self.crossfade(StereoFrame::ZERO, |_, _| StereoFrame::ZERO);
             }
             StereoFrame::ZERO
         };
@@ -1166,10 +1193,35 @@ impl RenderEngine {
             sequencer.release_all(|command| self.apply_command(command));
             self.wrap_pending = false;
             self.chase_pending = true;
+            self.handover_pending = false;
         }
         if self.chase_pending {
             self.chase_pending = false;
-            sequencer.chase(self.project_frame, |command| self.apply_command(command));
+            let previous = if std::mem::take(&mut self.handover_pending) {
+                self.fading.as_mut().and_then(|old| old.take_sequencer())
+            } else {
+                None
+            };
+            if let Some(mut previous) = previous {
+                // Voices that moved into this graph keep sounding: strike
+                // only what they do not already hold.
+                sequencer.hand_over(self.project_frame, &mut previous, |command, shared| {
+                    let held = match command {
+                        EngineCommand::NoteOn { node, .. } => {
+                            shared && self.graph.source_inherited(node)
+                        }
+                        _ => false,
+                    };
+                    if !held {
+                        self.apply_command(command);
+                    }
+                });
+                if let Some(old) = self.fading.as_mut() {
+                    old.put_sequencer(previous);
+                }
+            } else {
+                sequencer.chase(self.project_frame, |command| self.apply_command(command));
+            }
         }
         sequencer.dispatch_until(self.project_frame, |command| self.apply_command(command));
         self.graph.put_sequencer(sequencer);

@@ -349,6 +349,81 @@ fn built_in_eq_and_reverb_process_in_audio_callback_without_allocations() {
 }
 
 #[test]
+fn live_effect_parameter_sweeps_render_without_allocations() {
+    use daw_core::model::{BuiltinEffect, BuiltinEffectKind};
+    use daw_core::{EFFECT_PARAM_COUNT, SidechainConfig};
+    use daw_engine::EffectParams;
+    use daw_engine::effects::EffectRack;
+    use std::sync::Arc;
+
+    let mut comp = BuiltinEffect::new(BuiltinEffectKind::Compressor);
+    comp.sidechain = Some(SidechainConfig::new(3));
+    let chain = [
+        BuiltinEffect::new(BuiltinEffectKind::Eq3),
+        BuiltinEffect::new(BuiltinEffectKind::Eq8),
+        comp,
+        BuiltinEffect::new(BuiltinEffectKind::VocalReverb),
+    ];
+    let params: Vec<Arc<EffectParams>> = chain
+        .iter()
+        .map(|effect| Arc::new(EffectParams::from_effect(effect)))
+        .collect();
+    let mut builder = GraphBuilder::new(48_000);
+    let mut audio = NodeSpec::audio(
+        1,
+        Source::Tone {
+            frequency_hz: 220.0,
+            phase: 0.0,
+        },
+    );
+    audio.effects = EffectRack::prepare_shared(&chain, 48_000, |slot, _| Arc::clone(&params[slot]));
+    let key = NodeSpec::audio(
+        3,
+        Source::Tone {
+            frequency_hz: 55.0,
+            phase: 0.0,
+        },
+    );
+    builder
+        .add_node(audio)
+        .add_node(key)
+        .add_node(NodeSpec::master(2));
+    builder
+        .route(1, 2, 1.0)
+        .route(3, 2, 0.1)
+        .sidechain_slot(3, 1, 2);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut output = [0.0_f32; 256];
+    assert_no_alloc(|| {
+        for block in 0..400 {
+            // Every knob of every unit moves while the song plays.
+            let t = block as f32 / 400.0;
+            for bank in &params {
+                for index in 0..EFFECT_PARAM_COUNT {
+                    let value = match index {
+                        0..=7 => -24.0 + 48.0 * t,
+                        8 | 10 => t,
+                        9 => 0.2 + 7.8 * t,
+                        11 => -60.0 * t,
+                        12 => 1.0 + 19.0 * t,
+                        13 => 0.1 + 100.0 * t,
+                        14 => 5.0 + 500.0 * t,
+                        15 => 24.0 * t,
+                        16 => -24.0 + 48.0 * t,
+                        17 => 500.0 * t,
+                        _ => (block % 2) as f32,
+                    };
+                    bank.set(index, value);
+                }
+            }
+            engine.process_interleaved(&mut output, 2);
+            assert!(output.iter().all(|sample| sample.is_finite()));
+        }
+    });
+}
+
+#[test]
 fn lnf1_render_and_atomic_parameter_snapshot_are_allocation_free() {
     let handle = Lnf1ParamStore::new(Lnf1Params::default());
     let mut piano = Lnf1Instrument::with_param_store(48_000, handle.clone());
