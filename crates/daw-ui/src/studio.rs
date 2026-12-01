@@ -2900,6 +2900,7 @@ include!("studio_track_node_tests.rs");
 include!("studio_input_picker.rs");
 include!("studio_plugins_menu.rs");
 include!("studio_channel.rs");
+include!("studio_stress_tests.rs");
 include!("studio_channel_clipboard.rs");
 include!("studio_settings.rs");
 
