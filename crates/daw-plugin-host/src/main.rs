@@ -325,7 +325,9 @@ fn main() -> ExitCode {
     match status {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("Plugin worker error: {err}");
+            // Errors can contain plug-in paths; keep them out of the log.
+            let _ = err;
+            eprintln!("Plugin worker error: the plug-in could not be processed (details withheld)");
             ExitCode::FAILURE
         }
     }
