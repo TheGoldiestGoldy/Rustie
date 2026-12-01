@@ -38,7 +38,7 @@ pub const MIXER_VOLUME: u16 = 0;
 pub const MIXER_PAN: u16 = 1;
 
 /// Cells in an effect's parameter bank. Indices 0..8 are the EQ band gains.
-pub const EFFECT_PARAM_COUNT: usize = 20;
+pub const EFFECT_PARAM_COUNT: usize = 42;
 
 /// Fixed slots of a built-in effect's parameters (shared by every kind; a
 /// kind uses the slots [`effect_params`] lists for it).
@@ -59,6 +59,39 @@ pub enum EffectParam {
     KeyHpf = 17,
     /// 1.0 monitors the filtered key.
     KeyListen = 18,
+    /// DELAY: index into `DelaySync::ALL`.
+    DelaySync = 19,
+    DelayMs = 20,
+    Feedback = 21,
+    /// 1.0 bounces echoes between the channels.
+    PingPong = 22,
+    DelayHp = 23,
+    DelayLp = 24,
+    /// FILTER: index into `FilterMode::ALL`.
+    FilterMode = 25,
+    /// 1.0 is 24 dB/oct.
+    Slope24 = 26,
+    Cutoff = 27,
+    Resonance = 28,
+    FilterDrive = 29,
+    /// Index into `LfoSync::ALL`.
+    LfoSync = 30,
+    LfoHz = 31,
+    LfoDepth = 32,
+    /// Index into `LfoShape::ALL`.
+    LfoShape = 33,
+    /// SATURATOR.
+    SatDrive = 34,
+    /// Index into `SatCurve::ALL`.
+    SatCurve = 35,
+    SatTone = 36,
+    SatOutput = 37,
+    /// LIMITER (release shares [`EffectParam::Release`]).
+    Ceiling = 38,
+    LimiterGain = 39,
+    /// BITCRUSH.
+    Bits = 40,
+    Downsample = 41,
 }
 
 impl EffectParam {
@@ -100,6 +133,43 @@ pub fn effect_params(kind: BuiltinEffectKind) -> &'static [(u16, &'static str, f
             (17, "Key HPF", 0.0, 500.0),
             (18, "Listen", 0.0, 1.0),
         ],
+        BuiltinEffectKind::Delay => &[
+            (19, "Sync", 0.0, 10.0),
+            (20, "Time", 1.0, 2000.0),
+            (21, "Feedback", 0.0, 0.95),
+            (22, "Ping-pong", 0.0, 1.0),
+            (23, "HP", 20.0, 2000.0),
+            (24, "LP", 500.0, 20000.0),
+            (8, "Wet", 0.0, 1.0),
+        ],
+        BuiltinEffectKind::Filter => &[
+            (25, "Mode", 0.0, 3.0),
+            (26, "24 dB", 0.0, 1.0),
+            (27, "Cutoff", 20.0, 20000.0),
+            (28, "Resonance", 0.0, 1.0),
+            (29, "Drive", 0.0, 24.0),
+            (30, "LFO sync", 0.0, 7.0),
+            (31, "LFO rate", 0.05, 20.0),
+            (32, "LFO depth", 0.0, 1.0),
+            (33, "LFO shape", 0.0, 2.0),
+        ],
+        BuiltinEffectKind::Saturator => &[
+            (34, "Drive", 0.0, 36.0),
+            (35, "Curve", 0.0, 2.0),
+            (36, "Tone", -6.0, 6.0),
+            (37, "Output", -24.0, 6.0),
+            (8, "Wet", 0.0, 1.0),
+        ],
+        BuiltinEffectKind::Limiter => &[
+            (39, "Gain", 0.0, 24.0),
+            (38, "Ceiling", -12.0, 0.0),
+            (14, "Release", 10.0, 1000.0),
+        ],
+        BuiltinEffectKind::Bitcrusher => &[
+            (40, "Bits", 1.0, 16.0),
+            (41, "Downsample", 1.0, 50.0),
+            (8, "Wet", 0.0, 1.0),
+        ],
     }
 }
 
@@ -121,6 +191,36 @@ impl BuiltinEffect {
             values[EffectParam::KeyHpf.index()] = key.hpf_hz;
             values[EffectParam::KeyListen.index()] = if key.listen { 1.0 } else { 0.0 };
         }
+        let beat = &self.beat;
+        let flag = |on: bool| if on { 1.0 } else { 0.0 };
+        values[EffectParam::DelaySync.index()] =
+            crate::choice_index(&crate::DelaySync::ALL, beat.delay_sync);
+        values[EffectParam::DelayMs.index()] = beat.delay_ms;
+        values[EffectParam::Feedback.index()] = beat.feedback;
+        values[EffectParam::PingPong.index()] = flag(beat.ping_pong);
+        values[EffectParam::DelayHp.index()] = beat.delay_hp_hz;
+        values[EffectParam::DelayLp.index()] = beat.delay_lp_hz;
+        values[EffectParam::FilterMode.index()] =
+            crate::choice_index(&crate::FilterMode::ALL, beat.filter_mode);
+        values[EffectParam::Slope24.index()] = flag(beat.slope_24);
+        values[EffectParam::Cutoff.index()] = beat.cutoff_hz;
+        values[EffectParam::Resonance.index()] = beat.resonance;
+        values[EffectParam::FilterDrive.index()] = beat.filter_drive_db;
+        values[EffectParam::LfoSync.index()] =
+            crate::choice_index(&crate::LfoSync::ALL, beat.lfo_sync);
+        values[EffectParam::LfoHz.index()] = beat.lfo_hz;
+        values[EffectParam::LfoDepth.index()] = beat.lfo_depth;
+        values[EffectParam::LfoShape.index()] =
+            crate::choice_index(&crate::LfoShape::ALL, beat.lfo_shape);
+        values[EffectParam::SatDrive.index()] = beat.sat_drive_db;
+        values[EffectParam::SatCurve.index()] =
+            crate::choice_index(&crate::SatCurve::ALL, beat.sat_curve);
+        values[EffectParam::SatTone.index()] = beat.sat_tone_db;
+        values[EffectParam::SatOutput.index()] = beat.sat_output_db;
+        values[EffectParam::Ceiling.index()] = beat.ceiling_db;
+        values[EffectParam::LimiterGain.index()] = beat.limiter_gain_db;
+        values[EffectParam::Bits.index()] = beat.bits;
+        values[EffectParam::Downsample.index()] = beat.downsample;
         values
     }
 
@@ -227,6 +327,11 @@ mod tests {
             BuiltinEffectKind::VocalReverb,
             BuiltinEffectKind::GuitarReverb,
             BuiltinEffectKind::Compressor,
+            BuiltinEffectKind::Delay,
+            BuiltinEffectKind::Filter,
+            BuiltinEffectKind::Saturator,
+            BuiltinEffectKind::Limiter,
+            BuiltinEffectKind::Bitcrusher,
         ] {
             let effect = BuiltinEffect::new(kind);
             let values = effect.param_values();

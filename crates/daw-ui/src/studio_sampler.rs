@@ -71,7 +71,10 @@ impl Studio {
     }
 
     fn set_sampler_file(&mut self, track_id: u64, path: PathBuf) {
-        let sample = SampleRef::File { path };
+        self.set_sampler_sample(track_id, SampleRef::File { path });
+    }
+
+    fn set_sampler_sample(&mut self, track_id: u64, sample: SampleRef) {
         self.native_samples.retry_failed();
         self.native_samples.request(&sample);
         let name = sample.label();
@@ -358,8 +361,8 @@ impl Studio {
         });
         let panel = frame.response.rect;
         self.sampler_ui.drop_rect = Some(panel);
-        if let Some(path) = library_sample_drop_on(ui, panel) {
-            self.set_sampler_file(track_id, path);
+        if let Some(sample) = library_sample_drop_on(ui, panel) {
+            self.set_sampler_sample(track_id, sample);
         }
         if self.sampler_ui.pressed.map(|(_, note)| note) != key_target {
             if let Some(previous) = self.sampler_ui.pressed.take() {

@@ -29,6 +29,10 @@ pub enum SampleRef {
     /// A voice synthesized in memory by `daw_engine::drum_synth` from a
     /// factory kit. No sample data is stored or bundled.
     Factory { kit: String, voice: String },
+    /// A file inside an installed factory content pack, by pack id and the
+    /// file's path relative to the pack folder. Resolved against the content
+    /// root when loaded, so projects never store a machine-specific path.
+    Content { pack: String, path: String },
 }
 
 impl SampleRef {
@@ -39,6 +43,20 @@ impl SampleRef {
                 .map(|stem| stem.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.display().to_string()),
             Self::Factory { voice, .. } => voice.clone(),
+            Self::Content { path, .. } => std::path::Path::new(path)
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.clone()),
+        }
+    }
+
+    /// The file this reference reads, if it is a file at all. Content refs
+    /// resolve against the current content root.
+    pub fn file_path(&self) -> Option<PathBuf> {
+        match self {
+            Self::File { path } => Some(path.clone()),
+            Self::Factory { .. } => None,
+            Self::Content { pack, path } => crate::content::resolve_content_path(pack, path),
         }
     }
 }

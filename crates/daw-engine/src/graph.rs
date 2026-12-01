@@ -1300,6 +1300,37 @@ impl AudioGraph {
         out[..len].copy_from_slice(&self.node_out[master..master + len]);
     }
 
+    /// Profiling twin of [`Self::render_block`] for the stress harness:
+    /// the same output, plus each node's render time in nanoseconds added
+    /// to `node_ns[index]`, indexed like [`Self::node_ids`]. Reads the clock
+    /// twice per node and block, so it is a diagnostic, not the audio path.
+    pub fn render_block_profiled(
+        &mut self,
+        project_frame: u64,
+        out: &mut [StereoFrame],
+        node_ns: &mut [u64],
+    ) {
+        let len = out.len().min(MAX_BLOCK);
+        let job = self.block_job(project_frame, len, true);
+        for level in &self.levels {
+            for &index in level {
+                let started = std::time::Instant::now();
+                // SAFETY: as in `render_block_scoped`.
+                unsafe { job.run_node(index) };
+                if let Some(total) = node_ns.get_mut(index) {
+                    *total += u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                }
+            }
+        }
+        self.master_block(&mut out[..len]);
+    }
+
+    /// Node ids in the graph's internal order (the order of
+    /// [`Self::render_block_profiled`]'s totals).
+    pub fn node_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.nodes.iter().map(|node| node.id)
+    }
+
     /// One frame of signal flow, no allocation, file IO, locks, or sleeping.
     /// The graph and all routes must remain structurally unchanged while rendering.
     pub fn render_frame(&mut self, project_frame: u64) -> StereoFrame {
@@ -1464,7 +1495,7 @@ impl AudioGraph {
             }
             self.src_frame[index] = source;
             let source = self.source_delays[index].process(source);
-            node.effects.begin_block();
+            node.effects.begin_block_at(project_frame);
             let mut result = self.scratch[index];
             result.add(source);
             let keys = &mut self.keys[index];
@@ -1556,7 +1587,7 @@ impl BlockJob {
             let own_key = *self.key_out_index.add(index);
             let base = index * MAX_BLOCK;
             let mut peak = *self.node_peaks.add(index);
-            node.effects.begin_block();
+            node.effects.begin_block_at(self.start);
             for i in 0..self.len {
                 let project_frame = self.start + i as u64;
                 // Pull inputs in the order the frame path pushes them.
@@ -1635,7 +1666,11 @@ impl GraphBuilder {
         }
     }
 
-    pub fn add_node(&mut self, node: NodeSpec) -> &mut Self {
+    /// Add a node. The built-in effects' own delay (LIMITER lookahead,
+    /// SATURATOR oversampling) joins its reported latency here, so PDC
+    /// aligns it like a plug-in's.
+    pub fn add_node(&mut self, mut node: NodeSpec) -> &mut Self {
+        node.latency_samples += node.effects.latency_samples();
         self.nodes.push(node);
         self
     }

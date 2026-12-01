@@ -59,10 +59,10 @@ impl TopBarMetrics {
             }
         } else {
             Self {
-                mode_key: 34.0, transport_key: 31.0, play_key: 38.0, click_key: 42.0,
+                mode_key: 30.0, transport_key: 28.0, play_key: 38.0, click_key: 42.0,
                 position_lcd: 200.0, position_pitch: 2.4, clock_x: 116.0, clock_pitch: 1.7,
                 tempo_lcd: 84.0, tempo_pitch: 2.4, signature_pitch: 1.4, signature_block: 124.0,
-                scope: 72.0, meter: 84.0, spacing: 3.0, group_gap: 4.0,
+                scope: 56.0, meter: 80.0, spacing: 3.0, group_gap: 4.0,
             }
         }
     }
@@ -406,6 +406,15 @@ impl Studio {
                         }
                     }
                     if tempo_response.drag_stopped() { action = Some("refresh"); }
+                    // TAP: tap tempo next to the tempo LCD.
+                    let tap_now = Instant::now();
+                    let tapping = self.tap.burst_active(tap_now);
+                    let tap_key = ui.add_enabled_ui(!recording, |ui| {
+                        eg_key(ui, "tap_tempo", Vec2::new(metrics.transport_key, 40.0), "TAP", tapping, EgKeyStyle::Toggle)
+                    }).inner.help("TAP TEMPO", "Tap on the beat: the tempo follows your last four taps.");
+                    if tap_key.clicked() && !recording && self.tap_tempo(tap_now) {
+                        action = Some("refresh");
+                    }
                     // Time signature: BEATS/BAR over BEAT VALUE.
                     if self.time_signature_block(ui, &metrics, recording) {
                         action = Some("refresh");
@@ -1035,6 +1044,24 @@ impl Studio {
                         Pos2::new(canvas.left(), row_y),
                         Vec2::new(canvas.width(), row_h),
                     );
+                    // A row scrolled out of view gets no widgets or paint,
+                    // only its span and clip rectangles for band selection.
+                    let row_seen = Rect::from_min_size(row_rect.min, Vec2::new(
+                        canvas.width(), row_h + automation_lanes_height(track)));
+                    if !ui.is_rect_visible(row_seen) && !ui.ctx().is_being_dragged(
+                        egui::Id::new(("arrangement_track_head", track.id)))
+                    {
+                        row_spans.push((track.id, row_y, row_seen.bottom()));
+                        for clip in &track.clips {
+                            let start = clip.start.ticks() as f32 / PPQ as f32;
+                            let duration = clip.duration.ticks() as f32 / PPQ as f32;
+                            let x = canvas.left() + TRACK_HEADER_W + start * self.zoom;
+                            clip_rects.push((track.id, clip.id, Rect::from_min_size(
+                                Pos2::new(x, row_y + 6.0),
+                                Vec2::new((duration * self.zoom).max(14.0), row_h - 12.0))));
+                        }
+                        continue;
+                    }
                     // Pure black lanes; grid steps are dots, bars are lines.
                     painter.rect_filled(row_rect, 0.0, EG_VOID);
                     let lane_dots = Rect::from_min_max(
@@ -1318,6 +1345,16 @@ impl Studio {
                             Pos2::new(x, row_y + 6.0),
                             Vec2::new(shown_width, row_h - 12.0));
                         clip_rects.push((track.id, clip.id, clip_rect));
+                        // Off-screen clips are neither painted nor given
+                        // widgets: 4,000 clips cost what the visible ones cost.
+                        // A selected or dragged clip keeps its widget so a
+                        // drag that leaves the view still ends normally.
+                        if !is_selected
+                            && !ui.is_rect_visible(clip_rect)
+                            && !ui.ctx().is_being_dragged(egui::Id::new(("slate-clip", clip.id)))
+                        {
+                            continue;
+                        }
                         // Content is anchored to the timeline: a move drags it
                         // along, an edge drag only changes the visible window.
                         let content_x = if trim_preview.is_some() { start_x }
