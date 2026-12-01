@@ -91,6 +91,7 @@ fn eg_hz_knob(
 }
 
 /// Knob that steps through `all`; `selected` is the current choice.
+#[allow(clippy::too_many_arguments)]
 fn eg_choice_knob<T: Copy + PartialEq>(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash,
