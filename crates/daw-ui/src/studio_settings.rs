@@ -337,11 +337,15 @@ impl Studio {
                     egui::ScrollArea::vertical()
                         .id_salt("settings_scroll")
                         .auto_shrink([false, false])
-                        .show(ui, |ui| match self.settings.section {
-                            SettingsSection::Audio => self.settings_audio(ui),
-                            SettingsSection::Devices => self.settings_devices(ui),
-                            SettingsSection::Plugins => self.settings_plugins(ui),
-                            SettingsSection::General => self.settings_general(ui),
+                        .show(ui, |ui| {
+                            // The scroll area inherits the row's horizontal
+                            // layout; the pages stack top to bottom.
+                            ui.vertical(|ui| match self.settings.section {
+                                SettingsSection::Audio => self.settings_audio(ui),
+                                SettingsSection::Devices => self.settings_devices(ui),
+                                SettingsSection::Plugins => self.settings_plugins(ui),
+                                SettingsSection::General => self.settings_general(ui),
+                            });
                         });
                 });
             });
