@@ -656,6 +656,79 @@ pub struct NodeSpec {
     pub source: Source,
     pub effects: EffectRack,
     pub session: Option<crate::session::SessionVoice>,
+    /// Structural identity of this node's sound source for state-preserving
+    /// live swaps (see [`AudioGraph::adopt_state_from`]): when the previous
+    /// graph had a node with the same id and key, the new graph takes over
+    /// its source (voices, clip cursor) instead of starting fresh. It must
+    /// change whenever the source would be built differently, and must not
+    /// include live parameters, gain or pan. 0 derives a key from the source
+    /// where the engine can (clip lanes, monitors, tones, the sine synth);
+    /// [`STATE_KEY_NEVER`] never inherits.
+    pub state_key: u64,
+}
+
+/// A [`NodeSpec::state_key`] that never matches: the node always starts fresh.
+pub const STATE_KEY_NEVER: u64 = u64::MAX;
+const NONE: usize = usize::MAX;
+
+fn hash_key(f: impl FnOnce(&mut std::collections::hash_map::DefaultHasher)) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    f(&mut hasher);
+    match hasher.finish() {
+        0 | STATE_KEY_NEVER => 1,
+        key => key,
+    }
+}
+
+impl Source {
+    /// Engine-derived structural key, or [`STATE_KEY_NEVER`] for sources
+    /// only the compiler can identify (instruments).
+    fn derived_state_key(&self) -> u64 {
+        use std::hash::Hash;
+        match self {
+            Self::Silence => hash_key(|h| 0_u8.hash(h)),
+            Self::LiveInput { monitor, .. } => hash_key(|h| {
+                1_u8.hash(h);
+                (std::sync::Arc::as_ptr(monitor) as usize).hash(h);
+            }),
+            Self::Metronome {
+                bpm,
+                beats_per_bar,
+                beat_denominator,
+            } => hash_key(|h| {
+                2_u8.hash(h);
+                bpm.to_bits().hash(h);
+                beats_per_bar.hash(h);
+                beat_denominator.hash(h);
+            }),
+            Self::Tone { frequency_hz, .. } => hash_key(|h| {
+                3_u8.hash(h);
+                frequency_hz.to_bits().hash(h);
+            }),
+            Self::ClipLane(lane) => hash_key(|h| {
+                4_u8.hash(h);
+                for clip in lane.clips.iter() {
+                    (clip.frames.as_ptr() as usize).hash(h);
+                    clip.frames.len().hash(h);
+                    clip.start_frame.hash(h);
+                    clip.end_frame.hash(h);
+                    clip.source_offset_frames.hash(h);
+                    clip.gain.to_bits().hash(h);
+                    clip.fade_in_frames.hash(h);
+                    clip.fade_out_frames.hash(h);
+                }
+            }),
+            Self::MidiSine { bend_range, .. } => hash_key(|h| {
+                5_u8.hash(h);
+                bend_range.to_bits().hash(h);
+            }),
+            Self::Samples { .. }
+            | Self::TrimmedSamples { .. }
+            | Self::LoopedSamples { .. }
+            | Self::SoundFont { .. } => STATE_KEY_NEVER,
+        }
+    }
 }
 
 impl NodeSpec {
@@ -669,6 +742,7 @@ impl NodeSpec {
             source,
             effects: EffectRack::default(),
             session: None,
+            state_key: 0,
         }
     }
     /// Deliver one MIDI message to this node's instrument and live plug-ins.
@@ -703,6 +777,7 @@ impl NodeSpec {
             source: Source::midi_sine(),
             effects: EffectRack::default(),
             session: None,
+            state_key: 0,
         }
     }
     pub fn returns(id: u32) -> Self {
@@ -715,6 +790,7 @@ impl NodeSpec {
             source: Source::Silence,
             effects: EffectRack::default(),
             session: None,
+            state_key: 0,
         }
     }
     pub fn master(id: u32) -> Self {
@@ -727,6 +803,7 @@ impl NodeSpec {
             source: Source::Silence,
             effects: EffectRack::default(),
             session: None,
+            state_key: 0,
         }
     }
 }
@@ -791,6 +868,32 @@ impl DelayLine {
         self.buffer.len()
     }
 
+    /// Continue exactly where an equally long line is. Never allocates.
+    /// When the lengths differ (latency compensation changed), the newest
+    /// frames that fit carry over in order: a shorter line continues
+    /// without a gap; a longer one can only wait for the extra frames it
+    /// never saw.
+    fn copy_state_from(&mut self, other: &Self) {
+        let (len, from_len) = (self.buffer.len(), other.buffer.len());
+        if len == from_len {
+            self.buffer.copy_from_slice(&other.buffer);
+            self.cursor = other.cursor;
+            self.valid_frames = other.valid_frames;
+            return;
+        }
+        if len == 0 {
+            return;
+        }
+        let kept = other.valid_frames.min(from_len).min(len);
+        for i in 0..kept {
+            // Oldest of the `kept` newest frames first; the newest sits
+            // just before `other.cursor`.
+            self.buffer[i] = other.buffer[(other.cursor + from_len - kept + i) % from_len];
+        }
+        self.cursor = kept % len;
+        self.valid_frames = kept;
+    }
+
     /// Constant-time reset: stale buffer values are ignored until re-primed.
     fn clear(&mut self) {
         self.cursor = 0;
@@ -850,6 +953,19 @@ pub struct AudioGraph {
     pub(crate) live_swap: Option<u64>,
     /// Arrangement events this graph plays (see `sequencer.rs`).
     sequencer: Option<Box<crate::sequencer::ArrangementSequencer>>,
+    /// Per node: index of the node with the same id in the graph this one
+    /// replaces live, or `NONE` (set on the control thread).
+    previous_index: Vec<usize>,
+    /// Per node: whether that previous node's state key matched, so the
+    /// source moves over at adoption.
+    inherit_source: Vec<bool>,
+    /// Per node, set at adoption: the source was taken over.
+    inherited: Vec<bool>,
+    /// While this graph fades out after a live swap: per node, the index in
+    /// the new graph that took its source (its frames come from there).
+    lend_to: Vec<usize>,
+    /// Per node: the source frame of the last `render_frame`.
+    src_frame: Vec<StereoFrame>,
 }
 
 impl AudioGraph {
@@ -1205,16 +1321,123 @@ impl AudioGraph {
     /// One frame of signal flow, no allocation, file IO, locks, or sleeping.
     /// The graph and all routes must remain structurally unchanged while rendering.
     pub fn render_frame(&mut self, project_frame: u64) -> StereoFrame {
-        self.render_frame_scoped(project_frame, true)
+        self.render_frame_scoped(project_frame, true, None)
+    }
+
+    /// [`Self::render_frame`] for the graph fading out after a live swap:
+    /// sources it handed over read their frames from `lender`, the new
+    /// graph's [`Self::source_frames`] of the same frame.
+    pub(crate) fn render_frame_lent(
+        &mut self,
+        project_frame: u64,
+        with_audio: bool,
+        lender: &[StereoFrame],
+    ) -> StereoFrame {
+        self.render_frame_scoped(project_frame, with_audio, Some(lender))
+    }
+
+    /// Source frames of the last `render_frame`, by node index.
+    pub(crate) fn source_frames(&self) -> &[StereoFrame] {
+        &self.src_frame
+    }
+
+    /// `(id, state key)` of every node, for the next graph's
+    /// [`Self::set_previous`]. Control thread.
+    pub fn node_keys(&self) -> Vec<(u32, u64)> {
+        self.nodes.iter().map(|n| (n.id, n.state_key)).collect()
+    }
+
+    /// Record which nodes of the graph this one replaces (given by its
+    /// [`Self::node_keys`]) share an id, and which also share a state key.
+    /// Control thread, before the graph is handed over.
+    pub fn set_previous(&mut self, previous: &[(u32, u64)]) {
+        for (index, node) in self.nodes.iter().enumerate() {
+            let found = previous.iter().position(|(id, _)| *id == node.id);
+            self.previous_index[index] = found.unwrap_or(NONE);
+            self.inherit_source[index] = found.is_some_and(|at| {
+                node.state_key != STATE_KEY_NEVER && previous[at].1 == node.state_key
+            });
+        }
+    }
+
+    /// Whether node `id`'s source was taken over from the previous graph at
+    /// the last live adoption.
+    pub(crate) fn source_inherited(&self, id: u32) -> bool {
+        self.nodes
+            .iter()
+            .position(|node| node.id == id)
+            .is_some_and(|index| self.inherited[index])
+    }
+
+    /// Take over `old`'s state at a live swap, before the first faded frame
+    /// (audio thread; no allocation, no frees). For each node with a
+    /// counterpart in `old` (same id): effect units with a surviving uid,
+    /// and incoming route and key delay lines, copy their state, so both
+    /// graphs continue identically through the fade. When the state key
+    /// also matches, the source (voices, clip cursor) moves into this graph
+    /// and `old` plays its frames from here until it retires. Returns the
+    /// number of sources taken over.
+    pub(crate) fn adopt_state_from(&mut self, old: &mut AudioGraph) -> usize {
+        old.lend_to.fill(NONE);
+        self.inherited.fill(false);
+        let mut taken = 0;
+        for index in 0..self.nodes.len() {
+            let from = self.previous_index[index];
+            if from >= old.nodes.len() || old.nodes[from].id != self.nodes[index].id {
+                continue;
+            }
+            self.nodes[index]
+                .effects
+                .copy_state_from(&old.nodes[from].effects);
+            if self.inherit_source[index]
+                && old.nodes[from].state_key == self.nodes[index].state_key
+                && old.nodes[from].kind == self.nodes[index].kind
+                && old.nodes[from].session.is_none()
+                && self.nodes[index].session.is_none()
+            {
+                std::mem::swap(&mut self.nodes[index].source, &mut old.nodes[from].source);
+                self.source_delays[index].copy_state_from(&old.source_delays[from]);
+                old.lend_to[from] = index;
+                self.inherited[index] = true;
+                taken += 1;
+            }
+            for &edge in &self.incoming[index] {
+                let source_id = self.nodes[self.edges[edge].source].id;
+                if let Some(&old_edge) = old.incoming[from]
+                    .iter()
+                    .find(|&&e| old.nodes[old.edges[e].source].id == source_id)
+                {
+                    let (new_edges, old_edges) = (&mut self.edges, &old.edges);
+                    new_edges[edge]
+                        .delay
+                        .copy_state_from(&old_edges[old_edge].delay);
+                }
+            }
+            for (route, &(key_from, slot)) in self.key_incoming[index].iter().enumerate() {
+                let source_id = self.nodes[key_from].id;
+                if let Some(old_route) = old.key_incoming[from]
+                    .iter()
+                    .position(|&(f, s)| s == slot && old.nodes[f].id == source_id)
+                {
+                    self.key_delays[index][route].copy_state_from(&old.key_delays[from][old_route]);
+                }
+            }
+        }
+        taken
     }
 
     /// Audition live MIDI when transport is stopped. Route synths through
     /// groups and master, but never play an audio clip or advance its clock.
     pub fn render_midi_frame(&mut self, project_frame: u64) -> StereoFrame {
-        self.render_frame_scoped(project_frame, false)
+        self.render_frame_scoped(project_frame, false, None)
     }
 
-    fn render_frame_scoped(&mut self, project_frame: u64, with_audio: bool) -> StereoFrame {
+    fn render_frame_scoped(
+        &mut self,
+        project_frame: u64,
+        with_audio: bool,
+        lender: Option<&[StereoFrame]>,
+    ) -> StereoFrame {
         self.scratch.fill(StereoFrame::ZERO);
         for &index in &self.topological_order {
             let node = &mut self.nodes[index];
@@ -1238,11 +1461,20 @@ impl AudioGraph {
                 || node.kind == NodeKind::MidiTrack
                 || matches!(node.source, Source::LiveInput { .. })
             {
-                node.source.sample(project_frame, self.sample_rate)
+                // A source handed to the next graph plays there; its frames
+                // come back from that graph during the swap's fade.
+                match (lender, self.lend_to[index]) {
+                    (Some(lender), to) if to != NONE => {
+                        lender.get(to).copied().unwrap_or(StereoFrame::ZERO)
+                    }
+                    _ => node.source.sample(project_frame, self.sample_rate),
+                }
             } else {
                 StereoFrame::ZERO
             };
+            self.src_frame[index] = source;
             let source = self.source_delays[index].process(source);
+            node.effects.begin_block();
             let mut result = self.scratch[index];
             result.add(source);
             let keys = &mut self.keys[index];
@@ -1334,6 +1566,7 @@ impl BlockJob {
             let own_key = *self.key_out_index.add(index);
             let base = index * MAX_BLOCK;
             let mut peak = *self.node_peaks.add(index);
+            node.effects.begin_block();
             for i in 0..self.len {
                 let project_frame = self.start + i as u64;
                 // Pull inputs in the order the frame path pushes them.
@@ -1437,7 +1670,15 @@ impl GraphBuilder {
         self
     }
 
-    pub fn build(self) -> Result<AudioGraph, GraphError> {
+    pub fn build(mut self) -> Result<AudioGraph, GraphError> {
+        for node in &mut self.nodes {
+            if node.session.is_some() {
+                // Session voices carry their own clocks: always fresh.
+                node.state_key = STATE_KEY_NEVER;
+            } else if node.state_key == 0 {
+                node.state_key = node.source.derived_state_key();
+            }
+        }
         let count = self.nodes.len();
         if self.sample_rate == 0 {
             return Err(GraphError::InvalidSampleRate);
@@ -1682,6 +1923,11 @@ impl GraphBuilder {
             master,
             live_swap: None,
             sequencer: None,
+            previous_index: vec![NONE; count],
+            inherit_source: vec![false; count],
+            inherited: vec![false; count],
+            lend_to: vec![NONE; count],
+            src_frame: vec![StereoFrame::ZERO; count],
         })
     }
 }
@@ -1806,6 +2052,34 @@ mod tests {
         }
         assert_eq!(got, expected);
         assert!(got.iter().any(|f| f.left != 0.0));
+    }
+
+    #[test]
+    fn a_delay_line_copied_into_another_length_stays_continuous() {
+        let frame = |i: usize| StereoFrame {
+            left: i as f32,
+            right: -(i as f32),
+        };
+        for (from, to) in [(8, 4), (8, 8), (5, 12), (0, 6), (6, 0), (3, 7)] {
+            let mut old = DelayLine::new(from);
+            let mut reference = DelayLine::new(to);
+            for i in 0..21 {
+                old.process(frame(i));
+                reference.process(frame(i));
+            }
+            let mut line = DelayLine::new(to);
+            line.copy_state_from(&old);
+            for i in 21..60 {
+                let expected = reference.process(frame(i));
+                let got = line.process(frame(i));
+                // Only a longer line has frames it never saw (zeros).
+                if to <= from || i >= 21 + to - from {
+                    assert_eq!(got, expected, "{from} -> {to} at {i}");
+                } else {
+                    assert_eq!(got, StereoFrame::ZERO, "{from} -> {to} at {i}");
+                }
+            }
+        }
     }
 
     #[test]
