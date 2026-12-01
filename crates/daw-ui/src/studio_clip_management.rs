@@ -23,14 +23,15 @@ struct ClipMenuTarget {
     kind: TrackKind,
     parent: Option<u64>,
     can_split: bool,
+    can_paste_channel: bool,
 }
 
 fn clip_context_menu(ui: &mut egui::Ui, target: ClipMenuTarget,
     groups: &[(u64,String)], track_action: &mut Option<TrackAction>,
     clip_action: &mut Option<ClipAction>,
 ) {
-    let ClipMenuTarget { track, clip, kind, parent, can_split } = target;
-    track_context_menu(ui, track, kind, parent, groups, track_action);
+    let ClipMenuTarget { track, clip, kind, parent, can_split, can_paste_channel } = target;
+    track_context_menu(ui, track, kind, parent, groups, can_paste_channel, track_action);
     ui.separator();
     ui.label(egui::RichText::new("CLIP ACTIONS").size(10.0).color(STUDIO_DIM));
     if ui.button("Copy clip").help("COPY CLIP", 
@@ -471,6 +472,7 @@ impl Studio {
     }
 
     fn select_arrangement_clip(&mut self, track: u64, clip: u64, toggle: bool, keep_group: bool) {
+        self.edit_focus = EditFocus::Clips;
         if self.arrangement_selection.last().copied() != self.selected_clip {
             self.arrangement_selection = self.selected_clip.into_iter().collect();
         }
@@ -764,6 +766,7 @@ impl Studio {
     }
 
     fn apply_clip_action(&mut self, action: ClipAction) {
+        self.edit_focus = EditFocus::Clips;
         match action {
             ClipAction::Copy { track, clip } => {
                 if let Some(source) = self.project.track_mut(track)
