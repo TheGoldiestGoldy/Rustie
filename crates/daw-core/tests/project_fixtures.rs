@@ -131,7 +131,7 @@ fn full_project() -> Project {
         native_params: Some(vec![0.25; 8]),
         ..BuiltinInstrument::new(daw_core::SYN1_BANK, "Init")
     });
-    synth.live_clap = Some(ClapLiveInsert {
+    synth.live_inserts.push(ClapLiveInsert {
         bundle: PathBuf::from("/usr/lib/clap/Surge XT.clap"),
         class_id: "org.surge-synth-team.surge-xt".into(),
         enabled: false,
@@ -291,9 +291,19 @@ fn old_shapes_keep_their_meaning() {
         pre_state
             .tracks
             .iter()
-            .filter_map(|t| t.live_clap.as_ref())
+            .filter_map(|t| t.live_clap())
             .all(|i| i.state.is_none())
     );
+    // Schema 1 stored one `live_clap` object; it becomes a one-item list
+    // with the same state blob.
+    let v1 = open("v1-current.slate.json");
+    let synth = v1.tracks.iter().find(|t| t.name == "Synth").unwrap();
+    assert_eq!(synth.live_inserts.len(), 1);
+    assert_eq!(
+        synth.live_inserts[0].class_id,
+        "org.surge-synth-team.surge-xt"
+    );
+    assert!(synth.live_inserts[0].state.is_some());
     let wave1 = open("v0-wave1.slate.json");
     assert!(
         wave1
