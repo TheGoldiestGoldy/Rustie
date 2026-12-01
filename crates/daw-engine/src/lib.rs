@@ -13,6 +13,7 @@ pub mod live_plugin;
 pub mod lnf1;
 pub mod monitor;
 pub mod native;
+pub mod parallel;
 pub mod realtime;
 pub mod sampler;
 pub mod session;

@@ -385,6 +385,8 @@ pub struct RenderEngine {
     fade_left: u32,
     /// Output of one rendered block.
     block: Box<[StereoFrame; crate::graph::MAX_BLOCK]>,
+    /// Worker threads for multi-core block rendering, if enabled.
+    pool: Option<crate::parallel::RenderPool>,
 }
 
 pub fn create_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
@@ -423,6 +425,7 @@ pub fn create_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
         fading: None,
         fade_left: 0,
         block: Box::new([StereoFrame::ZERO; crate::graph::MAX_BLOCK]),
+        pool: None,
         loop_range: None,
         timeline_frame: 0,
     };
@@ -786,6 +789,46 @@ impl RenderEngine {
         sample
     }
 
+    /// Render blocks on `pool`'s workers as well as the audio thread. Call on
+    /// the control thread before the engine moves into the audio callback.
+    pub fn set_render_pool(&mut self, pool: Option<crate::parallel::RenderPool>) {
+        self.pool = pool;
+    }
+
+    /// Worker threads rendering alongside the audio thread (0 = single-core).
+    pub fn render_workers(&self) -> usize {
+        self.pool.as_ref().map_or(0, |pool| pool.workers())
+    }
+
+    /// Render one block of the current graph into `self.block[..len]`.
+    fn render_graph_block(&mut self, len: usize, with_audio: bool) {
+        let start = self.project_frame;
+        let Some(pool) = self.pool.as_mut() else {
+            let out = &mut self.block[..len];
+            if with_audio {
+                self.graph.render_block(start, out);
+            } else {
+                self.graph.render_midi_block(start, out);
+            }
+            return;
+        };
+        let job = self.graph.block_job(start, len, with_audio);
+        for level in self.graph.levels() {
+            if level.len() >= crate::parallel::MIN_PARALLEL_NODES {
+                // SAFETY: `job` is this graph's; level nodes are distinct and
+                // only read earlier levels, all finished; the graph is not
+                // touched otherwise until `run_level` returns.
+                unsafe { pool.run_level(&job, level) };
+            } else {
+                for &index in level {
+                    // SAFETY: as above, on this thread alone.
+                    unsafe { job.run_node(index) };
+                }
+            }
+        }
+        self.graph.master_block(&mut self.block[..len]);
+    }
+
     /// Frames that can render as one block from here: up to `limit`, cut at
     /// the next queued command and at the loop end. Returns 1 while a ramp or
     /// a live-swap crossfade runs, so those stay per-frame.
@@ -817,9 +860,8 @@ impl RenderEngine {
             self.block[0] = self.next_stereo_frame();
             return 1;
         }
-        let out = &mut self.block[..len];
         if self.playing {
-            self.graph.render_block(self.project_frame, out);
+            self.render_graph_block(len, true);
             let frames = len as u64;
             self.project_frame = self.project_frame.saturating_add(frames);
             self.timeline_frame = self.timeline_frame.saturating_add(frames);
@@ -830,9 +872,9 @@ impl RenderEngine {
                 self.telemetry.loop_wraps.fetch_add(1, Ordering::Relaxed);
             }
         } else if self.monitoring {
-            self.graph.render_midi_block(self.project_frame, out);
+            self.render_graph_block(len, false);
         } else {
-            out.fill(StereoFrame::ZERO);
+            self.block[..len].fill(StereoFrame::ZERO);
         }
         self.engine_frame = self.engine_frame.saturating_add(len as u64);
         len
