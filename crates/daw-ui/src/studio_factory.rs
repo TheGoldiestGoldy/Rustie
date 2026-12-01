@@ -1,0 +1,1256 @@
+// FACTORY: third-party content packs in the Library, the MULTI-SAMPLER
+// device, sample audition and the Credits & Licences window.
+//
+// Packs live outside the project (daw_core::content). The index is read on a
+// worker thread at start-up; searching and filtering run over the in-memory
+// index and only recompute when the query or a filter changes. Rows are
+// virtualised, so tens of thousands of sounds stay responsive. Audition uses
+// its own small output stream, so it works whether or not the project plays.
+
+use daw_core::content::{AssetRecord, ContentLibrary, InstalledPack, content_root};
+use daw_core::{MULTISAMPLER_BANK, MultiSamplerState};
+use daw_engine::multisample::{
+    LoadProgress, MultiSampleSet, MultiSamplerHandle, MultiSamplerInstrument, MultiSamplerShared,
+    load_multisample,
+};
+
+// ------------------------------------------------------------------ audition
+
+/// Shared between the UI and the audition stream's callback. The callback
+/// only `try_lock`s, so it never waits on the UI.
+#[derive(Default)]
+struct PreviewShared {
+    buffer: std::sync::Mutex<Option<Arc<[StereoFrame]>>>,
+    position: std::sync::atomic::AtomicUsize,
+    playing: std::sync::atomic::AtomicBool,
+    volume_bits: std::sync::atomic::AtomicU32,
+}
+
+type PreviewLoad = mpsc::Receiver<Result<Arc<[StereoFrame]>, String>>;
+
+struct SamplePreviewer {
+    stream: Option<cpal::Stream>,
+    rate: u32,
+    shared: Arc<PreviewShared>,
+    loading: Option<(PathBuf, PreviewLoad)>,
+    /// Peak envelope of the last auditioned file, for the waveform view.
+    peaks: Option<(PathBuf, Arc<[f32]>, usize)>,
+    error: Option<String>,
+}
+
+impl Default for SamplePreviewer {
+    fn default() -> Self {
+        let shared = Arc::new(PreviewShared::default());
+        shared.volume_bits.store(0.7_f32.to_bits(), Ordering::Relaxed);
+        Self {
+            stream: None,
+            rate: 0,
+            shared,
+            loading: None,
+            peaks: None,
+            error: None,
+        }
+    }
+}
+
+impl SamplePreviewer {
+    fn ensure_stream(&mut self) -> Result<(), String> {
+        use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+        if self.stream.is_some() {
+            return Ok(());
+        }
+        let host = cpal::default_host();
+        let device = host.default_output_device().ok_or("no audio output for audition")?;
+        let config = device.default_output_config().map_err(|e| e.to_string())?;
+        if config.sample_format() != cpal::SampleFormat::F32 {
+            return Err("audition needs a float output".into());
+        }
+        let channels = usize::from(config.channels()).max(1);
+        let rate = config.sample_rate();
+        let shared = Arc::clone(&self.shared);
+        let stream = device
+            .build_output_stream(
+                config.config(),
+                move |data: &mut [f32], _| {
+                    data.fill(0.0);
+                    if !shared.playing.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let Ok(guard) = shared.buffer.try_lock() else { return };
+                    let Some(frames) = guard.as_ref() else { return };
+                    let volume = f32::from_bits(shared.volume_bits.load(Ordering::Relaxed));
+                    let mut pos = shared.position.load(Ordering::Relaxed);
+                    for out in data.chunks_mut(channels) {
+                        let Some(frame) = frames.get(pos) else {
+                            shared.playing.store(false, Ordering::Relaxed);
+                            break;
+                        };
+                        out[0] = frame.left * volume;
+                        if channels > 1 {
+                            out[1] = frame.right * volume;
+                        }
+                        pos += 1;
+                    }
+                    shared.position.store(pos, Ordering::Relaxed);
+                },
+                |error| eprintln!("Audition stream error: {error}"),
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+        stream.play().map_err(|e| e.to_string())?;
+        self.rate = rate;
+        self.stream = Some(stream);
+        Ok(())
+    }
+
+    fn play(&mut self, path: PathBuf) {
+        self.stop();
+        if let Err(error) = self.ensure_stream() {
+            self.error = Some(error);
+            return;
+        }
+        let rate = self.rate;
+        let (sender, receiver) = mpsc::channel();
+        let job = path.clone();
+        let _ = std::thread::Builder::new().name("rusty-audition".into()).spawn(move || {
+            let result = match decode_to_source(&job, rate, 0) {
+                Ok(Source::Samples { frames, .. }) => Ok(frames),
+                Ok(_) => Err("no audio".to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = sender.send(result);
+        });
+        self.loading = Some((path, receiver));
+        self.error = None;
+    }
+
+    fn stop(&mut self) {
+        self.shared.playing.store(false, Ordering::Relaxed);
+        self.loading = None;
+    }
+
+    fn set_volume(&self, volume: f32) {
+        self.shared.volume_bits.store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+
+    /// Start playback once a decode finishes. Returns true while busy.
+    fn poll(&mut self) -> bool {
+        if let Some((path, receiver)) = &self.loading {
+            match receiver.try_recv() {
+                Ok(Ok(frames)) => {
+                    let peaks = native_sample_peaks(&frames);
+                    let length = frames.len();
+                    if let Ok(mut slot) = self.shared.buffer.lock() {
+                        *slot = Some(frames);
+                    }
+                    self.shared.position.store(0, Ordering::Relaxed);
+                    self.shared.playing.store(true, Ordering::Relaxed);
+                    self.peaks = Some((path.clone(), peaks, length));
+                    self.loading = None;
+                }
+                Ok(Err(error)) => {
+                    self.error = Some(error);
+                    self.loading = None;
+                }
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Disconnected) => self.loading = None,
+            }
+        }
+        self.shared.playing.load(Ordering::Relaxed)
+    }
+
+    /// Playback position as a fraction of the auditioned file.
+    fn progress(&self) -> Option<f32> {
+        let (_, _, length) = self.peaks.as_ref()?;
+        self.shared.playing.load(Ordering::Relaxed).then(|| {
+            self.shared.position.load(Ordering::Relaxed) as f32 / (*length).max(1) as f32
+        })
+    }
+}
+
+// ------------------------------------------------------------------ multisample cache
+
+enum MultiSlot {
+    Loading(mpsc::Receiver<Result<MultiSampleSet, String>>, Arc<LoadProgress>),
+    Ready(Arc<MultiSampleSet>),
+    Failed(String),
+}
+
+#[derive(Default)]
+struct MultiSampleCache {
+    slots: HashMap<SampleRef, MultiSlot>,
+}
+
+/// Status of one MULTI-SAMPLER instrument for the UI.
+enum MultiStatus {
+    Loading(usize, usize),
+    Ready(Arc<MultiSampleSet>),
+    Failed(String),
+}
+
+fn sfz_location(sfz: &SampleRef) -> Option<(PathBuf, Option<PathBuf>)> {
+    match sfz {
+        SampleRef::Content { pack, .. } => {
+            let path = sfz.file_path()?;
+            Some((path, content_root().map(|root| root.join(pack))))
+        }
+        SampleRef::File { path } => Some((path.clone(), None)),
+        SampleRef::Factory { .. } => None,
+    }
+}
+
+impl MultiSampleCache {
+    fn request(&mut self, sfz: &SampleRef) {
+        if self.slots.contains_key(sfz) {
+            return;
+        }
+        let Some((path, boundary)) = sfz_location(sfz) else {
+            self.slots.insert(sfz.clone(), MultiSlot::Failed("not an SFZ file".into()));
+            return;
+        };
+        let progress = Arc::new(LoadProgress::default());
+        let (sender, receiver) = mpsc::channel();
+        let job_progress = Arc::clone(&progress);
+        let spawned = std::thread::Builder::new().name("rusty-sfz-load".into()).spawn(move || {
+            let _ = sender.send(load_multisample(&path, boundary.as_deref(), &job_progress));
+        });
+        let slot = match spawned {
+            Ok(_) => MultiSlot::Loading(receiver, progress),
+            Err(error) => MultiSlot::Failed(error.to_string()),
+        };
+        self.slots.insert(sfz.clone(), slot);
+    }
+
+    fn get(&mut self, sfz: &SampleRef, wait: bool) -> Option<Arc<MultiSampleSet>> {
+        self.request(sfz);
+        if wait && let Some(MultiSlot::Loading(receiver, _)) = self.slots.get(sfz) {
+            let result = receiver.recv().unwrap_or_else(|_| Err("loader stopped".into()));
+            self.slots.insert(sfz.clone(), match result {
+                Ok(set) => MultiSlot::Ready(Arc::new(set)),
+                Err(error) => MultiSlot::Failed(error),
+            });
+        }
+        match self.slots.get(sfz)? {
+            MultiSlot::Ready(set) => Some(Arc::clone(set)),
+            _ => None,
+        }
+    }
+
+    fn status(&self, sfz: &SampleRef) -> MultiStatus {
+        match self.slots.get(sfz) {
+            Some(MultiSlot::Ready(set)) => MultiStatus::Ready(Arc::clone(set)),
+            Some(MultiSlot::Failed(error)) => MultiStatus::Failed(error.clone()),
+            Some(MultiSlot::Loading(_, progress)) => MultiStatus::Loading(
+                progress.done.load(Ordering::Relaxed),
+                progress.total.load(Ordering::Relaxed),
+            ),
+            None => MultiStatus::Loading(0, 0),
+        }
+    }
+
+    fn poll(&mut self) -> (bool, bool) {
+        let mut loaded = false;
+        let mut busy = false;
+        for slot in self.slots.values_mut() {
+            let MultiSlot::Loading(receiver, _) = slot else { continue };
+            match receiver.try_recv() {
+                Ok(Ok(set)) => {
+                    *slot = MultiSlot::Ready(Arc::new(set));
+                    loaded = true;
+                }
+                Ok(Err(error)) => *slot = MultiSlot::Failed(error),
+                Err(TryRecvError::Empty) => busy = true,
+                Err(TryRecvError::Disconnected) => *slot = MultiSlot::Failed("loader stopped".into()),
+            }
+        }
+        (loaded, busy)
+    }
+
+    /// Drop instruments no track uses any more, to free their memory.
+    fn retain(&mut self, used: &[SampleRef]) {
+        self.slots.retain(|key, slot| used.contains(key) || matches!(slot, MultiSlot::Loading(..)));
+    }
+}
+
+fn project_multisamplers(project: &Project) -> Vec<SampleRef> {
+    project
+        .tracks
+        .iter()
+        .filter_map(|track| track.instrument.as_ref()?.multisampler.as_ref()?.sfz.clone())
+        .collect()
+}
+
+// ------------------------------------------------------------------ browser state
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FactoryKind {
+    All,
+    Instruments,
+    Kits,
+    OneShots,
+    Loops,
+    Favourites,
+    Recent,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FactoryLicence {
+    Any,
+    Cc0,
+    By,
+    BySa,
+}
+
+impl FactoryLicence {
+    fn accepts(self, id: &str) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Cc0 => id == "CC0-1.0",
+            Self::By => id.starts_with("CC-BY-") && !id.starts_with("CC-BY-SA"),
+            Self::BySa => id.starts_with("CC-BY-SA"),
+        }
+    }
+}
+
+/// A row the factory list can show.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FactoryRow {
+    Instrument(u16, u16),
+    Kit(u16, u16),
+    Sound(u16, u32),
+}
+
+struct FactoryUi {
+    library: Option<Arc<ContentLibrary>>,
+    loading: Option<mpsc::Receiver<(ContentLibrary, f64)>>,
+    index_ms: f64,
+    kind: FactoryKind,
+    licence: FactoryLicence,
+    family: Option<String>,
+    pack: Option<String>,
+    rows: Vec<FactoryRow>,
+    rows_key: String,
+    selected: Option<FactoryRow>,
+    favourites: BTreeSet<String>,
+    recent: Vec<String>,
+    previewer: SamplePreviewer,
+    volume: f32,
+    auto_audition: bool,
+    show_credits: bool,
+    credits_text: Option<String>,
+}
+
+impl Default for FactoryUi {
+    fn default() -> Self {
+        let (favourites, recent) = load_factory_prefs();
+        Self {
+            library: None,
+            loading: None,
+            index_ms: 0.0,
+            kind: FactoryKind::All,
+            licence: FactoryLicence::Any,
+            family: None,
+            pack: None,
+            rows: Vec::new(),
+            rows_key: String::new(),
+            selected: None,
+            favourites,
+            recent,
+            previewer: SamplePreviewer::default(),
+            volume: 0.7,
+            auto_audition: true,
+            show_credits: false,
+            credits_text: None,
+        }
+    }
+}
+
+fn factory_prefs_path() -> Option<PathBuf> {
+    content_root()?.parent().map(|dir| dir.join("factory-browser.json"))
+}
+
+fn load_factory_prefs() -> (BTreeSet<String>, Vec<String>) {
+    let Some(path) = factory_prefs_path() else { return Default::default() };
+    let Ok(text) = fs::read_to_string(path) else { return Default::default() };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else { return Default::default() };
+    let list = |key: &str| -> Vec<String> {
+        value[key]
+            .as_array()
+            .map(|items| items.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default()
+    };
+    (list("favourites").into_iter().collect(), list("recent"))
+}
+
+impl FactoryUi {
+    fn save_prefs(&self) {
+        let Some(path) = factory_prefs_path() else { return };
+        let value = serde_json::json!({
+            "favourites": self.favourites.iter().collect::<Vec<_>>(),
+            "recent": self.recent,
+        });
+        if let Some(dir) = path.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, value.to_string()).is_ok() {
+            let _ = fs::rename(tmp, path);
+        }
+    }
+
+    fn start_loading(&mut self) {
+        let Some(root) = content_root() else { return };
+        let (sender, receiver) = mpsc::channel();
+        let _ = std::thread::Builder::new().name("rusty-content-index".into()).spawn(move || {
+            let started = std::time::Instant::now();
+            let library = ContentLibrary::load(&root);
+            let _ = sender.send((library, started.elapsed().as_secs_f64() * 1000.0));
+        });
+        self.loading = Some(receiver);
+    }
+
+    fn poll(&mut self) -> bool {
+        if self.library.is_none() && self.loading.is_none() {
+            self.start_loading();
+        }
+        if let Some(receiver) = &self.loading {
+            match receiver.try_recv() {
+                Ok((library, ms)) => {
+                    self.library = Some(Arc::new(library));
+                    self.index_ms = ms;
+                    self.loading = None;
+                    self.rows_key.clear();
+                }
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Disconnected) => self.loading = None,
+            }
+        }
+        false
+    }
+
+    fn remember(&mut self, id: &str) {
+        self.recent.retain(|existing| existing != id);
+        self.recent.insert(0, id.to_string());
+        self.recent.truncate(40);
+        self.save_prefs();
+    }
+
+    /// Recompute the visible rows when the query or a filter changed.
+    fn refresh_rows(&mut self, query: &str) {
+        let key = format!("{query}|{:?}|{:?}|{:?}|{:?}|{}", self.kind, self.licence, self.family, self.pack,
+            self.favourites.len() + self.recent.len() * 1000);
+        if key == self.rows_key {
+            return;
+        }
+        self.rows_key = key;
+        self.rows.clear();
+        let Some(library) = self.library.clone() else { return };
+        let words: Vec<&str> = query.split_whitespace().collect();
+        let matches = |text: &str| {
+            let text = text.to_lowercase();
+            words.iter().all(|word| text.contains(word))
+        };
+        for (p, pack) in library.packs.iter().enumerate() {
+            let m = &pack.manifest;
+            if self.pack.as_ref().is_some_and(|id| id != &m.id) || !self.licence.accepts(&m.license.id) {
+                continue;
+            }
+            let pack_text = format!("{} {} {}", m.name, m.category, m.publisher);
+            if matches!(self.kind, FactoryKind::All | FactoryKind::Instruments) {
+                for (i, inst) in m.instruments.iter().enumerate() {
+                    if self.family.as_ref().is_none_or(|f| f == &inst.family)
+                        && matches(&format!("{} {} {pack_text}", inst.name, inst.family))
+                    {
+                        self.rows.push(FactoryRow::Instrument(p as u16, i as u16));
+                    }
+                }
+            }
+            if matches!(self.kind, FactoryKind::All | FactoryKind::Kits) {
+                for (k, kit) in m.kits.iter().enumerate() {
+                    if self.family.as_ref().is_none_or(|f| f == "Drums")
+                        && matches(&format!("{} kit drums {pack_text}", kit.name))
+                    {
+                        self.rows.push(FactoryRow::Kit(p as u16, k as u16));
+                    }
+                }
+            }
+        }
+        if !matches!(self.kind, FactoryKind::Instruments | FactoryKind::Kits) {
+            for (p, pack) in library.packs.iter().enumerate() {
+                let m = &pack.manifest;
+                if self.pack.as_ref().is_some_and(|id| id != &m.id) || !self.licence.accepts(&m.license.id) {
+                    continue;
+                }
+                for (a, asset) in pack.assets.iter().enumerate() {
+                    if asset.kind == "zone" || asset.duplicate_of.is_some() {
+                        continue; // zones belong to instruments; duplicates shown once
+                    }
+                    let kind_ok = match self.kind {
+                        FactoryKind::OneShots => asset.kind == "one-shot",
+                        FactoryKind::Loops => asset.kind == "loop",
+                        FactoryKind::Favourites => self.favourites.contains(&asset.id),
+                        FactoryKind::Recent => self.recent.contains(&asset.id),
+                        _ => true,
+                    };
+                    if kind_ok
+                        && self.family.as_ref().is_none_or(|f| f == &asset.family)
+                        && (words.is_empty()
+                            || matches(&format!("{} {} {} {} {}", asset.name, asset.family,
+                                asset.tags.join(" "), asset.path, m.name)))
+                    {
+                        self.rows.push(FactoryRow::Sound(p as u16, a as u32));
+                    }
+                }
+            }
+            if self.kind == FactoryKind::Recent {
+                let order: HashMap<&str, usize> =
+                    self.recent.iter().enumerate().map(|(i, id)| (id.as_str(), i)).collect();
+                self.rows.sort_by_key(|row| match row {
+                    FactoryRow::Sound(p, a) => order
+                        .get(library.packs[*p as usize].assets[*a as usize].id.as_str())
+                        .copied()
+                        .unwrap_or(usize::MAX),
+                    _ => 0,
+                });
+            }
+        }
+    }
+}
+
+fn row_pack(library: &ContentLibrary, row: FactoryRow) -> &InstalledPack {
+    let p = match row {
+        FactoryRow::Instrument(p, _) | FactoryRow::Kit(p, _) | FactoryRow::Sound(p, _) => p,
+    };
+    &library.packs[p as usize]
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1_000_000_000 {
+        format!("{:.1} GB", bytes as f64 / 1e9)
+    } else {
+        format!("{:.0} MB", bytes as f64 / 1e6)
+    }
+}
+
+/// The drum rack a factory kit describes. Pads keep the kit's GM notes; a
+/// kit pad outside the 16 pads goes to the first free one.
+fn drum_rack_from_content_kit(pack: &str, kit: &daw_core::content::KitDef) -> DrumRackState {
+    let mut rack = DrumRackState {
+        kit: Some(kit.name.clone()),
+        ..DrumRackState::default()
+    };
+    let mut pending = Vec::new();
+    for pad in &kit.pads {
+        let sample = SampleRef::Content { pack: pack.to_string(), path: pad.path.clone() };
+        match rack.pad_for_note(pad.note) {
+            Some(index) if rack.pads[index].sample.is_none() => {
+                rack.pads[index].sample = Some(sample);
+                rack.pads[index].choke = pad.choke;
+            }
+            _ => pending.push((sample, pad.choke)),
+        }
+    }
+    for (sample, choke) in pending {
+        if let Some(free) = rack.pads.iter_mut().find(|pad| pad.sample.is_none()) {
+            free.sample = Some(sample);
+            free.choke = choke;
+        }
+    }
+    rack
+}
+
+/// Every factory file a project uses, as `(pack id, path)`.
+fn project_content_refs(project: &Project) -> BTreeSet<(String, String)> {
+    let mut used = BTreeSet::new();
+    let root = content_root();
+    fn add(used: &mut BTreeSet<(String, String)>, sample: &SampleRef) {
+        if let SampleRef::Content { pack, path } = sample {
+            used.insert((pack.clone(), path.clone()));
+        }
+    }
+    for track in &project.tracks {
+        if let Some(instrument) = &track.instrument {
+            if let Some(rack) = &instrument.drum_rack {
+                rack.pads.iter().filter_map(|p| p.sample.as_ref()).for_each(|s| add(&mut used, s));
+            }
+            if let Some(sample) = instrument.sampler.as_ref().and_then(|s| s.sample.as_ref()) {
+                add(&mut used, sample);
+            }
+            if let Some(sfz) = instrument.multisampler.as_ref().and_then(|m| m.sfz.as_ref()) {
+                add(&mut used, sfz);
+            }
+        }
+        // Audio clips store a file path; recognise ones inside the content root.
+        if let Some(root) = &root {
+            for clip in &track.clips {
+                if let ClipKind::Audio(audio) = &clip.kind
+                    && let Ok(rel) = audio.source.strip_prefix(root)
+                {
+                    let mut parts = rel.components();
+                    if let Some(pack) = parts.next() {
+                        used.insert((
+                            pack.as_os_str().to_string_lossy().into_owned(),
+                            parts.as_path().to_string_lossy().replace('\\', "/"),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    used
+}
+
+/// Plain-text credits for the factory content a project uses.
+fn project_credits(project: &Project, library: &ContentLibrary) -> String {
+    let used = project_content_refs(project);
+    if used.is_empty() {
+        return "This project uses no factory library sounds.".into();
+    }
+    let mut packs: BTreeMap<&str, usize> = BTreeMap::new();
+    for (pack, _) in &used {
+        *packs.entry(pack.as_str()).or_default() += 1;
+    }
+    let mut out = String::from("Sounds from the Rusty factory library used in this project:\n\n");
+    let mut sharealike = false;
+    for (id, count) in packs {
+        match library.pack(id) {
+            Some(pack) => {
+                let m = &pack.manifest;
+                sharealike |= m.license.sharealike;
+                out.push_str(&format!("- {} ({} file{}). {}\n", m.name, count,
+                    if count == 1 { "" } else { "s" }, m.attribution));
+                if !m.license.attribution_required {
+                    out.push_str("  (Public domain dedication; credit is voluntary.)\n");
+                }
+            }
+            None => out.push_str(&format!("- {id} ({count} files): pack not installed, credit unknown.\n")),
+        }
+    }
+    if sharealike {
+        out.push_str("\nShareAlike: if you distribute modified copies of CC BY-SA recordings themselves \
+(for example an edited sample), share them under the same licence. Music made by playing them is your \
+own work, but include the credit above.\n");
+    }
+    out
+}
+
+// ------------------------------------------------------------------ Studio integration
+
+impl Studio {
+    fn poll_factory(&mut self, ctx: &egui::Context) {
+        if self.factory.poll() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+        if self.factory.previewer.poll() {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
+        let used = project_multisamplers(&self.project);
+        for sfz in &used {
+            self.multi_samples.request(sfz);
+        }
+        let (loaded, busy) = self.multi_samples.poll();
+        if loaded {
+            self.soundfont_rebuild_pending = true;
+        }
+        if busy {
+            ctx.request_repaint_after(Duration::from_millis(60));
+        }
+        if !busy && self.multi_samples.slots.len() > used.len() {
+            self.multi_samples.retain(&used);
+        }
+    }
+
+    /// Load a factory multisample instrument on the selected MIDI track, or a
+    /// new one.
+    fn load_factory_instrument(&mut self, target: Option<u64>, pack: &str, sfz: &str, name: &str) {
+        if self.recorder.is_some() || self.midi_take.is_some() {
+            self.status = "Finish the take before changing devices".into();
+            return;
+        }
+        let track_id = match target.filter(|id| {
+            self.project.tracks.iter().any(|t| t.id == *id && t.kind == TrackKind::Midi)
+        }) {
+            Some(id) => id,
+            None => {
+                self.add_midi_track();
+                let Some(id) = self.selected_track else { return };
+                id
+            }
+        };
+        let state = MultiSamplerState {
+            sfz: Some(SampleRef::Content { pack: pack.into(), path: sfz.into() }),
+            name: name.to_string(),
+            ..MultiSamplerState::default()
+        };
+        if let Some(track) = self.project.track_mut(track_id) {
+            track.instrument = Some(BuiltinInstrument::multisampler(state));
+            track.name = name.to_string();
+            if let Some(insert) = track.live_clap_mut() {
+                insert.enabled = false;
+            }
+        }
+        self.multi_handles.remove(&track_id);
+        self.selected_track = Some(track_id);
+        self.detail = Detail::Channel;
+        self.dirty = true;
+        self.soundfont_rebuild_pending = true;
+        self.status = format!("Loading {name}…");
+    }
+
+    /// Load a factory kit into a DRUM RACK on the selected MIDI track or a new one.
+    fn load_factory_kit(&mut self, target: Option<u64>, pack: &str, kit: &daw_core::content::KitDef) {
+        let target = target.filter(|id| {
+            self.project.tracks.iter().any(|t| t.id == *id && t.kind == TrackKind::Midi)
+        });
+        self.load_native_device(target, DRUM_RACK_BANK);
+        let Some(track_id) = self.selected_track else { return };
+        let rack = drum_rack_from_content_kit(pack, kit);
+        if let Some(track) = self.project.track_mut(track_id) {
+            if let Some(instrument) = track.instrument.as_mut() {
+                instrument.drum_rack = Some(rack);
+            }
+            track.name = kit.name.clone();
+        }
+        self.drum_rack_handles.remove(&track_id);
+        self.soundfont_rebuild_pending = true;
+        self.status = format!("{} loaded in a DRUM RACK", kit.name);
+    }
+
+    /// The FACTORY section of the Library.
+    fn factory_browser(&mut self, ui: &mut egui::Ui, query: &str) {
+        let Some(library) = self.factory.library.clone() else {
+            ui.label(egui::RichText::new("READING THE FACTORY LIBRARY…").font(eg_mono(10.0)).color(EG_ASH));
+            return;
+        };
+        if library.packs.is_empty() {
+            eg_group_row(ui, "factory library", Some(0));
+            ui.label(egui::RichText::new("No factory packs are installed.").size(11.0).color(STUDIO_TEXT));
+            ui.label(egui::RichText::new(format!(
+                "Install them with tools/content/rusty_content.py build --tier core. They go to {}.",
+                library.root.display())).size(10.5).color(STUDIO_DIM));
+            return;
+        }
+        // ---- filter keys
+        let key = |ui: &mut egui::Ui, label: &str, on: bool, hint: &str| {
+            eg_key(ui, ("factory-filter", label), Vec2::new(0.0_f32.max(label.len() as f32 * 7.0 + 14.0), 20.0),
+                label, on, EgKeyStyle::Toggle).on_hover_text(hint).clicked()
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
+            for (kind, label, hint) in [
+                (FactoryKind::All, "ALL", "Everything in the factory library."),
+                (FactoryKind::Instruments, "INSTR", "Playable multisampled instruments (MULTI-SAMPLER)."),
+                (FactoryKind::Kits, "KITS", "Ready-made DRUM RACK kits."),
+                (FactoryKind::OneShots, "SHOTS", "One-shot samples."),
+                (FactoryKind::Loops, "LOOPS", "Loops and ambience beds."),
+                (FactoryKind::Favourites, "★", "Your favourite sounds."),
+                (FactoryKind::Recent, "RECENT", "Sounds you used recently."),
+            ] {
+                if key(ui, label, self.factory.kind == kind, hint) {
+                    self.factory.kind = kind;
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
+            for (licence, label, hint) in [
+                (FactoryLicence::Any, "ANY LICENCE", "Show every licence."),
+                (FactoryLicence::Cc0, "CC0", "Public domain: no conditions."),
+                (FactoryLicence::By, "CC BY", "Free to use; credit the author when you share your work."),
+                (FactoryLicence::BySa, "CC BY-SA", "Credit the author; modified copies of the recordings must stay CC BY-SA."),
+            ] {
+                if key(ui, label, self.factory.licence == licence, hint) {
+                    self.factory.licence = licence;
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            let packs = library.packs.iter().map(|p| (p.manifest.id.clone(), p.manifest.name.clone()));
+            let current = self.factory.pack.as_ref().and_then(|id| library.pack(id)).map_or("All packs".to_string(), |p| p.manifest.name.clone());
+            egui::ComboBox::from_id_salt("factory_pack")
+                .selected_text(current)
+                .width(ui.available_width() * 0.55)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.factory.pack, None, "All packs");
+                    for (id, name) in packs {
+                        ui.selectable_value(&mut self.factory.pack, Some(id), name);
+                    }
+                });
+            let mut families: BTreeSet<String> = BTreeSet::new();
+            for pack in &library.packs {
+                families.extend(pack.manifest.instruments.iter().map(|i| i.family.clone()));
+                families.extend(pack.assets.iter().filter(|a| a.kind != "zone").map(|a| a.family.clone()));
+            }
+            egui::ComboBox::from_id_salt("factory_family")
+                .selected_text(self.factory.family.clone().unwrap_or_else(|| "All families".into()))
+                .width(ui.available_width())
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.factory.family, None, "All families");
+                    for family in families.into_iter().filter(|f| !f.is_empty()) {
+                        ui.selectable_value(&mut self.factory.family, Some(family.clone()), family);
+                    }
+                });
+        });
+        ui.add_space(4.0);
+        self.factory.refresh_rows(query);
+        let rows = self.factory.rows.clone();
+        eg_group_row(ui, &format!("factory · {} packs", library.packs.len()), Some(rows.len()));
+
+        // ---- virtualised list
+        let list_height = (ui.available_height() - 190.0).max(160.0);
+        let selected_track = self.selected_track;
+        let mut action: Option<(FactoryRow, bool)> = None; // (row, activate)
+        egui::ScrollArea::vertical()
+            .id_salt("factory_rows")
+            .max_height(list_height)
+            .auto_shrink([false, false])
+            .show_rows(ui, 28.0, rows.len(), |ui, range| {
+                ui.set_max_width(ui.available_width());
+                for row in &rows[range] {
+                    let pack = row_pack(&library, *row);
+                    let lic = pack.manifest.license.short();
+                    let selected = self.factory.selected == Some(*row);
+                    let response = match *row {
+                        FactoryRow::Instrument(_, i) => {
+                            let inst = &pack.manifest.instruments[i as usize];
+                            let r = eg_list_row(ui, EgGlyph::Square, &format!("{} · {}", pack.manifest.name, inst.name), "INSTR", selected, true)
+                                .help("INSTRUMENT", format!("{} ({}, {}). Click to select, double-click or drag onto a MIDI track to play it in a MULTI-SAMPLER.",
+                                    inst.name, pack.manifest.name, lic));
+                            r.dnd_set_drag_payload(LibraryItem::FactoryInstrument(pack.manifest.id.clone(), inst.sfz.clone(), format!("{} {}", pack.manifest.name, inst.name)));
+                            r
+                        }
+                        FactoryRow::Kit(_, k) => {
+                            let kit = &pack.manifest.kits[k as usize];
+                            let r = eg_list_row(ui, EgGlyph::Circle, &kit.name, "KIT", selected, true)
+                                .help("DRUM KIT", format!("{} pads from {} ({}). Double-click or drag onto a MIDI track to load it in a DRUM RACK.",
+                                    kit.pads.len(), pack.manifest.name, lic));
+                            r.dnd_set_drag_payload(LibraryItem::FactoryKit(pack.manifest.id.clone(), k as usize));
+                            r
+                        }
+                        FactoryRow::Sound(_, a) => {
+                            let asset = &pack.assets[a as usize];
+                            let star = if self.factory.favourites.contains(&asset.id) { "★ " } else { "" };
+                            let tag = match (asset.bpm, asset.kind.as_str()) {
+                                (Some(bpm), _) => format!("{bpm:.0} BPM"),
+                                (None, "loop") => "LOOP".into(),
+                                _ => lic.clone(),
+                            };
+                            let r = eg_list_row(ui, EgGlyph::Wave, &format!("{star}{}", asset.name), &tag, selected, true)
+                                .help("SAMPLE", format!("{} · {} · {}. Click to audition. Drag onto an audio track, a drum pad or the Sampler. Double-click to place it on an audio track.",
+                                    asset.name, pack.manifest.name, lic));
+                            if let Some(path) = pack.file(&asset.path) {
+                                r.dnd_set_drag_payload(LibraryItem::FactorySample(pack.manifest.id.clone(), asset.path.clone(), path));
+                            }
+                            r
+                        }
+                    };
+                    if response.double_clicked() {
+                        action = Some((*row, true));
+                    } else if response.clicked() {
+                        action = Some((*row, false));
+                    }
+                }
+            });
+        if let Some((row, activate)) = action {
+            self.factory.selected = Some(row);
+            let pack = row_pack(&library, row);
+            let pack_id = pack.manifest.id.clone();
+            match row {
+                FactoryRow::Sound(_, a) => {
+                    let asset = &pack.assets[a as usize];
+                    let id = asset.id.clone();
+                    if let Some(path) = pack.file(&asset.path) {
+                        if activate {
+                            self.import_audio(path);
+                            self.factory.remember(&id);
+                        } else if self.factory.auto_audition {
+                            self.factory.previewer.set_volume(self.factory.volume);
+                            self.factory.previewer.play(path);
+                        }
+                    }
+                }
+                FactoryRow::Instrument(_, i) if activate => {
+                    let inst = pack.manifest.instruments[i as usize].clone();
+                    let name = format!("{} {}", pack.manifest.name, inst.name);
+                    self.load_factory_instrument(selected_track, &pack_id, &inst.sfz, name.trim());
+                }
+                FactoryRow::Kit(_, k) if activate => {
+                    let kit = pack.manifest.kits[k as usize].clone();
+                    self.load_factory_kit(selected_track, &pack_id, &kit);
+                }
+                _ => {}
+            }
+        }
+        ui.add_space(6.0);
+        self.factory_info(ui, &library);
+    }
+
+    /// Details, audition and licence of the selected factory row.
+    fn factory_info(&mut self, ui: &mut egui::Ui, library: &ContentLibrary) {
+        let Some(row) = self.factory.selected else {
+            ui.horizontal(|ui| {
+                if ui.small_button("Credits & licences").clicked() {
+                    self.factory.show_credits = true;
+                }
+                ui.label(egui::RichText::new(format!("{} sounds · index {:.0} ms",
+                    library.asset_count(), self.factory.index_ms)).size(10.0).color(STUDIO_DIM));
+            });
+            return;
+        };
+        if !matches!(row, FactoryRow::Instrument(p, _) | FactoryRow::Kit(p, _) | FactoryRow::Sound(p, _) if (p as usize) < library.packs.len()) {
+            self.factory.selected = None;
+            return;
+        }
+        let pack = row_pack(library, row);
+        let m = &pack.manifest;
+        let frame = egui::Frame::new().fill(EG_CARBON).stroke(Stroke::new(1.0_f32, EG_LINE))
+            .inner_margin(egui::Margin::same(8)).corner_radius(3.0);
+        frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let title = match row {
+                FactoryRow::Instrument(_, i) => m.instruments[i as usize].name.clone(),
+                FactoryRow::Kit(_, k) => m.kits[k as usize].name.clone(),
+                FactoryRow::Sound(_, a) => pack.assets[a as usize].name.clone(),
+            };
+            ui.label(egui::RichText::new(title).size(12.0).color(EG_BONE));
+            ui.label(egui::RichText::new(format!("{} · {}", m.name, m.publisher)).size(10.0).color(STUDIO_DIM));
+            if let FactoryRow::Sound(_, a) = row {
+                let asset: &AssetRecord = &pack.assets[a as usize];
+                // Waveform of the auditioned file.
+                let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::click());
+                let painter = ui.painter_at(rect);
+                painter.rect_filled(rect, 2.0, EG_VOID);
+                let path = pack.file(&asset.path);
+                if let Some((peak_path, peaks, _)) = &self.factory.previewer.peaks
+                    && Some(peak_path) == path.as_ref()
+                {
+                    let n = peaks.len().max(1);
+                    for (i, peak) in peaks.iter().enumerate() {
+                        let x = rect.left() + (i as f32 + 0.5) * rect.width() / n as f32;
+                        let h = (peak.min(1.0) * rect.height() * 0.48).max(0.5);
+                        painter.line_segment([Pos2::new(x, rect.center().y - h), Pos2::new(x, rect.center().y + h)],
+                            Stroke::new(1.0_f32, EG_EMBER.gamma_multiply(0.8)));
+                    }
+                    if let Some(progress) = self.factory.previewer.progress() {
+                        let x = rect.left() + progress.clamp(0.0, 1.0) * rect.width();
+                        painter.line_segment([Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())], Stroke::new(1.0_f32, EG_BONE));
+                    }
+                } else {
+                    painter.text(rect.center(), egui::Align2::CENTER_CENTER, "CLICK TO AUDITION", eg_mono(9.0), EG_SMOKE);
+                }
+                if response.clicked() && let Some(path) = path.clone() {
+                    self.factory.previewer.set_volume(self.factory.volume);
+                    self.factory.previewer.play(path);
+                }
+                let mut facts = Vec::new();
+                if let Some(rate) = asset.sample_rate { facts.push(format!("{:.1} kHz", rate as f32 / 1000.0)); }
+                if let Some(bits) = asset.bit_depth { facts.push(format!("{bits}-bit")); }
+                if let Some(ch) = asset.channels { facts.push(if ch == 1 { "mono".into() } else { "stereo".into() }); }
+                if let Some(d) = asset.duration_s { facts.push(format!("{d:.2} s")); }
+                if let Some(bpm) = asset.bpm { facts.push(format!("{bpm:.0} BPM ({})", asset.bpm_source.as_deref().unwrap_or("source"))); }
+                if let Some(key) = &asset.key { facts.push(key.clone()); }
+                ui.label(egui::RichText::new(facts.join(" · ")).font(eg_mono(9.0)).color(EG_ASH));
+                ui.label(egui::RichText::new(if asset.modified {
+                    format!("Modified upstream: {}", asset.processing.as_deref().unwrap_or("see pack"))
+                } else {
+                    "Unmodified copy of the upstream file.".into()
+                }).size(9.5).color(STUDIO_DIM));
+                ui.horizontal(|ui| {
+                    let fav = self.factory.favourites.contains(&asset.id);
+                    if ui.small_button(if fav { "★ Favourite" } else { "☆ Favourite" }).clicked() {
+                        if fav { self.factory.favourites.remove(&asset.id); } else { self.factory.favourites.insert(asset.id.clone()); }
+                        self.factory.save_prefs();
+                    }
+                    if ui.small_button("■ Stop").clicked() {
+                        self.factory.previewer.stop();
+                    }
+                    if ui.add(egui::Slider::new(&mut self.factory.volume, 0.0..=1.0).show_value(false))
+                        .on_hover_text("Audition volume").changed() {
+                        self.factory.previewer.set_volume(self.factory.volume);
+                    }
+                    ui.checkbox(&mut self.factory.auto_audition, "Auto").on_hover_text("Play a sound when you click it.");
+                });
+                if let Some(error) = &self.factory.previewer.error {
+                    ui.label(egui::RichText::new(format!("Audition: {error}")).size(9.5).color(EG_REC));
+                }
+            }
+            let lic = &m.license;
+            let licence_line = if lic.id == "CC0-1.0" {
+                "CC0: public domain. No conditions; credit is welcome.".to_string()
+            } else if lic.sharealike {
+                format!("{}: credit required. Modified copies of the recordings must stay {}.", lic.short(), lic.short())
+            } else {
+                format!("{}: free to use; credit the author when you share your work.", lic.short())
+            };
+            ui.label(egui::RichText::new(licence_line).size(10.0).color(if lic.sharealike { EG_EMBER } else { EG_ASH }));
+            ui.horizontal(|ui| {
+                if ui.small_button("Credits & licences").clicked() {
+                    self.factory.show_credits = true;
+                }
+                if !m.homepage.is_empty() {
+                    ui.hyperlink_to("Source", &m.homepage);
+                }
+            });
+        });
+    }
+
+    /// The Credits & Licences window.
+    fn factory_credits_window(&mut self, ctx: &egui::Context) {
+        if !self.factory.show_credits {
+            return;
+        }
+        let mut open = true;
+        let library = self.factory.library.clone();
+        egui::Window::new("Credits & licences")
+            .open(&mut open)
+            .default_size(Vec2::new(620.0, 520.0))
+            .vscroll(true)
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new("Rusty's code is GPL-3.0-or-later. The factory sounds below are separate works by \
+the people named, each under its own licence. Rusty does not put any licence on the music you make.").size(11.0));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Credits for this project").on_hover_text("List the factory sounds this project uses and the credit each needs.").clicked()
+                        && let Some(library) = &library
+                    {
+                        self.factory.credits_text = Some(project_credits(&self.project, library));
+                    }
+                    if let Some(text) = &self.factory.credits_text
+                        && ui.button("Copy").clicked()
+                    {
+                        ui.ctx().copy_text(text.clone());
+                    }
+                });
+                if let Some(text) = self.factory.credits_text.as_mut() {
+                    ui.add(egui::TextEdit::multiline(text).desired_rows(6).desired_width(f32::INFINITY).font(eg_mono(10.0)));
+                }
+                ui.separator();
+                let Some(library) = &library else {
+                    ui.label("The factory library is still loading.");
+                    return;
+                };
+                if library.packs.is_empty() {
+                    ui.label(format!("No packs installed in {}.", library.root.display()));
+                }
+                for pack in &library.packs {
+                    let m = &pack.manifest;
+                    ui.label(egui::RichText::new(&m.name).size(13.0).color(EG_BONE));
+                    ui.label(egui::RichText::new(format!("{} · {} · {} sounds · {}", m.publisher, m.license.short(),
+                        m.asset_count, format_bytes(m.installed_bytes))).size(10.0).color(STUDIO_DIM));
+                    ui.label(egui::RichText::new(&m.attribution).size(10.5));
+                    let obligations = if m.license.id == "CC0-1.0" {
+                        "No conditions. Credit is voluntary."
+                    } else if m.license.sharealike {
+                        "Credit required. If you share modified copies of these recordings, use the same licence."
+                    } else {
+                        "Credit required when you share work that uses these sounds."
+                    };
+                    ui.label(egui::RichText::new(obligations).size(10.0).color(EG_ASH));
+                    ui.horizontal(|ui| {
+                        if !m.license.url.is_empty() {
+                            ui.hyperlink_to("Licence", &m.license.url);
+                        }
+                        if !m.homepage.is_empty() {
+                            ui.hyperlink_to("Source", &m.homepage);
+                        }
+                        ui.label(egui::RichText::new(pack.dir.display().to_string()).font(eg_mono(8.5)).color(STUDIO_DIM));
+                    });
+                    ui.add_space(8.0);
+                }
+                for (dir, error) in &library.errors {
+                    ui.colored_label(EG_REC, format!("Could not read {}: {error}", dir.display()));
+                }
+            });
+        if !open {
+            self.factory.show_credits = false;
+        }
+    }
+
+    fn draw_multisampler_device(&mut self, ui: &mut egui::Ui, track_id: u64) {
+        let Some(state) = self.project.tracks.iter().find(|t| t.id == track_id)
+            .and_then(|t| t.instrument.as_ref()).and_then(|i| i.multisampler.clone()) else { return };
+        let mut edited = state.clone();
+        let status = state.sfz.as_ref().map(|sfz| self.multi_samples.status(sfz));
+        let voices = self.multi_handles.get(&track_id)
+            .map_or(0, |h| h.active_voices.load(Ordering::Relaxed));
+        if voices > 0 || matches!(status, Some(MultiStatus::Loading(..))) {
+            ui.ctx().request_repaint_after(Duration::from_millis(60));
+        }
+        let mut changed = false;
+        chassis_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let subtitle = match &status {
+                    Some(MultiStatus::Ready(set)) => format!("{} ZONES · {:.0} MB · {} VOICES", set.zones.len(),
+                        set.memory_bytes as f64 / 1e6, voices),
+                    Some(MultiStatus::Loading(done, total)) => format!("LOADING {done}/{total}"),
+                    Some(MultiStatus::Failed(_)) => "NOT LOADED".into(),
+                    None => "NO INSTRUMENT".into(),
+                };
+                chassis_title(ui, "MULTI-SAMPLER", &format!("{} · {subtitle}", state.name.to_uppercase()), voices > 0);
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                changed |= chassis_knob(ui, "ms-gain", "GAIN", &mut edited.gain, 0.0..=2.0, 1.0,
+                    |v| format!("{:+.1} dB", 20.0 * v.max(1e-4).log10()), "Output level.");
+                changed |= chassis_knob(ui, "ms-tune", "TUNE", &mut edited.tune_st, -24.0..=24.0, 0.0,
+                    |v| format!("{v:+.0} ST"), "Transpose the whole instrument in semitones.");
+                changed |= chassis_knob(ui, "ms-rel", "RELEASE", &mut edited.release_scale, 0.1..=4.0, 1.0,
+                    |v| format!("×{v:.2}"), "Scale every zone's release time.");
+                changed |= chassis_knob(ui, "ms-vel", "VELOCITY", &mut edited.velocity_sens, 0.0..=1.0, 1.0,
+                    |v| format!("{:.0}%", v * 100.0), "How much key velocity changes the level (the instrument's own layers still switch by velocity).");
+            });
+            match &status {
+                Some(MultiStatus::Ready(set)) => {
+                    if !set.missing.is_empty() {
+                        ui.colored_label(EG_REC, format!("{} samples could not be read; their zones are silent.", set.missing.len()));
+                    }
+                    if set.unsupported.is_empty() {
+                        ui.label(egui::RichText::new("Every SFZ feature this instrument uses is supported.").size(10.0).color(EG_CHASSIS_INK));
+                    } else {
+                        let list = set.unsupported.keys().take(12).cloned().collect::<Vec<_>>().join(", ");
+                        ui.label(egui::RichText::new(format!("Ignored SFZ features: {list}")).size(10.0).color(CHASSIS_DIM))
+                            .on_hover_text("Rusty plays the zones, velocity layers, round robins, release samples, pedal, loops and choke groups. These extra opcodes are not played yet.");
+                    }
+                    for note in &set.approximations {
+                        ui.label(egui::RichText::new(note).size(10.0).color(CHASSIS_DIM));
+                    }
+                }
+                Some(MultiStatus::Failed(error)) => {
+                    ui.colored_label(EG_REC, format!("Could not load: {error}"));
+                    ui.label(egui::RichText::new("Install or repair the pack with tools/content/rusty_content.py, then reopen the project.").size(10.0).color(CHASSIS_DIM));
+                }
+                _ => {}
+            }
+            if let Some(SampleRef::Content { pack, .. }) = &state.sfz
+                && let Some(library) = &self.factory.library
+                && let Some(installed) = library.pack(pack)
+            {
+                ui.label(egui::RichText::new(format!("{} · {}", installed.manifest.attribution, installed.manifest.license.short()))
+                    .size(9.5).color(CHASSIS_DIM));
+            }
+        });
+        if changed {
+            if let Some(handle) = self.multi_handles.get(&track_id) {
+                handle.set(&edited);
+            }
+            if let Some(instrument) = self.project.track_mut(track_id).and_then(|t| t.instrument.as_mut()) {
+                instrument.multisampler = Some(edited);
+            }
+            self.dirty = true;
+        }
+    }
+}
+
+/// Build the MULTI-SAMPLER source for a graph node (studio_instrument_sources.rs).
+fn build_multisampler_source(
+    cache: &mut MultiSampleCache,
+    handles: &mut HashMap<u64, MultiSamplerHandle>,
+    sample_rate: u32,
+    track_id: u64,
+    state: &MultiSamplerState,
+    wait: bool,
+) -> Option<Source> {
+    let set = cache.get(state.sfz.as_ref()?, wait)?;
+    let handle = handles
+        .entry(track_id)
+        .or_insert_with(|| MultiSamplerShared::new(state))
+        .clone();
+    handle.set(state);
+    Some(Source::SoundFont {
+        instrument: Box::new(MultiSamplerInstrument::new(sample_rate, set, handle)),
+    })
+}
+
+#[cfg(test)]
+mod factory_tests {
+    use super::*;
+    use daw_core::content::{KitDef, KitPadDef};
+
+    #[test]
+    fn content_kits_fill_gm_pads_and_keep_chokes() {
+        let kit = KitDef {
+            name: "Test".into(),
+            pads: vec![
+                KitPadDef { note: 36, path: "k.wav".into(), role: "kick".into(), choke: None },
+                KitPadDef { note: 42, path: "ch.wav".into(), role: "closed hat".into(), choke: Some(1) },
+                KitPadDef { note: 70, path: "x.wav".into(), role: "perc".into(), choke: None },
+            ],
+            mapping: String::new(),
+        };
+        let rack = drum_rack_from_content_kit("pack", &kit);
+        assert_eq!(rack.pads[0].sample, Some(SampleRef::Content { pack: "pack".into(), path: "k.wav".into() }));
+        assert_eq!(rack.pads[6].choke, Some(1));
+        assert!(rack.pads.iter().any(|p| p.sample == Some(SampleRef::Content { pack: "pack".into(), path: "x.wav".into() })),
+            "a note outside the pads still gets a pad");
+    }
+
+    #[test]
+    fn licence_filter_separates_families() {
+        assert!(FactoryLicence::Cc0.accepts("CC0-1.0"));
+        assert!(FactoryLicence::By.accepts("CC-BY-4.0"));
+        assert!(!FactoryLicence::By.accepts("CC-BY-SA-3.0"));
+        assert!(FactoryLicence::BySa.accepts("CC-BY-SA-3.0"));
+    }
+
+    #[test]
+    fn search_over_twenty_thousand_sounds_is_fast() {
+        let assets: Vec<AssetRecord> = (0..20_000)
+            .map(|i| AssetRecord {
+                id: format!("p:{i}"),
+                path: format!("Drums/kick-{i}.wav"),
+                name: format!("Kick {i}"),
+                kind: if i % 3 == 0 { "loop".into() } else { "one-shot".into() },
+                family: "Drums".into(),
+                tags: vec!["kick".into(), "punchy".into()],
+                ..Default::default()
+            })
+            .collect();
+        let library = ContentLibrary {
+            root: PathBuf::from("/c"),
+            packs: vec![InstalledPack {
+                dir: PathBuf::from("/c/p"),
+                manifest: daw_core::content::PackManifest { id: "p".into(), name: "P".into(), ..Default::default() },
+                assets,
+            }],
+            errors: Vec::new(),
+        };
+        let mut ui = FactoryUi { library: Some(Arc::new(library)), ..FactoryUi::default() };
+        let started = std::time::Instant::now();
+        ui.refresh_rows("kick 19");
+        let elapsed = started.elapsed();
+        let expected = (0..20_000).filter(|i| i.to_string().contains("19")).count();
+        assert_eq!(ui.rows.len(), expected);
+        ui.kind = FactoryKind::Loops;
+        ui.refresh_rows("");
+        assert_eq!(ui.rows.len(), 6_667);
+        assert!(elapsed < Duration::from_millis(250), "search took {elapsed:?}");
+    }
+
+    #[test]
+    fn project_credits_name_each_pack_and_sharealike() {
+        let mut project = Project::new("t", Tempo::from_bpm(120.0).unwrap());
+        let mut track = Track::new(1, "Kit", TrackKind::Midi);
+        let mut rack = DrumRackState::default();
+        rack.pads[0].sample = Some(SampleRef::Content { pack: "sa".into(), path: "k.wav".into() });
+        track.instrument = Some(BuiltinInstrument::drum_rack(rack));
+        project.tracks.push(track);
+        let library = ContentLibrary {
+            root: PathBuf::from("/c"),
+            packs: vec![InstalledPack {
+                dir: PathBuf::from("/c/sa"),
+                manifest: daw_core::content::PackManifest {
+                    id: "sa".into(),
+                    name: "Share Kit".into(),
+                    attribution: "Share Kit by Someone, CC BY-SA 3.0.".into(),
+                    license: daw_core::content::PackLicense { id: "CC-BY-SA-3.0".into(), sharealike: true, attribution_required: true, url: String::new() },
+                    ..Default::default()
+                },
+                assets: Vec::new(),
+            }],
+            errors: Vec::new(),
+        };
+        let text = project_credits(&project, &library);
+        assert!(text.contains("Share Kit by Someone"), "{text}");
+        assert!(text.contains("ShareAlike"), "{text}");
+    }
+}

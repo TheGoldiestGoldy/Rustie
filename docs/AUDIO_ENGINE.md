@@ -36,6 +36,12 @@ UI / control thread
 - Atomic callback count, rendered/project frames, command overflows, generated peak, block peak, *predicted callback-to-output delay*.
 - Linux real-time scheduling negotiation outside the callback, using existing scheduling permissions/RTKit fallback.
 
+## Stress harness (marathon 04)
+
+`examples/stress.rs` renders beat-making projects headless through `process_interleaved_at` in 128-frame callbacks and prints each callback's time as a share of the 2.667 ms deadline: `beat` (16 tracks: DRUM RACK, SAMPLER, native synths, audio loops, EQ8 + COMP everywhere, two reverbs, bass keyed from the kick), `big` (128 tracks), `churn` (`beat` plus a live graph swap every 100 ms, a sequencer swap every 250 ms and 200 live notes/s, compared with an untouched render), `session` (48 clips relaunching every 1/16) and `automation` / `big-automation`. `--threads 0,1,3` picks the render workers. `AudioGraph::render_block_profiled` gives per-node render time for the profile table; it is a diagnostic, never called by the callback. Re-run it after merges that touch the engine.
+
+Measured on 1 December: a 16-track beat costs about 14% of one core; 128 tracks about 110% (fits only with workers); any running gain or pan ramp sends the whole graph down the per-frame path, which is single-threaded (128 tracks with automation: 133% of a core whatever the worker count).
+
 ## Multi-core rendering (maturity 1, fourth stage)
 
 Blocks render level by level. A node's level is one more than the deepest node it reads (audio routes and sidechain keys), so the nodes of a level are independent: typically every track is level 0, groups and returns level 1, and the master last. Block rendering pulls inputs (each node sums its incoming routes and keys from earlier nodes' output blocks), so two nodes of one level never write the same memory. Each route's delay line belongs to its destination.

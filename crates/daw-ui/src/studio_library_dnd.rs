@@ -15,6 +15,12 @@ enum LibraryItem {
     Sample(PathBuf),
     /// A Standard MIDI File.
     Midi(PathBuf),
+    /// A factory pack sound: pack id, path in the pack, resolved file.
+    FactorySample(String, String, PathBuf),
+    /// A factory multisample instrument: pack id, SFZ path, display name.
+    FactoryInstrument(String, String, String),
+    /// A factory drum kit: pack id and kit index.
+    FactoryKit(String, usize),
 }
 
 impl LibraryItem {
@@ -29,6 +35,9 @@ impl LibraryItem {
                 .map_or_else(|| (*bank).to_string(), |device| device.name.to_string()),
             Self::Effect(kind) => kind.label().to_string(),
             Self::Plugin(path) | Self::Sample(path) | Self::Midi(path) => file(path),
+            Self::FactorySample(_, _, path) => file(path),
+            Self::FactoryInstrument(_, _, name) => name.clone(),
+            Self::FactoryKit(pack, kit) => format!("{pack} kit {}", kit + 1),
         }
     }
 }
@@ -49,6 +58,10 @@ fn library_item_accepts(item: &LibraryItem, kind: Option<TrackKind>) -> bool {
         (LibraryItem::Sample(_), _) => false,
         (LibraryItem::Midi(_), Some(TrackKind::Midi) | None) => true,
         (LibraryItem::Midi(_), _) => false,
+        (LibraryItem::FactorySample(..), Some(TrackKind::Audio) | None) => true,
+        (LibraryItem::FactorySample(..), _) => false,
+        (LibraryItem::FactoryInstrument(..) | LibraryItem::FactoryKit(..), Some(TrackKind::Midi) | None) => true,
+        (LibraryItem::FactoryInstrument(..) | LibraryItem::FactoryKit(..), _) => false,
     }
 }
 
@@ -100,10 +113,11 @@ impl Studio {
         }
         if !library_item_accepts(&item, kind) {
             self.status = match item {
-                LibraryItem::Instrument(_) | LibraryItem::Native(_) | LibraryItem::Device(..) => {
+                LibraryItem::Instrument(_) | LibraryItem::Native(_) | LibraryItem::Device(..)
+                | LibraryItem::FactoryInstrument(..) | LibraryItem::FactoryKit(..) => {
                     "Instruments go on MIDI tracks".into()
                 }
-                LibraryItem::Sample(_) => "Audio files go on Audio tracks".into(),
+                LibraryItem::Sample(_) | LibraryItem::FactorySample(..) => "Audio files go on Audio tracks".into(),
                 LibraryItem::Midi(_) => "MIDI files go on MIDI tracks or empty space".into(),
                 _ => "Drop effects onto a track, the FX chain or a mixer strip".into(),
             };
@@ -141,6 +155,27 @@ impl Studio {
                 self.import_audio(path);
             }
             LibraryItem::Midi(path) => self.import_midi_file(&path, target),
+            LibraryItem::FactorySample(pack, rel, path) => {
+                if target.is_none() {
+                    self.selected_track = None;
+                }
+                self.import_audio(path);
+                if let Some(asset) = self.factory.library.as_ref().and_then(|l| l.pack(&pack))
+                    .and_then(|p| p.assets.iter().find(|a| a.path == rel)).map(|a| a.id.clone())
+                {
+                    self.factory.remember(&asset);
+                }
+            }
+            LibraryItem::FactoryInstrument(pack, sfz, name) => {
+                self.load_factory_instrument(target, &pack, &sfz, &name);
+            }
+            LibraryItem::FactoryKit(pack, index) => {
+                let kit = self.factory.library.as_ref().and_then(|l| l.pack(&pack))
+                    .and_then(|p| p.manifest.kits.get(index)).cloned();
+                if let Some(kit) = kit {
+                    self.load_factory_kit(target, &pack, &kit);
+                }
+            }
         }
     }
 }

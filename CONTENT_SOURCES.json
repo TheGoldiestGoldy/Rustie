@@ -1,0 +1,895 @@
+{
+  "schema": 1,
+  "about": "Registry of third-party sound sources for Rusty's factory content. Only CC0-1.0, CC-BY-* and CC-BY-SA-* are accepted. Each entry is pinned to an exact upstream commit or an archive with a verified checksum. tools/content/rusty_content.py reads this file. A source's status says whether it ships, and why not when it doesn't. Licence fields describe the AUDIO, verified from the evidence named in license_evidence, not the repository's software licence.",
+  "allowed_licenses": [
+    "CC0-1.0",
+    "CC-BY-3.0",
+    "CC-BY-4.0",
+    "CC-BY-SA-3.0",
+    "CC-BY-SA-4.0"
+  ],
+  "sources": [
+    {
+      "id": "stargate-sample-pack",
+      "name": "Stargate DAW Sample Pack",
+      "publisher": "Stargate DAW contributors (Fugue State Audio, Karoryfer Samples, microlag, Versilian Studios, Freesound CC0 uploaders, Stargate DAW team)",
+      "homepage": "https://github.com/stargatedaw/stargate-sample-pack",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "license_evidence": {
+        "file": "LICENSE",
+        "must_contain": [
+          "CC0 1.0 Universal"
+        ]
+      },
+      "fetch": {
+        "type": "git",
+        "url": "https://github.com/stargatedaw/stargate-sample-pack",
+        "commit": "dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+        "paths": [
+          "LICENSE",
+          "README.md",
+          "stargate-sample-pack"
+        ]
+      },
+      "tier": "core",
+      "status": "approved",
+      "pack": {
+        "id": "stargate-sample-pack",
+        "name": "Stargate Sample Pack",
+        "category": "Rustie Electronic Drums",
+        "description": "Crowd-sourced CC0 drums, percussion, loops, vocal one-shots and found sounds from the Stargate DAW project.",
+        "attribution": "Stargate DAW Sample Pack (https://github.com/stargatedaw/stargate-sample-pack), CC0 1.0. Contributors: Fugue State Audio, Karoryfer Samples, microlag, Versilian Studios (Sam Gossner), Freesound CC0 uploaders and the Stargate DAW team.",
+        "assets": [
+          {
+            "glob": "stargate-sample-pack/**/[Ll]oops/**",
+            "kind": "loop",
+            "family": "Loops"
+          },
+          {
+            "glob": "stargate-sample-pack/microlag/One-Shots/Vocals/**",
+            "kind": "one-shot",
+            "family": "Vocals"
+          },
+          {
+            "glob": "stargate-sample-pack/fugue-state-audio/found-sounds/**",
+            "kind": "one-shot",
+            "family": "Foley"
+          },
+          {
+            "glob": "stargate-sample-pack/fugue-state-audio/guitar-fx/**",
+            "kind": "one-shot",
+            "family": "FX"
+          },
+          {
+            "glob": "stargate-sample-pack/fugue-state-audio/synth-fx/**",
+            "kind": "one-shot",
+            "family": "FX"
+          },
+          {
+            "glob": "stargate-sample-pack/microlag/One-Shots/FX/**",
+            "kind": "one-shot",
+            "family": "FX"
+          },
+          {
+            "glob": "stargate-sample-pack/stargate/noise/**",
+            "kind": "one-shot",
+            "family": "FX"
+          },
+          {
+            "glob": "stargate-sample-pack/**",
+            "kind": "one-shot",
+            "family": "Drums"
+          }
+        ],
+        "kits": [
+          {
+            "name": "Fugue State Electro",
+            "from": "stargate-sample-pack/fugue-state-audio/drums",
+            "group_by": "prefix"
+          },
+          {
+            "name": "Karoryfer Acoustic",
+            "from": "stargate-sample-pack/karoryfer",
+            "variants": 3
+          },
+          {
+            "name": "Freesound Mix",
+            "from": "stargate-sample-pack/freesound/drums",
+            "variants": 3
+          }
+        ]
+      }
+    },
+    {
+      "id": "phazite-sounds",
+      "name": "Phazite Sounds",
+      "publisher": "Phazite contributors (sources: Versilian Studios, Karoryfer Samples, FreePats, Sonic Pi/Freesound CC0 uploaders, EatMe, Kenney)",
+      "homepage": "https://github.com/august-byrne/phazite-sounds",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "license_evidence": {
+        "file": "pack/LICENSE.txt",
+        "must_contain": [
+          "CC0 1.0 Universal"
+        ]
+      },
+      "fetch": {
+        "type": "git",
+        "url": "https://github.com/august-byrne/phazite-sounds",
+        "commit": "bd71faf5035e8aa278ebfe3f4dc68804ae7bc5ca",
+        "paths": [
+          "LICENSE.txt",
+          "README.md",
+          "pack"
+        ]
+      },
+      "tier": "core",
+      "status": "approved",
+      "provenance_file": "pack/sources.json",
+      "pack": {
+        "id": "phazite-sounds",
+        "name": "Phazite Sounds",
+        "category": "Rustie Factory Essentials",
+        "description": "85 CC0 drums, 808s, loops, risers, impacts and foley, each traced to its CC0 source in sources.json.",
+        "attribution": "Phazite Sounds (https://github.com/august-byrne/phazite-sounds), CC0 1.0. Sources credited per sound in sources.json: Versilian Studios, Karoryfer Samples, FreePats (Roberto), Sonic Pi / Freesound users soneproject, Halgrimm, EcoDTR and maqsim, EatMe, Kenney.",
+        "assets": [
+          {
+            "glob": "pack/Loops/**",
+            "kind": "loop",
+            "family": "Loops"
+          },
+          {
+            "glob": "pack/808s/**",
+            "kind": "one-shot",
+            "family": "Bass"
+          },
+          {
+            "glob": "pack/FX/**",
+            "kind": "one-shot",
+            "family": "FX"
+          },
+          {
+            "glob": "pack/Foley/**",
+            "kind": "one-shot",
+            "family": "Foley"
+          },
+          {
+            "glob": "pack/Drums/**",
+            "kind": "one-shot",
+            "family": "Drums"
+          }
+        ],
+        "kits": [
+          {
+            "name": "Phazite Acoustic",
+            "from": "pack/Drums",
+            "prefer": [
+              "acoustic",
+              "big",
+              "studio",
+              "hand",
+              "floor",
+              "high",
+              "low"
+            ],
+            "variants": 1
+          },
+          {
+            "name": "Phazite Electronic",
+            "from": "pack/Drums",
+            "prefer": [
+              "electronic",
+              "analog",
+              "tight",
+              "punchy",
+              "hard"
+            ],
+            "variants": 1
+          }
+        ]
+      }
+    },
+    {
+      "id": "octal-house-core",
+      "name": "Octal Samples: house-core",
+      "publisher": "Octal contributors",
+      "homepage": "https://github.com/octalmusic/octal-samples",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "license_evidence": {
+        "file": "LICENSE",
+        "must_contain": [
+          "CC0 1.0 Universal"
+        ]
+      },
+      "fetch": {
+        "type": "git",
+        "url": "https://github.com/octalmusic/octal-samples",
+        "commit": "22d222ce36e290ba3792c776811aa9c69dcc8776",
+        "paths": [
+          "LICENSE",
+          "LICENSES.md",
+          "README.md",
+          "manifest.json",
+          "samples"
+        ]
+      },
+      "tier": "core",
+      "status": "approved",
+      "notes": "samples/cymbals/* are derivatives of uzu-drumkit recordings released under The Unlicense, which is outside Rusty's CC0/CC BY/CC BY-SA policy, so they are excluded. Every other sample is synthesized from scratch by Octal's scripts and dedicated CC0.",
+      "pack": {
+        "id": "octal-house-core",
+        "name": "Octal house-core",
+        "category": "Rustie Drum Machines",
+        "description": "Synthesized 808/909-style house drums from the Octal project, CC0.",
+        "attribution": "Octal house-core (https://github.com/octalmusic/octal-samples), CC0 1.0, by the Octal contributors.",
+        "exclude": [
+          "samples/cymbals/**"
+        ],
+        "assets": [
+          {
+            "glob": "samples/fx/**",
+            "kind": "one-shot",
+            "family": "FX"
+          },
+          {
+            "glob": "samples/**",
+            "kind": "one-shot",
+            "family": "Drums"
+          }
+        ],
+        "kits": [
+          {
+            "name": "Octal House",
+            "from": "samples",
+            "variants": 3
+          }
+        ]
+      }
+    },
+    {
+      "id": "meta-piano",
+      "name": "Meta Piano",
+      "publisher": "Meta Creative Audio team",
+      "homepage": "https://github.com/facebookincubator/Meta-open-sound",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "license_evidence": {
+        "file": "LICENSE",
+        "must_contain": [
+          "CC0 1.0 Universal"
+        ],
+        "search": true
+      },
+      "fetch": {
+        "type": "http",
+        "url": "https://github.com/facebookincubator/Meta-open-sound/releases/download/meta-piano-v1.0.0/meta-open-sound-meta-piano-wav.zip",
+        "size": 752311261
+      },
+      "tier": "core",
+      "status": "approved",
+      "pack": {
+        "id": "meta-piano",
+        "name": "Meta Piano",
+        "category": "Rustie Pianos & Keys",
+        "description": "Full 88-key upright piano, 4 velocity layers, 24-bit 48 kHz.",
+        "attribution": "Meta Piano from Meta Open Sound (https://github.com/facebookincubator/Meta-open-sound), CC0 1.0, by Meta's Creative Audio team.",
+        "assets": [
+          {
+            "glob": "**/*",
+            "kind": "zone",
+            "family": "Piano"
+          }
+        ],
+        "instruments": [
+          {
+            "sfz_glob": "**/*.sfz",
+            "family": "Piano"
+          }
+        ]
+      }
+    },
+    {
+      "id": "meta-nylon-guitar",
+      "name": "Meta Nylon Guitar",
+      "publisher": "Meta Creative Audio team",
+      "homepage": "https://github.com/facebookincubator/Meta-open-sound",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "license_evidence": {
+        "file": "LICENSE",
+        "must_contain": [
+          "CC0 1.0 Universal"
+        ],
+        "search": true
+      },
+      "fetch": {
+        "type": "http",
+        "url": "https://github.com/facebookincubator/Meta-open-sound/releases/download/meta-nylon-guitar-v1.0.0/meta-open-sound-meta-nylon-guitar-wav.zip",
+        "size": 423127309
+      },
+      "tier": "core",
+      "status": "approved",
+      "pack": {
+        "id": "meta-nylon-guitar",
+        "name": "Meta Nylon Guitar",
+        "category": "Rustie Guitars & Basses",
+        "description": "Nylon-string classical guitar, E2 to B5, three dynamic layers.",
+        "attribution": "Meta Nylon Guitar from Meta Open Sound (https://github.com/facebookincubator/Meta-open-sound), CC0 1.0, by Meta's Creative Audio team.",
+        "assets": [
+          {
+            "glob": "**/*",
+            "kind": "zone",
+            "family": "Guitar"
+          }
+        ],
+        "instruments": [
+          {
+            "sfz_glob": "**/*.sfz",
+            "family": "Guitar"
+          }
+        ]
+      }
+    },
+    {
+      "id": "meta-steel-guitar",
+      "name": "Meta Steel Guitar",
+      "publisher": "Meta Creative Audio team",
+      "homepage": "https://github.com/facebookincubator/Meta-open-sound",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "license_evidence": {
+        "file": "LICENSE",
+        "must_contain": [
+          "CC0 1.0 Universal"
+        ],
+        "search": true
+      },
+      "fetch": {
+        "type": "http",
+        "url": "https://github.com/facebookincubator/Meta-open-sound/releases/download/meta-steel-guitar-v1.0.0/meta-open-sound-meta-steel-guitar-wav.zip",
+        "size": 663385210
+      },
+      "tier": "core",
+      "status": "approved",
+      "pack": {
+        "id": "meta-steel-guitar",
+        "name": "Meta Steel Guitar",
+        "category": "Rustie Guitars & Basses",
+        "description": "Steel-string acoustic guitar, E2 to C6, three velocity layers.",
+        "attribution": "Meta Steel Guitar from Meta Open Sound (https://github.com/facebookincubator/Meta-open-sound), CC0 1.0, by Meta's Creative Audio team.",
+        "assets": [
+          {
+            "glob": "**/*",
+            "kind": "zone",
+            "family": "Guitar"
+          }
+        ],
+        "instruments": [
+          {
+            "sfz_glob": "**/*.sfz",
+            "family": "Guitar"
+          }
+        ]
+      }
+    },
+    {
+      "id": "oculus-audio-pack-1",
+      "name": "Oculus Audio Pack 1",
+      "publisher": "Oculus VR, LLC",
+      "homepage": "https://github.com/facebookincubator/Meta-open-sound/tree/main/corpora/oculus-audio-pack",
+      "license": "CC-BY-4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/",
+      "license_evidence": {
+        "file": "LICENSE",
+        "must_contain": [
+          "Attribution 4.0 International"
+        ],
+        "search": true
+      },
+      "fetch": {
+        "type": "http",
+        "url": "https://github.com/facebookincubator/Meta-open-sound/releases/download/oculus-audio-pack-v1.0.0/meta-open-sound-oculus-audio-pack-wav.zip",
+        "size": 360146596
+      },
+      "tier": "core",
+      "status": "approved",
+      "pack": {
+        "id": "oculus-audio-pack-1",
+        "name": "Oculus Audio Pack 1",
+        "category": "Rustie Foley & Sound Effects",
+        "description": "289 game and VR sound effects: footsteps, UI sets, doors, ambience loops, stings, foley.",
+        "attribution": "\"Oculus Audio Pack 01\" by Oculus VR, LLC (https://developers.meta.com/vr/downloads/package/oculus-audio-pack-1/), licensed under CC BY 4.0. Files renamed to the UCS naming convention by Meta Open Sound.",
+        "assets": [
+          {
+            "glob": "**/AMB*",
+            "kind": "loop",
+            "family": "Atmospheres"
+          },
+          {
+            "glob": "**/MUSC*",
+            "kind": "one-shot",
+            "family": "Musical stings"
+          },
+          {
+            "glob": "**/*",
+            "kind": "one-shot",
+            "family": "Foley & FX"
+          }
+        ]
+      }
+    },
+    {
+      "id": "salamander-grand-piano-v3",
+      "name": "Salamander Grand Piano V3",
+      "publisher": "Alexander Holm",
+      "homepage": "https://archive.org/details/SalamanderGrandPianoV3",
+      "license": "CC-BY-3.0",
+      "license_url": "https://creativecommons.org/licenses/by/3.0/",
+      "license_evidence": {
+        "archive_org": "SalamanderGrandPianoV3",
+        "licenseurl_contains": "creativecommons.org/licenses/by/3.0"
+      },
+      "fetch": {
+        "type": "http",
+        "url": "https://archive.org/download/SalamanderGrandPianoV3/SalamanderGrandPianoV3_48khz24bit.tar.bz2",
+        "sha1": "90dfa11fa1f812a1cd956f38e66bc82820c918aa",
+        "size": 1448107335
+      },
+      "tier": "core",
+      "status": "approved",
+      "pack": {
+        "id": "salamander-grand-piano-v3",
+        "name": "Salamander Grand Piano",
+        "category": "Rustie Pianos & Keys",
+        "description": "Yamaha C5 grand, 16 velocity layers sampled in minor thirds, release noises, 48 kHz 24-bit.",
+        "attribution": "Salamander Grand Piano V3 by Alexander Holm (https://archive.org/details/SalamanderGrandPianoV3), licensed under CC BY 3.0.",
+        "assets": [
+          {
+            "glob": "**/*",
+            "kind": "zone",
+            "family": "Piano"
+          }
+        ],
+        "instruments": [
+          {
+            "sfz_glob": "**/*.sfz",
+            "family": "Piano"
+          }
+        ]
+      }
+    },
+    {
+      "id": "salamander-drumkit",
+      "name": "Salamander Drumkit",
+      "publisher": "Alexander Holm",
+      "homepage": "https://archive.org/details/SalamanderDrumkit",
+      "license": "CC-BY-SA-3.0",
+      "license_url": "https://creativecommons.org/licenses/by-sa/3.0/",
+      "license_evidence": {
+        "archive_org": "SalamanderDrumkit",
+        "licenseurl_contains": "creativecommons.org/licenses/by-sa/3.0"
+      },
+      "fetch": {
+        "type": "http",
+        "url": "https://archive.org/download/SalamanderDrumkit/salamanderDrumkit.tar.bz2",
+        "sha1": "b16146d901ba4e22f821396362371a745e2aa935",
+        "size": 387611727
+      },
+      "tier": "core",
+      "status": "approved",
+      "pack": {
+        "id": "salamander-drumkit",
+        "name": "Salamander Drumkit",
+        "category": "Rustie Acoustic Drums",
+        "description": "Multisampled acoustic drum kit with velocity layers. Kept as its own pack because it is ShareAlike.",
+        "attribution": "Salamander Drumkit by Alexander Holm (https://archive.org/details/SalamanderDrumkit), licensed under CC BY-SA 3.0.",
+        "assets": [
+          {
+            "glob": "**/*",
+            "kind": "zone",
+            "family": "Drums"
+          }
+        ],
+        "instruments": [
+          {
+            "sfz_glob": "**/*.sfz",
+            "family": "Drums"
+          }
+        ]
+      }
+    },
+    {
+      "id": "vcsl",
+      "name": "Versilian Community Sample Library",
+      "publisher": "Versilian Studios LLC (Sam Gossner) and contributors",
+      "homepage": "https://github.com/sgossner/VCSL",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "license_evidence": {
+        "file": "README.md",
+        "must_contain": [
+          "open CC0",
+          "Creative Commons 0 license"
+        ]
+      },
+      "fetch": {
+        "type": "git",
+        "url": "https://github.com/sgossner/VCSL",
+        "commit": "dfcf4a4918771eee884b96ad4493de82ef84daf6",
+        "paths": [
+          "README.md",
+          "Aerophones",
+          "Chordophones",
+          "Electrophones",
+          "Idiophones",
+          "Membranophones"
+        ]
+      },
+      "tier": "expansion",
+      "status": "approved",
+      "pack": {
+        "id": "vcsl",
+        "name": "VCSL",
+        "category": "Rustie Acoustic Instruments",
+        "description": "Versilian Community Sample Library: winds, strings, keys, mallets, percussion and electronic instruments with SFZ mappings (sfz branch).",
+        "attribution": "Versilian Community Sample Library (https://github.com/sgossner/VCSL), CC0 1.0, by Versilian Studios LLC and contributors.",
+        "assets": [
+          {
+            "glob": "Aerophones/**",
+            "kind": "zone",
+            "family": "Winds"
+          },
+          {
+            "glob": "Chordophones/**",
+            "kind": "zone",
+            "family": "Strings"
+          },
+          {
+            "glob": "Electrophones/**",
+            "kind": "zone",
+            "family": "Electronic"
+          },
+          {
+            "glob": "Idiophones/**",
+            "kind": "zone",
+            "family": "Mallets & Percussion"
+          },
+          {
+            "glob": "Membranophones/**",
+            "kind": "zone",
+            "family": "Drums"
+          }
+        ],
+        "instruments": [
+          {
+            "sfz_glob": "Aerophones/**.sfz",
+            "family": "Winds"
+          },
+          {
+            "sfz_glob": "Chordophones/**.sfz",
+            "family": "Strings"
+          },
+          {
+            "sfz_glob": "Electrophones/**.sfz",
+            "family": "Electronic"
+          },
+          {
+            "sfz_glob": "Idiophones/**.sfz",
+            "family": "Mallets & Percussion"
+          },
+          {
+            "sfz_glob": "Membranophones/**.sfz",
+            "family": "Drums"
+          }
+        ]
+      }
+    },
+    {
+      "id": "vsco-2-ce",
+      "name": "VS Chamber Orchestra 2: Community Edition",
+      "publisher": "Versilian Studios LLC (Sam Gossner, Simon Dalzell; sample cutting by Elan Hickler/Soundemote)",
+      "homepage": "https://github.com/sgossner/VSCO-2-CE",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "license_evidence": {
+        "file": "LICENSE",
+        "must_contain": [
+          "CC0 1.0 Universal"
+        ]
+      },
+      "fetch": {
+        "type": "git",
+        "url": "https://github.com/sgossner/VSCO-2-CE",
+        "commit": "6dd651d55dde97fd4028699be9d4481f26917891",
+        "paths": [
+          "LICENSE",
+          "README.md",
+          "Readme.txt",
+          "*.sfz",
+          "Brass",
+          "Keys",
+          "Percussion",
+          "VSCO 1 Percussion",
+          "Strings",
+          "Woodwinds",
+          "Miscellania Raw"
+        ]
+      },
+      "tier": "expansion",
+      "status": "approved",
+      "pack": {
+        "id": "vsco-2-ce",
+        "name": "VSCO 2 CE",
+        "category": "Rustie Orchestral",
+        "description": "Open-source chamber orchestra: strings, brass, woodwinds, keys and percussion, with the official SFZ instruments (SFZ branch).",
+        "attribution": "VS Chamber Orchestra 2: Community Edition (https://github.com/sgossner/VSCO-2-CE), CC0 1.0, by Versilian Studios LLC: recorded by Sam Gossner and Simon Dalzell, sample cutting by Elan Hickler/Soundemote.",
+        "assets": [
+          {
+            "glob": "Brass/**",
+            "kind": "zone",
+            "family": "Brass"
+          },
+          {
+            "glob": "Keys/**",
+            "kind": "zone",
+            "family": "Keys"
+          },
+          {
+            "glob": "Percussion/**",
+            "kind": "zone",
+            "family": "Mallets & Percussion"
+          },
+          {
+            "glob": "VSCO 1 Percussion/**",
+            "kind": "zone",
+            "family": "Mallets & Percussion"
+          },
+          {
+            "glob": "Strings/**",
+            "kind": "zone",
+            "family": "Strings"
+          },
+          {
+            "glob": "Woodwinds/**",
+            "kind": "zone",
+            "family": "Winds"
+          },
+          {
+            "glob": "Miscellania Raw/**",
+            "kind": "zone",
+            "family": "Misc"
+          }
+        ],
+        "instruments": [
+          {
+            "sfz_glob": "*.sfz",
+            "family": "Orchestral"
+          }
+        ]
+      }
+    },
+    {
+      "id": "karoryfer-fashionbass",
+      "name": "Fashionbass",
+      "publisher": "Karoryfer Samples",
+      "homepage": "https://github.com/sfzinstruments/karoryfer.fashionbass",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "license_evidence": {
+        "file": "LICENSE",
+        "must_contain": [
+          "CC0 1.0 Universal"
+        ]
+      },
+      "license_note": "The LICENSE file in the pinned commit is CC0 1.0; the older readme's 'royalty-free' wording is consistent with it.",
+      "fetch": {
+        "type": "git",
+        "url": "https://github.com/sfzinstruments/karoryfer.fashionbass",
+        "commit": "0703973b300a6bacb837602be9b588ab64732a72",
+        "paths": [
+          "LICENSE",
+          "readme.txt",
+          "fashionbass.sfz",
+          "fashionbass_clean.sfz",
+          "fashionbass_shifty.sfz",
+          "fashionbass_unison.sfz",
+          "noises",
+          "notes",
+          "release"
+        ]
+      },
+      "tier": "expansion",
+      "status": "approved",
+      "pack": {
+        "id": "karoryfer-fashionbass",
+        "name": "Fashionbass",
+        "category": "Rustie Bass & Guitars",
+        "description": "Killer KB-Simmony bass, five velocity layers, three round robins, release samples and string noises.",
+        "attribution": "Fashionbass by Karoryfer Samples (D. Smolken) (https://github.com/sfzinstruments/karoryfer.fashionbass), CC0 1.0.",
+        "assets": [
+          {
+            "glob": "**/*.wav",
+            "kind": "zone",
+            "family": "Bass"
+          },
+          {
+            "glob": "**/*.flac",
+            "kind": "zone",
+            "family": "Bass"
+          }
+        ],
+        "instruments": [
+          {
+            "sfz_glob": "*.sfz",
+            "family": "Bass"
+          }
+        ]
+      }
+    },
+    {
+      "id": "karoryfer-growlybass",
+      "name": "Growlybass",
+      "publisher": "Karoryfer Samples",
+      "homepage": "https://github.com/sfzinstruments/karoryfer.growlybass",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "license_evidence": {
+        "file": "LICENSE",
+        "must_contain": [
+          "CC0 1.0 Universal"
+        ]
+      },
+      "license_note": "The LICENSE file in the pinned commit is CC0 1.0; the older readme's 'royalty-free' wording is consistent with it.",
+      "fetch": {
+        "type": "git",
+        "url": "https://github.com/sfzinstruments/karoryfer.growlybass",
+        "commit": "4f483268fc66b5a6d5781d421c0d11b8d08d3fc6",
+        "paths": [
+          "LICENSE",
+          "readme.txt",
+          "*.sfz",
+          "release",
+          "scrape",
+          "staccato",
+          "sustain"
+        ]
+      },
+      "tier": "expansion",
+      "status": "approved",
+      "pack": {
+        "id": "karoryfer-growlybass",
+        "name": "Growlybass",
+        "category": "Rustie Bass & Guitars",
+        "description": "Squier Jazz Bass: sustained, staccato and release samples in seven mappings.",
+        "attribution": "Growlybass by Karoryfer Samples (D. Smolken) (https://github.com/sfzinstruments/karoryfer.growlybass), CC0 1.0.",
+        "assets": [
+          {
+            "glob": "**/*.wav",
+            "kind": "zone",
+            "family": "Bass"
+          },
+          {
+            "glob": "**/*.flac",
+            "kind": "zone",
+            "family": "Bass"
+          }
+        ],
+        "instruments": [
+          {
+            "sfz_glob": "*.sfz",
+            "family": "Bass"
+          }
+        ]
+      }
+    },
+    {
+      "id": "karoryfer-swagbass",
+      "name": "Swagbass",
+      "publisher": "Karoryfer Samples",
+      "homepage": "https://github.com/sfzinstruments/karoryfer.swagbass",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "license_evidence": {
+        "file": "LICENSE",
+        "must_contain": [
+          "CC0 1.0 Universal"
+        ]
+      },
+      "license_note": "The LICENSE file in the pinned commit is CC0 1.0; the older readme's 'royalty-free' wording is consistent with it.",
+      "fetch": {
+        "type": "git",
+        "url": "https://github.com/sfzinstruments/karoryfer.swagbass",
+        "commit": "9d10fcae71af1975988ddecd5af1c95d372c7355",
+        "paths": [
+          "LICENSE",
+          "readme.txt",
+          "*.sfz",
+          "noises",
+          "notes",
+          "release"
+        ]
+      },
+      "tier": "expansion",
+      "status": "approved",
+      "pack": {
+        "id": "karoryfer-swagbass",
+        "name": "Swagbass",
+        "category": "Rustie Bass & Guitars",
+        "description": "Flatwound bass with release samples and noises; open-string variants.",
+        "attribution": "Swagbass by Karoryfer Samples (D. Smolken) (https://github.com/sfzinstruments/karoryfer.swagbass), CC0 1.0.",
+        "assets": [
+          {
+            "glob": "**/*.wav",
+            "kind": "zone",
+            "family": "Bass"
+          },
+          {
+            "glob": "**/*.flac",
+            "kind": "zone",
+            "family": "Bass"
+          }
+        ],
+        "instruments": [
+          {
+            "sfz_glob": "*.sfz",
+            "family": "Bass"
+          }
+        ]
+      }
+    },
+    {
+      "id": "ganjo",
+      "name": "Ganjo",
+      "publisher": "itsclipping",
+      "homepage": "https://github.com/sfzinstruments/ganjo",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "license_evidence": {
+        "file": "LICENSE.md",
+        "must_contain": [
+          "CC0 1.0 Universal"
+        ]
+      },
+      "fetch": {
+        "type": "git",
+        "url": "https://github.com/sfzinstruments/ganjo",
+        "commit": "ccff5cd5cd3b513873a48994c07724d9d3c39e1c",
+        "paths": [
+          "LICENSE.md",
+          "README.md",
+          "ganjo.sfz",
+          "Common"
+        ]
+      },
+      "tier": "expansion",
+      "status": "approved",
+      "pack": {
+        "id": "ganjo",
+        "name": "Ganjo",
+        "category": "Rustie Bass & Guitars",
+        "description": "Six-string guitar banjo recorded, edited and mapped by itsclipping.",
+        "attribution": "Ganjo by itsclipping (https://github.com/sfzinstruments/ganjo), CC0 1.0.",
+        "assets": [
+          {
+            "glob": "**/*.wav",
+            "kind": "zone",
+            "family": "Guitar"
+          },
+          {
+            "glob": "**/*.flac",
+            "kind": "zone",
+            "family": "Guitar"
+          }
+        ],
+        "instruments": [
+          {
+            "sfz_glob": "*.sfz",
+            "family": "Guitar"
+          }
+        ]
+      }
+    }
+  ]
+}
