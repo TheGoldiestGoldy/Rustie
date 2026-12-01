@@ -11,6 +11,10 @@ use std::f32::consts::TAU;
 // groups, returns and master. Matches `NodePeaks::CAPACITY`, so every node is metered.
 const MAX_NODES: usize = 512;
 const MAX_VOICES: usize = 16;
+/// Longest block [`AudioGraph::render_block`] renders in one node-major pass.
+pub const MAX_BLOCK: usize = 128;
+/// `AudioGraph::key_out_index` value for nodes that key nothing.
+const NO_KEY: usize = usize::MAX;
 const MAX_DELAY_SAMPLES: usize = 262_144;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -743,6 +747,7 @@ impl DelayLine {
 
 #[derive(Debug)]
 struct Edge {
+    source: usize,
     destination: usize,
     gain: f32,
     delay: DelayLine,
@@ -762,6 +767,21 @@ pub struct AudioGraph {
     scratch: Vec<StereoFrame>,
     /// Post-fader peak of each node since the last publish. Sized at build time.
     node_peaks: Vec<f32>,
+    /// Block rendering pulls: each node reads its inputs from the outputs of
+    /// earlier nodes, so nodes of one level never write shared memory.
+    /// `MAX_BLOCK` post-fader output frames per node.
+    node_out: Vec<StereoFrame>,
+    /// `MAX_BLOCK` post-effects, pre-fader frames per node that keys others.
+    key_out: Vec<StereoFrame>,
+    /// Block index into `key_out`, or `NO_KEY`.
+    key_out_index: Vec<usize>,
+    /// Incoming edge ids per node, in the order the frame path sums them.
+    incoming: Vec<Vec<usize>>,
+    /// Incoming `(source, slot)` keys per node, in frame-path order.
+    key_incoming: Vec<Vec<(usize, usize)>>,
+    /// Nodes grouped by dependency depth: a node only reads nodes of earlier
+    /// levels, so the nodes of one level can render in parallel.
+    levels: Vec<Vec<usize>>,
     master: usize,
     /// Set by `Controller::replace_graph_live`: adopt without stopping the
     /// transport, crossfading from the old graph. Carries the arrangement
@@ -972,6 +992,66 @@ impl AudioGraph {
         }
     }
 
+    /// Render `out.len()` (at most [`MAX_BLOCK`]) consecutive frames starting
+    /// at `project_frame`, node by node: each node runs its whole block before
+    /// the next, keeping its DSP state hot in cache. Bit-identical to calling
+    /// [`Self::render_frame`] once per frame. Realtime-safe: buffers are sized
+    /// at build time.
+    pub fn render_block(&mut self, project_frame: u64, out: &mut [StereoFrame]) {
+        self.render_block_scoped(project_frame, out, true);
+    }
+
+    /// Block version of [`Self::render_midi_frame`].
+    pub fn render_midi_block(&mut self, project_frame: u64, out: &mut [StereoFrame]) {
+        self.render_block_scoped(project_frame, out, false);
+    }
+
+    fn render_block_scoped(&mut self, start: u64, out: &mut [StereoFrame], with_audio: bool) {
+        let len = out.len().min(MAX_BLOCK);
+        let job = self.block_job(start, len, with_audio);
+        for level in &self.levels {
+            for &index in level {
+                // SAFETY: `job` points into `self`, which is not otherwise
+                // used until the loop ends; nodes run one at a time here, and
+                // each level only reads outputs of finished earlier levels.
+                unsafe { job.run_node(index) };
+            }
+        }
+        let master = self.master * MAX_BLOCK;
+        out[..len].copy_from_slice(&self.node_out[master..master + len]);
+    }
+
+    /// Raw view of the per-node state one block touches. See [`BlockJob`].
+    pub(crate) fn block_job(&mut self, start: u64, len: usize, with_audio: bool) -> BlockJob {
+        BlockJob {
+            nodes: self.nodes.as_mut_ptr(),
+            edges: self.edges.as_mut_ptr(),
+            incoming: self.incoming.as_ptr(),
+            key_incoming: self.key_incoming.as_ptr(),
+            keys: self.keys.as_ptr(),
+            key_out_index: self.key_out_index.as_ptr(),
+            node_out: self.node_out.as_mut_ptr(),
+            key_out: self.key_out.as_mut_ptr(),
+            node_peaks: self.node_peaks.as_mut_ptr(),
+            sample_rate: self.sample_rate,
+            start,
+            len: len.min(MAX_BLOCK),
+            with_audio,
+        }
+    }
+
+    /// Nodes grouped by dependency level (see the `levels` field).
+    pub(crate) fn levels(&self) -> &[Vec<usize>] {
+        &self.levels
+    }
+
+    /// Copy the master's output of the block last run through a [`BlockJob`].
+    pub(crate) fn master_block(&self, out: &mut [StereoFrame]) {
+        let len = out.len().min(MAX_BLOCK);
+        let master = self.master * MAX_BLOCK;
+        out[..len].copy_from_slice(&self.node_out[master..master + len]);
+    }
+
     /// One frame of signal flow, no allocation, file IO, locks, or sleeping.
     /// The graph and all routes must remain structurally unchanged while rendering.
     pub fn render_frame(&mut self, project_frame: u64) -> StereoFrame {
@@ -1037,6 +1117,117 @@ impl AudioGraph {
             }
         }
         self.scratch[self.master]
+    }
+}
+
+/// Raw pointers to one graph's per-node state for rendering a block, so
+/// several threads can each render different nodes of the same level.
+///
+/// Ownership rule that makes this sound: while a job runs, a node index is
+/// rendered by exactly one thread. That thread alone touches the node, its
+/// incoming edges (each edge has one destination), its `node_out`/`key_out`
+/// block and its peak. Everything else it reads (`incoming`, `key_incoming`,
+/// `keys[..].connected`, other nodes' outputs) is either never written during
+/// the job or was written by an earlier level that finished before this
+/// level started (the caller orders levels with acquire/release).
+#[derive(Clone, Copy)]
+pub(crate) struct BlockJob {
+    nodes: *mut NodeSpec,
+    edges: *mut Edge,
+    incoming: *const Vec<usize>,
+    key_incoming: *const Vec<(usize, usize)>,
+    keys: *const KeyInputs,
+    key_out_index: *const usize,
+    node_out: *mut StereoFrame,
+    key_out: *mut StereoFrame,
+    node_peaks: *mut f32,
+    sample_rate: u32,
+    start: u64,
+    len: usize,
+    with_audio: bool,
+}
+
+// SAFETY: see the ownership rule on `BlockJob`; the pointed-to graph outlives
+// every use because the render thread waits for all workers before it
+// touches or swaps the graph again.
+unsafe impl Send for BlockJob {}
+// SAFETY: as above; shared access is limited to the read-only parts.
+unsafe impl Sync for BlockJob {}
+
+impl BlockJob {
+    /// Render node `index` for this job's block.
+    ///
+    /// # Safety
+    /// `index` must be a node of the job's graph, rendered by no other thread
+    /// during this job, and every node it reads (its edge and key sources)
+    /// must have finished this block before the call (an earlier level).
+    pub(crate) unsafe fn run_node(&self, index: usize) {
+        // SAFETY (whole body): exclusive per the caller contract and the
+        // ownership rule on `BlockJob`.
+        unsafe {
+            let node = &mut *self.nodes.add(index);
+            let incoming = &*self.incoming.add(index);
+            let key_incoming = &*self.key_incoming.add(index);
+            let connected = (*self.keys.add(index)).connected;
+            let own_key = *self.key_out_index.add(index);
+            let base = index * MAX_BLOCK;
+            let mut peak = *self.node_peaks.add(index);
+            for i in 0..self.len {
+                let project_frame = self.start + i as u64;
+                // Pull inputs in the order the frame path pushes them.
+                let mut result = StereoFrame::ZERO;
+                for &edge_id in incoming {
+                    let edge = &mut *self.edges.add(edge_id);
+                    let input = *self.node_out.add(edge.source * MAX_BLOCK + i);
+                    result.add(edge.delay.process(input.scaled(edge.gain)));
+                }
+                let gate = if let Some(session) = &mut node.session {
+                    if self.with_audio {
+                        session.advance(
+                            project_frame,
+                            self.sample_rate,
+                            &mut node.source,
+                            &mut node.effects,
+                        )
+                    } else {
+                        0.0
+                    }
+                } else {
+                    1.0
+                };
+                let source = if self.with_audio || node.kind == NodeKind::MidiTrack {
+                    node.source.sample(project_frame, self.sample_rate)
+                } else {
+                    StereoFrame::ZERO
+                };
+                result.add(source);
+                result = if connected == 0 {
+                    node.effects.process(result)
+                } else {
+                    let mut keys = KeyInputs {
+                        frames: [StereoFrame::ZERO; KEY_SLOTS],
+                        connected,
+                    };
+                    for &(from, slot) in key_incoming {
+                        let block = *self.key_out_index.add(from);
+                        keys.frames[slot].add(*self.key_out.add(block * MAX_BLOCK + i));
+                    }
+                    node.effects.process_keyed(result, &keys)
+                }
+                .scaled(gate);
+                if own_key != NO_KEY {
+                    *self.key_out.add(own_key * MAX_BLOCK + i) = result;
+                }
+                result.left *= node.gain * if node.pan > 0.0 { 1.0 - node.pan } else { 1.0 };
+                result.right *= node.gain * if node.pan < 0.0 { 1.0 + node.pan } else { 1.0 };
+                *self.node_out.add(base + i) = result;
+                let frame_peak = result.left.abs().max(result.right.abs());
+                if frame_peak.is_finite() && frame_peak > peak {
+                    peak = frame_peak;
+                }
+            }
+            *self.node_peaks.add(index) = peak;
+        }
     }
 }
 
@@ -1221,15 +1412,64 @@ impl GraphBuilder {
                 return Err(GraphError::ExcessiveLatency);
             }
             edges.push(Edge {
+                source: a,
                 destination: b,
                 gain,
                 delay: DelayLine::new(compensation),
             });
         }
 
+        // Pull lists for block rendering, in the frame path's summing order
+        // (source topological position, then route order).
+        let mut position = vec![0_usize; count];
+        for (pos, &node) in order.iter().enumerate() {
+            position[node] = pos;
+        }
+        let mut incoming = vec![Vec::<usize>::new(); count];
+        for (id, edge) in edges.iter().enumerate() {
+            incoming[edge.destination].push(id);
+        }
+        for list in &mut incoming {
+            list.sort_by_key(|&id| (position[edges[id].source], id));
+        }
+        let mut key_incoming = vec![Vec::<(usize, usize)>::new(); count];
+        let mut key_out_index = vec![NO_KEY; count];
+        let mut key_sources = 0;
+        for (from, list) in key_outgoing.iter().enumerate() {
+            if !list.is_empty() {
+                key_out_index[from] = key_sources;
+                key_sources += 1;
+            }
+            for &(to, slot) in list {
+                key_incoming[to].push((from, slot));
+            }
+        }
+        for list in &mut key_incoming {
+            list.sort_by_key(|&(from, _)| position[from]);
+        }
+        let mut depth = vec![0_usize; count];
+        for &node in &order {
+            let from_edges = incoming[node].iter().map(|&id| edges[id].source);
+            let from_keys = key_incoming[node].iter().map(|&(from, _)| from);
+            depth[node] = from_edges
+                .chain(from_keys)
+                .map(|from| depth[from] + 1)
+                .max()
+                .unwrap_or(0);
+        }
+        let mut levels = vec![Vec::new(); depth.iter().copied().max().unwrap_or(0) + 1];
+        for &node in &order {
+            levels[depth[node]].push(node);
+        }
         Ok(AudioGraph {
             sample_rate: self.sample_rate,
             scratch: vec![StereoFrame::ZERO; count],
+            node_out: vec![StereoFrame::ZERO; count * MAX_BLOCK],
+            key_out: vec![StereoFrame::ZERO; key_sources * MAX_BLOCK],
+            key_out_index,
+            incoming,
+            key_incoming,
+            levels,
             node_peaks: vec![0.0; count],
             nodes: self.nodes,
             edges,
@@ -1298,6 +1538,71 @@ mod tests {
             }
             assert_eq!(lane.sample(position, 48_000), expected, "frame {position}");
         }
+    }
+
+    /// Tone, MIDI synth and a clip lane into a delayed return and a keyed
+    /// compressor: rendering in blocks must match rendering frame by frame.
+    fn mixed_graph() -> AudioGraph {
+        let mut b = GraphBuilder::new(48_000);
+        let mut tone = NodeSpec::audio(
+            1,
+            Source::Tone {
+                frequency_hz: 330.0,
+                phase: 0.0,
+            },
+        );
+        tone.latency_samples = 37;
+        tone.pan = 0.3;
+        let mut comp = daw_core::BuiltinEffect::new(daw_core::BuiltinEffectKind::Compressor);
+        comp.threshold_db = -30.0;
+        comp.ratio = 8.0;
+        comp.sidechain = Some(daw_core::SidechainConfig::new(1));
+        let mut lane = NodeSpec::audio(
+            2,
+            Source::clip_lane(vec![ramp_clip(10, 300, 0), ramp_clip(200, 900, 3)]),
+        );
+        lane.effects = crate::effects::EffectRack::prepare(&[comp], 48_000);
+        let mut synth = NodeSpec::midi(3);
+        synth.gain = 0.5;
+        b.add_node(tone)
+            .add_node(lane)
+            .add_node(synth)
+            .add_node(NodeSpec::returns(4))
+            .add_node(NodeSpec::master(9));
+        b.route(1, 4, 0.5)
+            .route(1, 9, 1.0)
+            .route(2, 9, 0.2)
+            .route(3, 4, 0.7)
+            .route(4, 9, 1.0)
+            .sidechain(1, 2);
+        let mut graph = b.build().unwrap();
+        graph.note_on(3, 60, 100);
+        graph
+    }
+
+    #[test]
+    fn block_rendering_is_bit_identical_to_frame_rendering() {
+        let mut per_frame = mixed_graph();
+        let mut blocked = mixed_graph();
+        let mut expected = Vec::new();
+        for frame in 0..1_000 {
+            expected.push(per_frame.render_frame(frame));
+        }
+        let mut got = Vec::new();
+        let mut frame = 0;
+        // Uneven block sizes, including 1 and MAX_BLOCK.
+        for len in [1, 7, MAX_BLOCK, 64, 3, MAX_BLOCK, 100].iter().cycle() {
+            if frame >= 1_000 {
+                break;
+            }
+            let len = (*len).min(1_000 - frame as usize);
+            let mut out = [StereoFrame::ZERO; MAX_BLOCK];
+            blocked.render_block(frame, &mut out[..len]);
+            got.extend_from_slice(&out[..len]);
+            frame += len as u64;
+        }
+        assert_eq!(got, expected);
+        assert!(got.iter().any(|f| f.left != 0.0));
     }
 
     #[test]

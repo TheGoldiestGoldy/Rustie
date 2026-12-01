@@ -64,6 +64,8 @@ pub struct DriverInfo {
     /// None = server/driver selects quantum.
     pub requested_fixed_buffer_frames: Option<u32>,
     pub rt_scheduling: PriorityStatus,
+    /// Real-time worker threads rendering alongside the callback (0 = one core).
+    pub render_workers: usize,
 }
 
 #[derive(Debug)]
@@ -134,6 +136,12 @@ impl AudioDriver {
         })?;
         let channels = usize::from(info.channels);
         let (controller, mut processor) = create_engine(graph);
+        // Multi-core rendering only with real-time workers (see `parallel`).
+        processor.set_render_pool(crate::parallel::RenderPool::start(
+            crate::parallel::default_workers(),
+            true,
+        ));
+        let render_workers = processor.render_workers();
         let audio_telemetry = Arc::clone(controller.telemetry());
         let callback_tid = Arc::new(AtomicI32::new(0));
         let tid_in_callback = Arc::clone(&callback_tid);
@@ -182,6 +190,7 @@ impl AudioDriver {
         } else {
             realtime::query_thread_scheduler(tid)
         };
+        info.render_workers = render_workers;
         Ok(Self {
             _stream: stream,
             controller,
@@ -316,6 +325,7 @@ fn select_device(
             channels: config.channels,
             requested_fixed_buffer_frames: fixed,
             rt_scheduling: PriorityStatus::Unavailable,
+            render_workers: 0,
         };
         return Ok((device, config, info));
     }
