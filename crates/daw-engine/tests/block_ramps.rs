@@ -182,3 +182,52 @@ fn ramps_on_render_workers_are_bit_identical_to_the_per_frame_path() {
     let reference = render(true, 1, 0);
     assert_identical(&render(true, 128, 3), &reference, "automation, 3 workers");
 }
+
+/// An armed input is heard while stopped in the block path too, not only
+/// while its arm ramp forces the per-frame path.
+#[test]
+fn armed_input_is_heard_while_stopped_after_its_arm_ramp_ends() {
+    use daw_engine::{StereoFrame, monitor::RecordingMonitor};
+    use std::sync::Arc;
+    let monitor = Arc::new(RecordingMonitor::new());
+    let mut builder = GraphBuilder::new(48_000);
+    let mut node = NodeSpec::audio(
+        1,
+        Source::LiveInput {
+            monitor: Arc::clone(&monitor),
+            cursor: 0,
+        },
+    );
+    node.gain = 0.0;
+    builder
+        .add_node(node)
+        .add_node(NodeSpec::master(2))
+        .route(1, 2, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller
+        .immediate(EngineCommand::SetMonitoring(true))
+        .unwrap();
+    controller
+        .immediate(EngineCommand::RampGain {
+            node: 1,
+            target_gain: 1.0,
+            duration_frames: 128,
+        })
+        .unwrap();
+    let mut out = [0.0_f32; 256];
+    for callback in 0..8 {
+        for _ in 0..128 {
+            monitor.write(StereoFrame {
+                left: 0.25,
+                right: 0.25,
+            });
+        }
+        engine.process_interleaved(&mut out, 2);
+        if callback >= 2 {
+            assert!(
+                out.iter().all(|s| (*s - 0.25).abs() < 1e-6),
+                "callback {callback}: input lost after the ramp"
+            );
+        }
+    }
+}

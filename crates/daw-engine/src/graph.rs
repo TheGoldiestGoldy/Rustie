@@ -1651,7 +1651,11 @@ impl BlockJob {
                 } else {
                     1.0
                 };
-                let source = if self.with_audio || node.kind == NodeKind::MidiTrack {
+                // As in the frame path: armed inputs are heard while stopped.
+                let source = if self.with_audio
+                    || node.kind == NodeKind::MidiTrack
+                    || matches!(node.source, Source::LiveInput { .. })
+                {
                     node.source.sample(project_frame, self.sample_rate)
                 } else {
                     StereoFrame::ZERO
