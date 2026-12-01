@@ -811,6 +811,26 @@ mod step_sequencer_tests {
     }
 
     #[test]
+    fn m_key_mutes_the_drum_rack_pad_and_a_pad_click_selects_its_row() {
+        let (mut studio, ctx, track_id, _) = drum_studio();
+        let none = egui::Modifiers::NONE;
+        frame(&ctx, &mut studio, vec![], none);
+        let g = studio.step_ui.geometry;
+        let header_right = g.origin.x;
+        let muted = |studio: &Studio| studio.project.tracks.iter().find(|t| t.id == track_id)
+            .and_then(|t| t.instrument.as_ref()).and_then(|i| i.drum_rack.as_ref())
+            .map(|rack| rack.pads[4].muted).unwrap();
+        assert!(!muted(&studio));
+        click(&ctx, &mut studio, Pos2::new(header_right - 13.0, g.cell_center(4, 0).y), none);
+        assert!(muted(&studio), "M mutes pad 5 in the drum rack itself");
+        click(&ctx, &mut studio, Pos2::new(header_right - 13.0, g.cell_center(4, 0).y), none);
+        assert!(!muted(&studio));
+        click(&ctx, &mut studio, Pos2::new(header_right - STEP_HEADER_W + 30.0, g.cell_center(6, 0).y), none);
+        assert_eq!(studio.step_ui.selected_row, 6);
+        assert!(studio.step_ui.audition.is_none(), "audition ends when the pointer lifts");
+    }
+
+    #[test]
     fn step_edit_reaches_the_compiled_schedule() {
         let (mut studio, ctx, track_id, _) = drum_studio();
         let none = egui::Modifiers::NONE;
