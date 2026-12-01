@@ -7,6 +7,8 @@ enum ClipAction {
     SplitAtPlayhead { track: u64, clip: u64 },
     Delete { track: u64, clip: u64 },
     Copy { track: u64, clip: u64 },
+    /// Time-stretch a MIDI clip by `factor_num / factor_den`.
+    Stretch { track: u64, clip: u64, factor_num: u32, factor_den: u32 },
 }
 
 /// Which edge of an arrangement clip a pointer drag captured.
@@ -42,6 +44,21 @@ fn clip_context_menu(ui: &mut egui::Ui, target: ClipMenuTarget,
         "Place a copy right after this clip.").clicked() {
         *clip_action = Some(ClipAction::Duplicate { track, clip });
         ui.close();
+    }
+    if kind == TrackKind::Midi {
+        ui.menu_button("Stretch ▸", |ui| {
+            for (label, factor_num, factor_den) in
+                [("Double length ×2", 2, 1), ("Half length ×½", 1, 2)]
+            {
+                if ui.button(label).help("STRETCH",
+                    "Time-stretch this MIDI clip: notes play faster or slower. Edge-drag only trims.")
+                    .clicked() {
+                    *clip_action = Some(ClipAction::Stretch { track, clip, factor_num, factor_den });
+                    ui.close();
+                }
+            }
+        }).response.help("STRETCH",
+            "Time-stretch this MIDI clip: notes play faster or slower. Edge-drag only trims.");
     }
     if ui.add_enabled(can_split, egui::Button::new("Split clip at playhead"))
         .help("SPLIT", "Cut into two clips here without modifying the audio source")
@@ -144,50 +161,69 @@ fn plan_split(
     })
 }
 
-/// Rebases MIDI notes after the left edge moves right by `delta_ticks` (trim
-/// in) or left by a negative delta (extend). Notes fully outside the retained
-/// region are dropped; crossing notes are shortened, never pushed outside.
-fn trim_midi_left(notes: &[MidiNote], delta_ticks: i64) -> Vec<MidiNote> {
-    let mut kept = Vec::with_capacity(notes.len());
-    for note in notes {
-        let start = note.start.ticks();
-        let end = start.saturating_add(note.duration.ticks());
-        let relative_start = start.saturating_sub(delta_ticks);
-        let relative_end = end.saturating_sub(delta_ticks);
-        if relative_end <= 0 { continue; }
-        let mut trimmed = *note;
-        trimmed.start = MusicalTime::from_ticks(relative_start.max(0));
-        trimmed.duration = MusicalTime::from_ticks(
-            relative_end.saturating_sub(relative_start.max(0)).max(1),
-        );
-        kept.push(trimmed);
+/// Scale a clip-relative tick by `num / den`, rounded to the nearest tick.
+fn stretch_ticks(ticks: i64, num: u32, den: u32) -> i64 {
+    let den = den.max(1);
+    (ticks as f64 * f64::from(num) / f64::from(den)).round() as i64
+}
+
+/// Explicit MIDI time-stretch: the clip length, every note's start and
+/// length, and every controller point scale by `num / den` around the clip
+/// start. Notes keep at least one tick. Edge drags never call this.
+fn stretch_midi_clip(duration: &mut MusicalTime, midi: &mut MidiClip, num: u32, den: u32) {
+    *duration = MusicalTime::from_ticks(stretch_ticks(duration.ticks(), num, den).max(1));
+    for note in &mut midi.notes {
+        note.start = MusicalTime::from_ticks(stretch_ticks(note.start.ticks(), num, den));
+        note.duration = MusicalTime::from_ticks(
+            stretch_ticks(note.duration.ticks(), num, den).max(1));
     }
-    kept
+    for lane in &mut midi.controllers {
+        for point in &mut lane.points {
+            point.time = MusicalTime::from_ticks(stretch_ticks(point.time.ticks(), num, den));
+        }
+        lane.sort();
+    }
 }
 
-/// Crops MIDI notes to a clip of `clip_ticks`: notes starting at or after
-/// the end are dropped and notes crossing it are shortened to end there.
-fn trim_midi_right(notes: &[MidiNote], clip_ticks: i64) -> Vec<MidiNote> {
-    notes
-        .iter()
-        .filter(|note| note.start.ticks() < clip_ticks)
-        .map(|note| {
-            let mut kept = *note;
-            let end = note.start.ticks().saturating_add(note.duration.ticks()).min(clip_ticks);
-            kept.duration = MusicalTime::from_ticks(end.saturating_sub(note.start.ticks()).max(1));
-            kept
-        })
-        .collect()
+/// Shift a MIDI clip's content after its left edge moved by `delta_ticks`
+/// (positive = trim in, negative = extend). Nothing is dropped or shortened:
+/// notes and controller points that fall before tick 0 stay stored (hidden,
+/// silent) and come back when the edge is dragged out again.
+fn shift_midi_content(midi: &mut MidiClip, delta_ticks: i64) {
+    for note in &mut midi.notes {
+        note.start = MusicalTime::from_ticks(note.start.ticks().saturating_sub(delta_ticks));
+    }
+    midi.controllers = midi.controllers.iter()
+        .map(|lane| lane.shifted(delta_ticks.saturating_neg())).collect();
 }
 
-/// Split note data at a relative clip tick. Crossing notes are divided; no
-/// note extends outside its resulting clip's timeline.
+/// Split one controller lane at a clip tick. Points hidden before tick 0
+/// stay with the left part; points past the old end go to the right part.
+fn split_controller_lane(lane: &ControllerLane, at: i64) -> (ControllerLane, ControllerLane) {
+    let mut left = lane.clone();
+    left.points.retain(|p| p.time.ticks() <= at);
+    if !lane.points.iter().any(|p| p.time.ticks() == at)
+        && lane.points.iter().any(|p| p.time.ticks() > at)
+        && let Some(value) = lane.value_at(at)
+    {
+        left.points.push(ControllerPoint { time: MusicalTime::from_ticks(at), value, step: false });
+    }
+    (left, lane.crop(at, None))
+}
+
+/// Split note data at a relative clip tick. Crossing notes are divided.
+/// Notes hidden before the clip start (negative starts) stay with the left
+/// clip unchanged; notes hidden past the old end go right, rebased.
 fn split_midi_notes(notes: &[MidiNote], at_tick: i64) -> (Vec<MidiNote>, Vec<MidiNote>) {
     let mut left = Vec::new();
     let mut right = Vec::new();
     for note in notes {
         let start = note.start.ticks();
         let end = start.saturating_add(note.duration.ticks());
+        if start < 0 {
+            left.push(*note);
+            continue;
+        }
         if start < at_tick {
             let mut first = *note;
             first.duration = MusicalTime::from_ticks(end.min(at_tick).saturating_sub(start).max(1));
@@ -223,6 +259,43 @@ fn clip_preview_bounds(
         }
         None => (start_x + move_delta, full_width.max(min_width)),
     }
+}
+
+/// Source frame drawn at screen column `column_x` of an audio clip. The
+/// clip's content is anchored to the timeline: `content_x` is the committed
+/// clip start on screen, where `source_offset_frames` plays. A trim preview
+/// only changes which columns are drawn, never which frame a column shows,
+/// so the waveform neither slides nor stretches. Columns before the source
+/// start or past its end return `None` (nothing to draw there).
+fn audio_preview_source_frame(
+    column_x: f32,
+    content_x: f32,
+    source_offset_frames: u64,
+    frames_per_pixel: f64,
+    source_frames: u64,
+) -> Option<u64> {
+    let frame = source_offset_frames as f64 + f64::from(column_x - content_x) * frames_per_pixel;
+    (frame.is_finite() && frame >= 0.0 && frame < source_frames as f64)
+        .then_some(frame.floor() as u64)
+}
+
+/// Clip-relative tick window a clip body shows while an edge is dragged:
+/// the preview rectangle measured from the content anchor `content_x`.
+/// Without a trim the committed `[0, clip_ticks)` window is shown.
+fn clip_preview_tick_window(
+    clip_ticks: i64,
+    trimming: bool,
+    content_x: f32,
+    rect_left: f32,
+    rect_width: f32,
+    zoom: f32,
+) -> (i64, i64) {
+    if !trimming || zoom <= 0.0 {
+        return (0, clip_ticks);
+    }
+    let ticks = |px: f32| (px / zoom * PPQ as f32).round() as i64;
+    let lo = ticks(rect_left - content_x);
+    (lo, lo.max(ticks(rect_left + rect_width - content_x)))
 }
 
 fn track_kind_accepts_clip(kind: TrackKind, clip: &ClipKind) -> bool {
@@ -292,9 +365,10 @@ fn split_clip_in_project(
             let (a, b) = split_midi_notes(&left.notes, plan.left_ticks);
             left.notes = a;
             second.notes = b;
-            let at = plan.left_ticks;
-            second.controllers = left.controllers.iter().map(|lane| lane.crop(at, None)).collect();
-            left.controllers = left.controllers.iter().map(|lane| lane.crop(0, Some(at))).collect();
+            let (first, later): (Vec<_>, Vec<_>) = left.controllers.iter()
+                .map(|lane| split_controller_lane(lane, plan.left_ticks)).unzip();
+            left.controllers = first;
+            second.controllers = later;
         }
         _ => return false,
     }
@@ -370,14 +444,10 @@ impl Studio {
                         ClipKind::Midi(_) => i64::MAX,
                     };
                     let new_duration = clamped_right_duration(tick_delta, duration, max_ticks);
+                    // Only the window moves: MIDI notes and controller points
+                    // past the new end stay stored (hidden, silent) so that
+                    // dragging the edge out again brings them back.
                     clip.duration = MusicalTime::from_ticks(new_duration);
-                    // Like a left trim or a split, a right trim removes the cut
-                    // notes, so nothing is left behind past the new end.
-                    if let ClipKind::Midi(midi) = &mut clip.kind {
-                        midi.notes = trim_midi_right(&midi.notes, new_duration);
-                        midi.controllers = midi.controllers.iter()
-                            .map(|lane| lane.crop(0, Some(new_duration))).collect();
-                    }
                 }
                 ClipTrimEdge::Left => {
                     let mut applied = clamped_left_trim(tick_delta, start, duration);
@@ -432,21 +502,9 @@ impl Studio {
                                     .saturating_sub(reveal);
                             }
                         }
-                        ClipKind::Midi(midi) => {
-                            if applied < 0 {
-                                let max_back = midi
-                                    .notes
-                                    .iter()
-                                    .map(|note| note.start.ticks())
-                                    .min()
-                                    .unwrap_or(0);
-                                applied = applied.max(-max_back);
-                                if applied == 0 { return; }
-                            }
-                            midi.notes = trim_midi_left(&midi.notes, applied);
-                            midi.controllers = midi.controllers.iter()
-                                .map(|lane| lane.crop(applied, None)).collect();
-                        }
+                        // Content stays where it is on the timeline; extending
+                        // past the earliest note simply reveals empty time.
+                        ClipKind::Midi(midi) => shift_midi_content(midi, applied),
                     }
                     clip.start = MusicalTime::from_ticks(start + applied);
                     clip.duration = MusicalTime::from_ticks(duration - applied);
@@ -787,6 +845,21 @@ impl Studio {
                     }
                 }
             }
+            ClipAction::Stretch { track, clip, factor_num, factor_den } => {
+                let Some(target) = self.project.track_mut(track)
+                    .and_then(|track| track.all_clips_mut().find(|item| item.id == clip))
+                else { return };
+                let ClipKind::Midi(midi) = &mut target.kind else { return };
+                stretch_midi_clip(&mut target.duration, midi, factor_num, factor_den);
+                self.selected_clip = Some(clip);
+                self.dirty = true;
+                self.status = if factor_num > factor_den {
+                    "Stretched MIDI clip to double length".into()
+                } else {
+                    "Stretched MIDI clip to half length".into()
+                };
+                self.restart_for_edit();
+            }
             ClipAction::SplitAtPlayhead { track, clip } => {
                 if self.view == View::Session { return; }
                 let tick = self.tick_at_frame(self.playhead_frame);
@@ -1124,35 +1197,232 @@ mod clip_edit_tests {
         assert_eq!(snapped_absolute_tick(1800, true, PPQ / 4), PPQ * 2);
     }
 
-    #[test]
-    fn midi_left_trim_rebases_and_drops_hidden_notes() {
-        let notes = [note(0, 480), note(480, 480), note(960, 480)];
-        let trimmed = trim_midi_left(&notes, 480);
-        assert_eq!(trimmed.len(), 2);
-        assert_eq!(trimmed[0].start.ticks(), 0);
-        assert_eq!(trimmed[0].pitch, 60);
-        assert_eq!(trimmed[1].start.ticks(), 480);
-        // A note crossing the new left edge is shortened, not shifted out.
-        let crossing = trim_midi_left(&[note(240, 480)], 300);
-        assert_eq!(crossing[0].start.ticks(), 0);
-        assert_eq!(crossing[0].duration.ticks(), 420);
+    /// The demo MIDI clip (track 1, clip 2) placed at `start` with eight
+    /// quarter notes and a mod-wheel lane, history reset to this state.
+    fn midi_trim_studio(start: i64) -> Studio {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        let clip = studio.project.tracks[0].clips.iter_mut().find(|c| c.id == 2).unwrap();
+        clip.start = MusicalTime::from_ticks(start);
+        clip.duration = MusicalTime::from_ticks(8 * PPQ);
+        let ClipKind::Midi(midi) = &mut clip.kind else { panic!("demo clip is MIDI") };
+        midi.notes = (0..8).map(|i| MidiNote { pitch: 60 + i as u8, ..note(i * PPQ, PPQ * 3 / 4) })
+            .collect();
+        let lane = midi.controller_mut(ControllerTarget::Cc(1));
+        lane.set_point(0, 0.1, false);
+        lane.set_point(3 * PPQ, 0.9, false);
+        lane.set_point(7 * PPQ + 10, 0.4, true);
+        studio.history = ProjectHistory::new(&studio.project);
+        studio
+    }
+
+    fn demo_clip(studio: &Studio) -> Clip {
+        studio.project.tracks[0].clips.iter().find(|c| c.id == 2).unwrap().clone()
+    }
+
+    fn demo_midi(studio: &Studio) -> MidiClip {
+        match demo_clip(studio).kind {
+            ClipKind::Midi(midi) => midi,
+            ClipKind::Audio(_) => panic!("demo clip is MIDI"),
+        }
     }
 
     #[test]
-    fn midi_right_trim_drops_cut_notes_and_shortens_crossing_ones() {
-        let notes = [note(0, 480), note(720, 480), note(960, 480), note(1500, 10)];
-        let trimmed = trim_midi_right(&notes, 960);
-        assert_eq!(trimmed.len(), 2, "notes at or past the new end are gone");
-        assert_eq!(trimmed[0].duration.ticks(), 480);
-        assert_eq!(trimmed[1].start.ticks(), 720);
-        assert_eq!(trimmed[1].duration.ticks(), 240, "crossing note ends at the edge");
+    fn midi_right_trim_then_extend_restores_every_note_and_controller() {
+        let mut studio = midi_trim_studio(0);
+        let before = demo_clip(&studio);
+        studio.apply_clip_trim(2, ClipTrimEdge::Right, -4 * PPQ);
+        let trimmed = demo_clip(&studio);
+        assert_eq!(trimmed.duration.ticks(), 4 * PPQ);
+        assert_eq!(trimmed.kind, before.kind, "notes and controllers are untouched");
+        studio.apply_clip_trim(2, ClipTrimEdge::Right, 4 * PPQ);
+        assert_eq!(demo_clip(&studio), before);
+        // Down to the one-tick minimum and back out: everything returns.
+        studio.apply_clip_trim(2, ClipTrimEdge::Right, -100 * PPQ);
+        assert_eq!(demo_clip(&studio).duration.ticks(), 1);
+        studio.apply_clip_trim(2, ClipTrimEdge::Right, 8 * PPQ - 1);
+        assert_eq!(demo_clip(&studio), before);
     }
 
     #[test]
-    fn left_trim_extension_shifts_midi_notes_right() {
-        let shifted = trim_midi_left(&[note(0, 480)], -480);
-        assert_eq!(shifted[0].start.ticks(), 480);
-        assert_eq!(shifted[0].duration.ticks(), 480);
+    fn midi_left_trim_then_extend_restores_every_note() {
+        let mut studio = midi_trim_studio(4 * PPQ);
+        let before = demo_clip(&studio);
+        let durations: Vec<i64> = demo_midi(&studio).notes.iter()
+            .map(|n| n.duration.ticks()).collect();
+        studio.apply_clip_trim(2, ClipTrimEdge::Left, 2 * PPQ);
+        let trimmed = demo_clip(&studio);
+        assert_eq!((trimmed.start.ticks(), trimmed.duration.ticks()), (6 * PPQ, 6 * PPQ));
+        let midi = demo_midi(&studio);
+        assert_eq!(midi.notes.len(), 8, "hidden notes are kept");
+        assert_eq!(midi.notes[0].start.ticks(), -2 * PPQ);
+        assert_eq!(midi.notes[2].start.ticks(), 0, "a note at the cut stays visible at tick 0");
+        assert_eq!(midi.notes.iter().map(|n| n.duration.ticks()).collect::<Vec<_>>(), durations,
+            "edge drags never change note lengths");
+        assert_eq!(midi.controllers[0].points[0].time.ticks(), -2 * PPQ);
+        studio.apply_clip_trim(2, ClipTrimEdge::Left, -2 * PPQ);
+        assert_eq!(demo_clip(&studio), before);
+        // To the one-tick minimum and back out again.
+        studio.apply_clip_trim(2, ClipTrimEdge::Left, 100 * PPQ);
+        let minimum = demo_clip(&studio);
+        assert_eq!(minimum.duration.ticks(), 1);
+        assert_eq!(minimum.start.ticks(), 12 * PPQ - 1);
+        studio.apply_clip_trim(2, ClipTrimEdge::Left, -(8 * PPQ - 1));
+        assert_eq!(demo_clip(&studio), before);
+    }
+
+    #[test]
+    fn midi_left_extend_past_earliest_note_reveals_empty_time() {
+        let mut studio = midi_trim_studio(4 * PPQ);
+        studio.apply_clip_trim(2, ClipTrimEdge::Left, -100 * PPQ);
+        let clip = demo_clip(&studio);
+        assert_eq!(clip.start.ticks(), 0, "only the timeline start limits the edge");
+        assert_eq!(clip.duration.ticks(), 12 * PPQ);
+        let midi = demo_midi(&studio);
+        assert_eq!(midi.notes[0].start.ticks(), 4 * PPQ, "notes stay where they were");
+        assert_eq!(midi.controllers[0].points[0].time.ticks(), 4 * PPQ);
+    }
+
+    #[test]
+    fn hidden_notes_are_silent_in_schedule_and_export() {
+        let mut studio = midi_trim_studio(0);
+        // Hide two notes on each side: the window keeps notes 2..=5.
+        studio.apply_clip_trim(2, ClipTrimEdge::Left, 2 * PPQ);
+        studio.apply_clip_trim(2, ClipTrimEdge::Right, -2 * PPQ);
+        assert_eq!(demo_midi(&studio).notes.len(), 8);
+        let node = Studio::track_midi_node(1).unwrap();
+        let mut pitches: Vec<u8> = studio.compiled_midi_events().iter()
+            .filter_map(|(_, command)| match command {
+                EngineCommand::NoteOn { node: n, note, .. } if *n == node => Some(*note),
+                _ => None,
+            }).collect();
+        pitches.sort_unstable();
+        assert_eq!(pitches, vec![62, 63, 64, 65]);
+        studio.selected_track = Some(1);
+        studio.selected_clip = Some(2);
+        let (bytes, _) = studio.midi_export_bytes(false).unwrap();
+        let imported = daw_core::import_midi(&bytes).unwrap();
+        let mut exported: Vec<u8> = imported.tracks.iter()
+            .flat_map(|t| t.clip.notes.iter().map(|n| n.pitch)).collect();
+        exported.sort_unstable();
+        assert_eq!(exported, vec![62, 63, 64, 65]);
+    }
+
+    #[test]
+    fn split_keeps_hidden_notes_on_the_right_side() {
+        let mut project = Project::new("Split", Tempo::from_bpm(120.0).unwrap());
+        let mut track = Track::new(1, "Keys", TrackKind::Midi);
+        let mut midi = MidiClip::new(vec![
+            note(-PPQ, PPQ / 2),     // hidden by an earlier left trim
+            note(0, PPQ),
+            note(3 * PPQ, PPQ),
+            note(5 * PPQ, PPQ),      // hidden by an earlier right trim
+        ]);
+        let lane = midi.controller_mut(ControllerTarget::Cc(1));
+        lane.points = vec![
+            ControllerPoint { time: MusicalTime::from_ticks(-PPQ), value: 0.2, step: false },
+            ControllerPoint { time: MusicalTime::from_ticks(PPQ), value: 0.6, step: false },
+            ControllerPoint { time: MusicalTime::from_ticks(6 * PPQ), value: 1.0, step: false },
+        ];
+        track.clips.push(Clip {
+            id: 2, start: MusicalTime::from_ticks(8 * PPQ), duration: MusicalTime::from_ticks(4 * PPQ),
+            kind: ClipKind::Midi(midi), scale_override: None, groove: None,
+        });
+        project.tracks.push(track);
+        let plan = SplitPlan { left_ticks: 2 * PPQ, source_advance_frames: 0 };
+        assert!(split_clip_in_project(&mut project, 1, 2, 3, 8 * PPQ, 12 * PPQ, plan));
+        let clips = &project.tracks[0].clips;
+        let ClipKind::Midi(left) = &clips[0].kind else { panic!("left MIDI") };
+        let ClipKind::Midi(right) = &clips[1].kind else { panic!("right MIDI") };
+        let starts = |m: &MidiClip| m.notes.iter().map(|n| n.start.ticks()).collect::<Vec<_>>();
+        assert_eq!(starts(left), vec![-PPQ, 0], "hidden-left notes stay left");
+        assert_eq!(starts(right), vec![PPQ, 3 * PPQ], "hidden-right notes go right, rebased");
+        assert_eq!(clips[1].duration.ticks(), 2 * PPQ);
+        assert_eq!(left.controllers[0].points[0].time.ticks(), -PPQ);
+        assert_eq!(right.controllers[0].points.last().unwrap().time.ticks(), 4 * PPQ);
+    }
+
+    #[test]
+    fn stretch_double_then_half_is_identity_for_even_ticks() {
+        let mut studio = midi_trim_studio(PPQ);
+        let before = demo_clip(&studio);
+        let stretch = |num, den| ClipAction::Stretch { track: 1, clip: 2, factor_num: num, factor_den: den };
+        studio.apply_clip_action(stretch(2, 1));
+        let doubled = demo_clip(&studio);
+        assert_eq!(doubled.start, before.start, "clip start is kept");
+        assert_eq!(doubled.duration.ticks(), 16 * PPQ);
+        let midi = demo_midi(&studio);
+        assert_eq!(midi.notes[1].start.ticks(), 2 * PPQ);
+        assert_eq!(midi.notes[1].duration.ticks(), PPQ * 3 / 2);
+        assert_eq!(midi.controllers[0].points[1].time.ticks(), 6 * PPQ);
+        studio.apply_clip_action(stretch(1, 2));
+        assert_eq!(demo_clip(&studio), before);
+        // Halving first then doubling is exact for even tick positions.
+        studio.apply_clip_action(stretch(1, 2));
+        studio.apply_clip_action(stretch(2, 1));
+        assert_eq!(demo_clip(&studio), before);
+        // Notes never shrink below one tick.
+        let mut tiny = MidiClip::new(vec![note(0, 1)]);
+        let mut length = MusicalTime::from_ticks(1);
+        stretch_midi_clip(&mut length, &mut tiny, 1, 2);
+        assert_eq!((length.ticks(), tiny.notes[0].duration.ticks()), (1, 1));
+    }
+
+    #[test]
+    fn undo_after_midi_trim_restores_clip() {
+        let mut studio = midi_trim_studio(2 * PPQ);
+        let selection = studio.editor_selection();
+        studio.history.observe(&mut studio.project, selection, false);
+        let before = studio.project.clone();
+        studio.apply_clip_trim(2, ClipTrimEdge::Left, PPQ);
+        let after_left = studio.editor_selection();
+        studio.history.observe(&mut studio.project, after_left, false);
+        studio.apply_clip_trim(2, ClipTrimEdge::Right, -3 * PPQ);
+        let after_right = studio.editor_selection();
+        studio.history.observe(&mut studio.project, after_right, false);
+        let trimmed = studio.project.clone();
+        studio.history_step(false);
+        studio.history_step(false);
+        assert_eq!(studio.project, before, "notes, controllers and edges restored exactly");
+        studio.history_step(true);
+        studio.history_step(true);
+        assert_eq!(studio.project, trimmed);
+    }
+
+    #[test]
+    fn audio_trim_preview_columns_map_to_fixed_source_frames() {
+        // Committed clip starts on screen at x = 100 and plays from frame 1000.
+        let frame = |x| audio_preview_source_frame(x, 100.0, 1_000, 50.0, 100_000);
+        assert_eq!(frame(100.0), Some(1_000));
+        assert_eq!(frame(140.0), Some(3_000));
+        // A left-trim preview moves the rect's left edge to 140: the column
+        // there still shows frame 3000, so the waveform does not slide.
+        let (left, width) = clip_preview_bounds(100.0, 400.0, 0.0,
+            Some((ClipTrimEdge::Left, 40.0)), 14.0);
+        assert_eq!(frame(left), Some(3_000));
+        // The right edge column is the same frame with or without the preview.
+        assert_eq!(frame(left + width - 1.0), frame(499.0));
+        // Extending left past the source start draws nothing there.
+        assert_eq!(frame(80.0), Some(0));
+        assert_eq!(frame(79.0), None);
+        // Past the end of the file: nothing.
+        assert_eq!(frame(100.0 + 99_000.0 / 50.0), None);
+    }
+
+    #[test]
+    fn midi_preview_window_follows_the_dragged_edge() {
+        // 4 beats at 40 px per beat; content anchored at x = 100.
+        let clip = 4 * PPQ;
+        assert_eq!(clip_preview_tick_window(clip, false, 100.0, 100.0, 160.0, 40.0), (0, clip));
+        let (left, width) = clip_preview_bounds(100.0, 160.0, 0.0,
+            Some((ClipTrimEdge::Left, 40.0)), 14.0);
+        assert_eq!(clip_preview_tick_window(clip, true, 100.0, left, width, 40.0), (PPQ, clip));
+        let (left, width) = clip_preview_bounds(100.0, 160.0, 0.0,
+            Some((ClipTrimEdge::Left, -40.0)), 14.0);
+        assert_eq!(clip_preview_tick_window(clip, true, 100.0, left, width, 40.0), (-PPQ, clip));
+        let (left, width) = clip_preview_bounds(100.0, 160.0, 0.0,
+            Some((ClipTrimEdge::Right, 80.0)), 14.0);
+        assert_eq!(clip_preview_tick_window(clip, true, 100.0, left, width, 40.0), (0, 6 * PPQ));
     }
 
     #[test]

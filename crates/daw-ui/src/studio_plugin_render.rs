@@ -115,7 +115,9 @@ impl Studio {
                 };
                 let mut events = Vec::new();
                 for note in &midi.notes {
-                    if note.muted || note.start.ticks() >= clip.duration.ticks() {
+                    // Notes hidden by a trim (before the clip start or past its
+                    // end) stay silent, as in playback.
+                    if note.muted || !(0..clip.duration.ticks()).contains(&note.start.ticks()) {
                         continue;
                     }
                     events.push(serde_json::json!({
