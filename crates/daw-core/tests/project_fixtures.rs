@@ -182,6 +182,15 @@ fn full_project() -> Project {
         groove: None,
     });
     project.tracks = vec![group, drums, keys, lnf, synth, vocal];
+    // Effect ids are random per session; the fixture needs fixed ones.
+    for (n, effect) in project
+        .tracks
+        .iter_mut()
+        .flat_map(|track| &mut track.effects)
+        .enumerate()
+    {
+        effect.uid = 101 + n as u64;
+    }
     project
 }
 

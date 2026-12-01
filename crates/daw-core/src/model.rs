@@ -84,6 +84,22 @@ impl Project {
         self.tracks.iter_mut().find(|track| track.id == id)
     }
 
+    /// Give every effect without an id (old projects) or with an id already
+    /// used in this project (pasted or duplicated inserts) a fresh one.
+    /// Returns whether anything changed. Ids that are already unique are
+    /// kept, so this is idempotent.
+    pub fn ensure_effect_uids(&mut self) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        let mut changed = false;
+        for effect in self.tracks.iter_mut().flat_map(|track| &mut track.effects) {
+            while effect.uid == 0 || !seen.insert(effect.uid) {
+                effect.uid = fresh_effect_uid();
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Reject malformed group routing before a loaded project is played.
     /// The current UI supports flat group buses, not nested group networks.
     pub fn validate_groups(&self) -> Result<(), &'static str> {
@@ -445,6 +461,12 @@ impl BuiltinEffectKind {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BuiltinEffect {
+    /// Stable identity of this insert within its track, so the UI and the
+    /// engine can address it across reorders and graph rebuilds (live
+    /// parameters, state-preserving swaps). Old projects have none (0); the
+    /// loader assigns fresh ids ([`Project::ensure_effect_uids`]).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub uid: u64,
     pub kind: BuiltinEffectKind,
     #[serde(default = "default_effect_enabled")]
     pub enabled: bool,
@@ -503,6 +525,34 @@ impl SidechainConfig {
     }
 }
 
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+/// Process-wide source of effect ids: seeded from the clock so ids from
+/// different sessions are unlikely to meet in one project, and duplicates
+/// that do meet are repaired by [`Project::ensure_effect_uids`].
+pub fn fresh_effect_uid() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut current = NEXT.load(Ordering::Relaxed);
+    loop {
+        let next = if current == 0 {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |elapsed| elapsed.as_nanos() as u64);
+            // Leave room above for the counter; never 0.
+            (nanos >> 8).max(1) << 8
+        } else {
+            current
+        };
+        match NEXT.compare_exchange_weak(current, next + 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
 fn is_zero_f32(value: &f32) -> bool {
     *value == 0.0
 }
@@ -536,6 +586,7 @@ fn default_effect_tone() -> f32 {
 impl BuiltinEffect {
     pub fn new(kind: BuiltinEffectKind) -> Self {
         Self {
+            uid: fresh_effect_uid(),
             kind,
             enabled: true,
             gains_db: [0.0; 8],

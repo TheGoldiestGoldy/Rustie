@@ -97,9 +97,10 @@ pub fn load_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
     // Fast path: a current file deserializes straight into `Project`
     // without building a JSON tree. Anything else (older, newer, or a file
     // the current model cannot read directly) takes the migration path.
-    if let Ok(project) = serde_json::from_slice::<Project>(bytes)
+    if let Ok(mut project) = serde_json::from_slice::<Project>(bytes)
         && project.schema_version == CURRENT_SCHEMA_VERSION
     {
+        project.ensure_effect_uids();
         return Ok(LoadedProject {
             project,
             file_version: CURRENT_SCHEMA_VERSION,
@@ -112,8 +113,9 @@ pub fn load_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
     if file_version > CURRENT_SCHEMA_VERSION {
         // Best effort view of a newer file: known fields load, the rest is
         // ignored, and the caller keeps the original file untouched.
-        let project: Project = serde_json::from_value(value)
+        let mut project: Project = serde_json::from_value(value)
             .map_err(|error| format!("Project from a newer Rusty cannot be read: {error}"))?;
+        project.ensure_effect_uids();
         return Ok(LoadedProject {
             project,
             file_version,
@@ -123,8 +125,9 @@ pub fn load_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
         });
     }
     let value = migrate(value, file_version)?;
-    let project: Project =
+    let mut project: Project =
         serde_json::from_value(value).map_err(|error| format!("Invalid project: {error}"))?;
+    project.ensure_effect_uids();
     Ok(LoadedProject {
         project,
         file_version,
