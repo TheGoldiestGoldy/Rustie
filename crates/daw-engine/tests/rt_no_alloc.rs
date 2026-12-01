@@ -1370,3 +1370,46 @@ fn timestamped_live_midi_and_the_live_clock_do_not_allocate() {
         0
     );
 }
+
+#[test]
+fn gain_and_pan_ramps_on_64_nodes_render_in_blocks_on_workers_without_allocation() {
+    let mut builder = GraphBuilder::new(48_000);
+    for id in 1..=64_u32 {
+        builder
+            .add_node(NodeSpec::audio(
+                id,
+                Source::Tone {
+                    frequency_hz: 50.0 * id as f32,
+                    phase: 0.0,
+                },
+            ))
+            .route(id, 99, 0.05);
+    }
+    builder.add_node(NodeSpec::master(99));
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    engine.set_render_pool(daw_engine::parallel::RenderPool::start(3, false));
+    controller.immediate(EngineCommand::Play).unwrap();
+    for id in 1..=64_u32 {
+        let command = if id % 2 == 0 {
+            EngineCommand::RampGain {
+                node: id,
+                target_gain: 0.2,
+                duration_frames: 5_000,
+            }
+        } else {
+            EngineCommand::RampPan {
+                node: id,
+                target_pan: -0.5,
+                duration_frames: 300,
+            }
+        };
+        controller.immediate(command).unwrap();
+    }
+    let mut output = [0.0_f32; 256];
+    assert_no_alloc(|| {
+        for _ in 0..64 {
+            engine.process_interleaved(&mut output, 2);
+        }
+    });
+    assert!(output.iter().any(|sample| *sample != 0.0));
+}

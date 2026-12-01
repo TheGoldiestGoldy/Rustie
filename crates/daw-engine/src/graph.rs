@@ -937,6 +937,14 @@ pub struct AudioGraph {
     node_out: Vec<StereoFrame>,
     /// `MAX_BLOCK` post-effects, pre-fader frames per node that keys others.
     key_out: Vec<StereoFrame>,
+    /// Per-frame fader gain and pan for the next block of each node with a
+    /// running ramp (`MAX_BLOCK` per node), so ramps render inside blocks.
+    gain_curves: Vec<f32>,
+    pan_curves: Vec<f32>,
+    /// Per node: bit 0 = `gain_curves` holds this block's gain, bit 1 = pan.
+    curve_flags: Vec<u8>,
+    /// Some node's `curve_flags` is set.
+    curves_set: bool,
     /// Block index into `key_out`, or `NO_KEY`.
     key_out_index: Vec<usize>,
     /// Incoming edge ids per node, in the order the frame path sums them.
@@ -1120,6 +1128,48 @@ impl AudioGraph {
         }
     }
 
+    /// Per-frame values of node `id`'s gain (or pan) for the next `len`
+    /// block frames: `next()` yields the value set at each frame, applied
+    /// with the same finiteness check and clamp as [`Self::set_gain`] /
+    /// [`Self::set_pan`]. The node's scalar ends at the last value, as if set
+    /// frame by frame. False when no node has `id`. Realtime-safe.
+    pub(crate) fn fill_ramp_curve(
+        &mut self,
+        id: u32,
+        pan: bool,
+        len: usize,
+        mut next: impl FnMut() -> f32,
+    ) -> bool {
+        let Some(index) = self.nodes.iter().position(|node| node.id == id) else {
+            return false;
+        };
+        let len = len.min(MAX_BLOCK);
+        let node = &mut self.nodes[index];
+        let (value, curves, flag, low, high) = if pan {
+            (&mut node.pan, &mut self.pan_curves, CURVE_PAN, -1.0, 1.0)
+        } else {
+            (&mut node.gain, &mut self.gain_curves, CURVE_GAIN, 0.0, 4.0)
+        };
+        for slot in &mut curves[index * MAX_BLOCK..index * MAX_BLOCK + len] {
+            let wanted = next();
+            if wanted.is_finite() {
+                *value = wanted.clamp(low, high);
+            }
+            *slot = *value;
+        }
+        self.curve_flags[index] |= flag;
+        self.curves_set = true;
+        true
+    }
+
+    /// Forget the ramp curves after the block they were filled for.
+    pub(crate) fn clear_ramp_curves(&mut self) {
+        if self.curves_set {
+            self.curve_flags.fill(0);
+            self.curves_set = false;
+        }
+    }
+
     pub fn set_route_gain(&mut self, from: u32, to: u32, gain: f32) {
         if !gain.is_finite() {
             return;
@@ -1268,6 +1318,9 @@ impl AudioGraph {
             node_out: self.node_out.as_mut_ptr(),
             key_out: self.key_out.as_mut_ptr(),
             node_peaks: self.node_peaks.as_mut_ptr(),
+            gain_curves: self.gain_curves.as_ptr(),
+            pan_curves: self.pan_curves.as_ptr(),
+            curve_flags: self.curve_flags.as_ptr(),
             sample_rate: self.sample_rate,
             start,
             len: len.min(MAX_BLOCK),
@@ -1509,6 +1562,10 @@ impl AudioGraph {
     }
 }
 
+/// `curve_flags` bits: the node's gain / pan come from its ramp curve.
+const CURVE_GAIN: u8 = 1;
+const CURVE_PAN: u8 = 2;
+
 /// Raw pointers to one graph's per-node state for rendering a block, so
 /// several threads can each render different nodes of the same level.
 ///
@@ -1533,6 +1590,9 @@ pub(crate) struct BlockJob {
     node_out: *mut StereoFrame,
     key_out: *mut StereoFrame,
     node_peaks: *mut f32,
+    gain_curves: *const f32,
+    pan_curves: *const f32,
+    curve_flags: *const u8,
     sample_rate: u32,
     start: u64,
     len: usize,
@@ -1566,6 +1626,7 @@ impl BlockJob {
             let own_key = *self.key_out_index.add(index);
             let base = index * MAX_BLOCK;
             let mut peak = *self.node_peaks.add(index);
+            let flags = *self.curve_flags.add(index);
             node.effects.begin_block();
             for i in 0..self.len {
                 let project_frame = self.start + i as u64;
@@ -1614,8 +1675,20 @@ impl BlockJob {
                 if own_key != NO_KEY {
                     *self.key_out.add(own_key * MAX_BLOCK + i) = result;
                 }
-                result.left *= node.gain * if node.pan > 0.0 { 1.0 - node.pan } else { 1.0 };
-                result.right *= node.gain * if node.pan < 0.0 { 1.0 + node.pan } else { 1.0 };
+                // A running ramp gives this frame's gain and pan; the
+                // product is the frame path's, so output is bit-identical.
+                let gain = if flags & CURVE_GAIN != 0 {
+                    *self.gain_curves.add(base + i)
+                } else {
+                    node.gain
+                };
+                let pan = if flags & CURVE_PAN != 0 {
+                    *self.pan_curves.add(base + i)
+                } else {
+                    node.pan
+                };
+                result.left *= gain * if pan > 0.0 { 1.0 - pan } else { 1.0 };
+                result.right *= gain * if pan < 0.0 { 1.0 + pan } else { 1.0 };
                 *self.node_out.add(base + i) = result;
                 let frame_peak = result.left.abs().max(result.right.abs());
                 if frame_peak.is_finite() && frame_peak > peak {
@@ -1907,6 +1980,10 @@ impl GraphBuilder {
             scratch: vec![StereoFrame::ZERO; count],
             node_out: vec![StereoFrame::ZERO; count * MAX_BLOCK],
             key_out: vec![StereoFrame::ZERO; key_sources * MAX_BLOCK],
+            gain_curves: vec![0.0; count * MAX_BLOCK],
+            pan_curves: vec![0.0; count * MAX_BLOCK],
+            curve_flags: vec![0; count],
+            curves_set: false,
             key_out_index,
             incoming,
             key_incoming,
