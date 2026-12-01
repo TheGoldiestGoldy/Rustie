@@ -6,7 +6,7 @@ A project owns an ordered list of scene IDs and its launch grid. A playable trac
 
 For example, a layout with `"session": {"scenes": [1, 2, 4], "quantization": "Quarter"}` can have a MIDI track whose `session_slots` contains just key `"4"`. Its first two cells stay empty when saved. Each value uses the normal clip schema. Audio cells reference the same source file as any copy, while offsets, fades, duration and gain belong to each clip independently. Arrangement playback and export read `Track.clips`.
 
-The GUI loader and `--check-project` both run `Project::prepare_session`. A missing Session layout imports the former per-track row order once, gives each copy a new clip ID, and sets its start to zero. Original clip IDs, timeline positions and source files are preserved. An explicit layout with empty cells stays empty. The editor supports 48 tracks, 48 scenes and 48 clips per surface.
+The GUI loader and `--check-project` both run `Project::prepare_session`. A missing Session layout imports the former per-track row order once, gives each copy a new clip ID, and sets its start to zero. Original clip IDs, timeline positions and source files are preserved. An explicit layout with empty cells stays empty. The editor supports 128 tracks, 4,096 Arrangement clips, 48 scenes and 48 Session clips.
 
 ## Controls
 

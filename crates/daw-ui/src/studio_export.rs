@@ -219,7 +219,7 @@ mod export_tests {
         let mut panned_graph = studio.compiled_graph().unwrap();
         let panned = panned_graph.render_frame(start);
         assert_eq!((panned.left, panned.right), (0.0, sample));
-        panned_graph.set_pan(Studio::clip_audio_node(take_clip_id).unwrap(), -1.0);
+        panned_graph.set_pan(Studio::track_audio_node(take_id).unwrap(), -1.0);
         let panned = panned_graph.render_frame(start + 1);
         assert_eq!((panned.left, panned.right), (sample, 0.0));
         studio.project.track_mut(take_id).unwrap().pan = 0.0;

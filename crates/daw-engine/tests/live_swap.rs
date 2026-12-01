@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Live graph swaps: edits while playing keep the transport running.
+use daw_engine::{
+    EngineCommand, GraphBuilder, NodeSpec, Source, create_engine, engine::LIVE_SWAP_FADE_FRAMES,
+};
+use std::sync::atomic::Ordering;
+
+fn tone_graph(gain: f32) -> daw_engine::AudioGraph {
+    let mut builder = GraphBuilder::new(48_000);
+    let mut node = NodeSpec::audio(
+        1,
+        Source::Tone {
+            frequency_hz: 220.0,
+            phase: 0.0,
+        },
+    );
+    node.gain = gain;
+    builder.add_node(node).add_node(NodeSpec::master(9));
+    builder.route(1, 9, 1.0);
+    builder.build().unwrap()
+}
+
+#[test]
+fn a_live_swap_keeps_playing_rebases_the_timeline_and_crossfades() {
+    let (mut controller, mut engine) = create_engine(tone_graph(0.5));
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut block = [0.0_f32; 256];
+    for _ in 0..20 {
+        engine.process_interleaved(&mut block, 2);
+    }
+    let before = controller.telemetry().project_frame.load(Ordering::Relaxed);
+    // The new graph is the same tone at a different level, as after a
+    // fader-free edit such as adding an effect.
+    assert!(controller.replace_graph_live(tone_graph(0.25), 7).is_ok());
+    let mut out = Vec::new();
+    for _ in 0..8 {
+        engine.process_interleaved(&mut block, 2);
+        out.extend(block.chunks(2).map(|frame| frame[0]));
+    }
+    let telemetry = controller.telemetry();
+    let after = telemetry.project_frame.load(Ordering::Relaxed);
+    assert_eq!(after, before + 8 * 128, "the transport kept going");
+    assert_eq!(
+        telemetry.arrangement_seek_revision.load(Ordering::Acquire),
+        7
+    );
+    assert_eq!(telemetry.live_swap_frame.load(Ordering::Relaxed), before);
+    assert_eq!(telemetry.timeline_frame.load(Ordering::Relaxed), after);
+    // No step: neighbouring samples never jump by more than the tone itself.
+    let max_step = 2.0 * std::f32::consts::PI * 220.0 / 48_000.0 * 0.5 + 1e-3;
+    for pair in out.windows(2) {
+        assert!((pair[1] - pair[0]).abs() <= max_step, "jump {pair:?}");
+    }
+    // After the fade the old graph comes back to the control thread.
+    assert!(out.len() > LIVE_SWAP_FADE_FRAMES as usize);
+    assert_eq!(controller.collect_retired(), 1);
+}
+
+#[test]
+fn commands_queued_before_a_live_swap_still_apply() {
+    let (mut controller, mut engine) = create_engine(tone_graph(0.5));
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut block = [0.0_f32; 256];
+    engine.process_interleaved(&mut block, 2);
+    assert!(controller.replace_graph_live(tone_graph(0.5), 1).is_ok());
+    controller
+        .immediate(EngineCommand::SetGain { node: 1, gain: 0.0 })
+        .unwrap();
+    for _ in 0..4 {
+        engine.process_interleaved(&mut block, 2);
+    }
+    assert!(
+        block.iter().all(|s| s.abs() < 1e-6),
+        "gain command reached the new graph"
+    );
+}
