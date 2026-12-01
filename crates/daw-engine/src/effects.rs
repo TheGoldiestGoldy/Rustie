@@ -1,13 +1,36 @@
 // Slate Studio built-in effects. Independent DSP code, original UI and
 // algorithms using conventional biquad/schroeder building blocks.
 // No dependency on third-party plugin binaries or proprietary audio assets.
+//
+// Live parameters: every native unit shares an `Arc<EffectParams>` with the
+// UI (see `params.rs`). `EffectRack::begin_block` checks each unit's
+// generation once per block and retargets per-sample glides, so a knob
+// never rebuilds the graph and never zippers. Filters recompute their
+// coefficients at most once per `COEFF_INTERVAL` frames while moving.
+use std::sync::Arc;
+
 use daw_core::model::{BuiltinEffect, BuiltinEffectKind};
+use daw_core::{EFFECT_PARAM_COUNT, EffectParam as P};
 
 use crate::graph::StereoFrame;
 use crate::live_plugin::{LiveMidiMessage, LivePluginEffect};
+use crate::params::{EffectParams, Geometric, Linear};
 
 /// Most built-in inserts a rack holds; also the number of key slots.
 pub const KEY_SLOTS: usize = 8;
+
+/// Glide time of a knob change (seconds).
+const GLIDE_S: f32 = 0.02;
+/// EQ8 glides longer so its 32-frame coefficient steps stay below 1 dB.
+const EQ8_GLIDE_S: f32 = 0.04;
+/// While a filter parameter moves, coefficients update every this many frames.
+const COEFF_INTERVAL: u32 = 32;
+
+type Values = [f32; EFFECT_PARAM_COUNT];
+
+fn glide_frames(seconds: f32, rate: u32) -> u32 {
+    (seconds * rate.max(1) as f32).round().max(1.0) as u32
+}
 
 /// Sidechain key signals arriving at one graph node for this frame.
 /// Slot `i` feeds the compressor at position `i` of the track's effect list;
@@ -27,29 +50,63 @@ impl KeyInputs {
 
 #[derive(Debug, Default)]
 pub struct EffectRack {
-    units: Vec<EffectUnit>,
+    units: Vec<RackUnit>,
+}
+
+/// One insert: its DSP plus, for built-in units, the shared live
+/// parameters and the generation last applied.
+#[derive(Debug)]
+struct RackUnit {
+    /// The effect's stable uid (0 for live plug-ins).
+    uid: u64,
+    params: Option<Arc<EffectParams>>,
+    seen: u32,
+    unit: EffectUnit,
 }
 
 impl EffectRack {
+    /// Build with private parameter banks (offline renders, tests).
     pub fn prepare(specs: &[BuiltinEffect], sample_rate: u32) -> Self {
+        Self::prepare_shared(specs, sample_rate, |_, spec| {
+            Arc::new(EffectParams::from_effect(spec))
+        })
+    }
+
+    /// Build with the parameter bank `params_for(position, spec)` returns
+    /// for each enabled effect, so knob edits reach this rack live.
+    pub fn prepare_shared(
+        specs: &[BuiltinEffect],
+        sample_rate: u32,
+        mut params_for: impl FnMut(usize, &BuiltinEffect) -> Arc<EffectParams>,
+    ) -> Self {
         let units = specs
             .iter()
             .take(KEY_SLOTS)
             .enumerate()
             .filter(|(_, spec)| spec.enabled)
-            .map(|(slot, spec)| match spec.kind {
-                BuiltinEffectKind::Eq3 => EffectUnit::Eq3(Eq3::new(spec, sample_rate)),
-                BuiltinEffectKind::Eq8 => EffectUnit::Eq8(Eq8::new(spec, sample_rate)),
-                BuiltinEffectKind::VocalReverb | BuiltinEffectKind::GuitarReverb => {
-                    EffectUnit::Reverb(Reverb::new(spec, sample_rate))
-                }
-                BuiltinEffectKind::Compressor => {
-                    let mut comp = Compressor::new(spec, sample_rate);
-                    comp.key = spec
-                        .sidechain
-                        .as_ref()
-                        .map(|config| KeyPath::new(slot, config, sample_rate));
-                    EffectUnit::Compressor(Box::new(comp))
+            .map(|(slot, spec)| {
+                let params = params_for(slot, spec);
+                let seen = params.generation();
+                let unit = match spec.kind {
+                    BuiltinEffectKind::Eq3 => EffectUnit::Eq3(Eq3::new(spec, sample_rate)),
+                    BuiltinEffectKind::Eq8 => EffectUnit::Eq8(Eq8::new(spec, sample_rate)),
+                    BuiltinEffectKind::VocalReverb | BuiltinEffectKind::GuitarReverb => {
+                        EffectUnit::Reverb(Reverb::new(spec, sample_rate))
+                    }
+                    BuiltinEffectKind::Compressor => {
+                        let mut comp = Compressor::new(spec, sample_rate);
+                        comp.key = spec
+                            .sidechain
+                            .as_ref()
+                            .map(|config| KeyPath::new(slot, config, sample_rate));
+                        EffectUnit::Compressor(Box::new(comp))
+                    }
+                };
+                RackUnit {
+                    uid: spec.uid,
+                    params: Some(params),
+                    seen,
+                    unit,
                 }
             })
             .collect();
@@ -59,14 +116,36 @@ impl EffectRack {
     /// Connect an already-created, isolated CLAP realtime bridge after the
     /// built-in effects. This never loads a plug-in on the audio callback.
     pub fn add_live(&mut self, effect: LivePluginEffect) {
-        self.units.push(EffectUnit::Live(Box::new(effect)));
+        self.units.push(RackUnit {
+            uid: 0,
+            params: None,
+            seen: 0,
+            unit: EffectUnit::Live(Box::new(effect)),
+        });
+    }
+
+    /// Pick up knob edits: once per block (or per frame on the frame path).
+    /// Reads a unit's parameters only when its generation moved.
+    /// Realtime-safe: atomics only.
+    #[inline]
+    pub fn begin_block(&mut self) {
+        for rack_unit in &mut self.units {
+            if let Some(params) = &rack_unit.params {
+                let generation = params.generation();
+                if generation != rack_unit.seen {
+                    rack_unit.seen = generation;
+                    let values = params.load();
+                    rack_unit.unit.retarget(&values);
+                }
+            }
+        }
     }
 
     #[inline]
     pub fn process(&mut self, input: StereoFrame) -> StereoFrame {
         self.units
             .iter_mut()
-            .fold(input, |frame, unit| unit.process(frame))
+            .fold(input, |frame, unit| unit.unit.process(frame))
     }
 
     /// Like [`Self::process`], but a compressor with a sidechain config whose
@@ -74,16 +153,18 @@ impl EffectRack {
     /// Compressors without a key, or whose source is missing, self-key.
     #[inline]
     pub fn process_keyed(&mut self, input: StereoFrame, keys: &KeyInputs) -> StereoFrame {
-        self.units.iter_mut().fold(input, |frame, unit| match unit {
-            EffectUnit::Compressor(comp) => comp.process_keyed(frame, keys),
-            other => other.process(frame),
-        })
+        self.units
+            .iter_mut()
+            .fold(input, |frame, unit| match &mut unit.unit {
+                EffectUnit::Compressor(comp) => comp.process_keyed(frame, keys),
+                other => other.process(frame),
+            })
     }
 
     /// Effect-list positions of compressors that want an external key.
     /// The graph compiler routes a key into each of these slots.
     pub fn key_slots(&self) -> impl Iterator<Item = usize> + '_ {
-        self.units.iter().filter_map(|unit| match unit {
+        self.units.iter().filter_map(|unit| match &unit.unit {
             EffectUnit::Compressor(comp) => comp.key.as_ref().map(|key| key.slot),
             _ => None,
         })
@@ -94,7 +175,7 @@ impl EffectRack {
     pub fn take_key_level(&mut self) -> f32 {
         let mut loudest = 0.0_f32;
         for unit in &mut self.units {
-            if let EffectUnit::Compressor(comp) = unit
+            if let EffectUnit::Compressor(comp) = &mut unit.unit
                 && let Some(key) = comp.key.as_mut()
             {
                 loudest = loudest.max(key.peak);
@@ -118,7 +199,7 @@ impl EffectRack {
 
     pub fn live_midi(&mut self, channel: u8, message: LiveMidiMessage) {
         for unit in &mut self.units {
-            if let EffectUnit::Live(plugin) = unit {
+            if let EffectUnit::Live(plugin) = &mut unit.unit {
                 plugin.midi(channel, message);
             }
         }
@@ -126,7 +207,7 @@ impl EffectRack {
 
     pub fn reset(&mut self) {
         for unit in &mut self.units {
-            unit.reset();
+            unit.unit.reset();
         }
     }
 
@@ -136,7 +217,7 @@ impl EffectRack {
     pub fn take_gain_reduction_db(&mut self) -> f32 {
         let mut deepest = 0.0_f32;
         for unit in &mut self.units {
-            if let EffectUnit::Compressor(comp) = unit {
+            if let EffectUnit::Compressor(comp) = &mut unit.unit {
                 deepest = deepest.max(comp.peak_reduction_db);
                 comp.peak_reduction_db = 0.0;
             }
@@ -147,7 +228,44 @@ impl EffectRack {
     pub fn has_compressor(&self) -> bool {
         self.units
             .iter()
-            .any(|unit| matches!(unit, EffectUnit::Compressor(_)))
+            .any(|unit| matches!(unit.unit, EffectUnit::Compressor(_)))
+    }
+
+    /// Whether the rack holds a live plug-in bridge.
+    pub fn has_live(&self) -> bool {
+        self.units
+            .iter()
+            .any(|unit| matches!(unit.unit, EffectUnit::Live(_)))
+    }
+
+    /// `(uid, kind tag)` of each built-in unit in chain order, for matching
+    /// units across graphs. Live plug-ins are left out.
+    pub fn unit_identities(&self) -> impl Iterator<Item = (u64, u8)> + '_ {
+        self.units
+            .iter()
+            .filter_map(|unit| unit.unit.kind_tag().map(|tag| (unit.uid, tag)))
+    }
+
+    /// Copy the DSP state (filter memories, reverb tails, detector) of every
+    /// built-in unit of `other` whose uid and kind match a unit here, so
+    /// this rack continues exactly where `other` is. Copies into buffers of
+    /// equal size only: never allocates. Returns how many units matched.
+    pub fn copy_state_from(&mut self, other: &EffectRack) -> usize {
+        let mut matched = 0;
+        for unit in &mut self.units {
+            if unit.uid == 0 {
+                continue;
+            }
+            if let Some(source) = other
+                .units
+                .iter()
+                .find(|candidate| candidate.uid == unit.uid)
+                && unit.unit.copy_state_from(&source.unit)
+            {
+                matched += 1;
+            }
+        }
+        matched
     }
 }
 
@@ -179,6 +297,43 @@ impl EffectUnit {
             Self::Live(plugin) => plugin.reset(),
         }
     }
+    fn retarget(&mut self, values: &Values) {
+        match self {
+            Self::Eq3(eq) => eq.retarget(values),
+            Self::Eq8(eq) => eq.retarget(values),
+            Self::Reverb(reverb) => reverb.retarget(values),
+            Self::Compressor(comp) => comp.retarget(values),
+            Self::Live(_) => {}
+        }
+    }
+    fn kind_tag(&self) -> Option<u8> {
+        match self {
+            Self::Eq3(_) => Some(1),
+            Self::Eq8(_) => Some(2),
+            Self::Reverb(reverb) => Some(if reverb.guitar { 4 } else { 3 }),
+            Self::Compressor(_) => Some(5),
+            Self::Live(_) => None,
+        }
+    }
+    /// Copy DSP state from a unit of the same kind and shape.
+    fn copy_state_from(&mut self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Eq3(a), Self::Eq3(b)) => {
+                a.copy_state_from(b);
+                true
+            }
+            (Self::Eq8(a), Self::Eq8(b)) => {
+                a.copy_state_from(b);
+                true
+            }
+            (Self::Reverb(a), Self::Reverb(b)) => a.copy_state_from(b),
+            (Self::Compressor(a), Self::Compressor(b)) => {
+                a.copy_state_from(b);
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 fn db_to_amp(db: f32) -> f32 {
@@ -191,7 +346,8 @@ struct Eq3 {
     high_lp: [f32; 2],
     a_low: f32,
     a_high: f32,
-    gains: [f32; 3],
+    gains: [Geometric; 3],
+    glide: u32,
 }
 impl Eq3 {
     fn new(spec: &BuiltinEffect, rate: u32) -> Self {
@@ -204,13 +360,24 @@ impl Eq3 {
             a_low: alpha(230.0),
             a_high: alpha(3200.0),
             gains: [
-                db_to_amp(spec.gains_db[0]),
-                db_to_amp(spec.gains_db[1]),
-                db_to_amp(spec.gains_db[2]),
+                Geometric::new(db_to_amp(spec.gains_db[0])),
+                Geometric::new(db_to_amp(spec.gains_db[1])),
+                Geometric::new(db_to_amp(spec.gains_db[2])),
             ],
+            glide: glide_frames(GLIDE_S, rate),
+        }
+    }
+    fn retarget(&mut self, values: &Values) {
+        for (band, gain) in self.gains.iter_mut().enumerate() {
+            gain.set_target(db_to_amp(values[P::Gain0.index() + band]), self.glide);
         }
     }
     fn process(&mut self, frame: StereoFrame) -> StereoFrame {
+        let gains = [
+            self.gains[0].next(),
+            self.gains[1].next(),
+            self.gains[2].next(),
+        ];
         let mut x = [frame.left, frame.right];
         for (ch, sample) in x.iter_mut().enumerate() {
             let v = *sample;
@@ -219,7 +386,7 @@ impl Eq3 {
             let low = self.low[ch];
             let high = v - self.high_lp[ch];
             let mid = v - low - high;
-            *sample = low * self.gains[0] + mid * self.gains[1] + high * self.gains[2];
+            *sample = low * gains[0] + mid * gains[1] + high * gains[2];
         }
         StereoFrame {
             left: x[0],
@@ -229,6 +396,11 @@ impl Eq3 {
     fn reset(&mut self) {
         self.low = [0.0; 2];
         self.high_lp = [0.0; 2];
+    }
+    fn copy_state_from(&mut self, other: &Self) {
+        self.low = other.low;
+        self.high_lp = other.high_lp;
+        self.gains = other.gains;
     }
 }
 
@@ -245,35 +417,47 @@ struct Biquad {
 impl Biquad {
     /// RBJ parametric bell in transposed direct-form II.
     fn peaking(freq: f32, q: f32, db: f32, rate: u32) -> Self {
+        let mut filter = Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            z1: [0.0; 2],
+            z2: [0.0; 2],
+        };
+        filter.set_peaking(freq, q, db, rate);
+        filter
+    }
+    /// New bell coefficients; the filter memory is kept.
+    fn set_peaking(&mut self, freq: f32, q: f32, db: f32, rate: u32) {
         let w = std::f32::consts::TAU * freq.min(rate as f32 * 0.45) / rate.max(1) as f32;
         let alpha = w.sin() / (2.0 * q.max(0.1));
         let a = 10_f32.powf(db.clamp(-24.0, 24.0) / 40.0);
         let a0 = 1.0 + alpha / a;
-        Self {
-            b0: (1.0 + alpha * a) / a0,
-            b1: (-2.0 * w.cos()) / a0,
-            b2: (1.0 - alpha * a) / a0,
-            a1: (-2.0 * w.cos()) / a0,
-            a2: (1.0 - alpha / a) / a0,
-            z1: [0.0; 2],
-            z2: [0.0; 2],
-        }
+        self.b0 = (1.0 + alpha * a) / a0;
+        self.b1 = (-2.0 * w.cos()) / a0;
+        self.b2 = (1.0 - alpha * a) / a0;
+        self.a1 = (-2.0 * w.cos()) / a0;
+        self.a2 = (1.0 - alpha / a) / a0;
     }
     /// RBJ second-order high-pass (Butterworth Q) for the sidechain key.
     fn highpass(freq: f32, rate: u32) -> Self {
+        let mut filter = Self::peaking(1000.0, 1.0, 0.0, rate);
+        filter.set_highpass(freq, rate);
+        filter
+    }
+    /// New high-pass coefficients; the filter memory is kept.
+    fn set_highpass(&mut self, freq: f32, rate: u32) {
         let w = std::f32::consts::TAU * freq.min(rate as f32 * 0.45) / rate.max(1) as f32;
         let alpha = w.sin() / (2.0 * std::f32::consts::FRAC_1_SQRT_2);
         let cos = w.cos();
         let a0 = 1.0 + alpha;
-        Self {
-            b0: (1.0 + cos) / 2.0 / a0,
-            b1: -(1.0 + cos) / a0,
-            b2: (1.0 + cos) / 2.0 / a0,
-            a1: (-2.0 * cos) / a0,
-            a2: (1.0 - alpha) / a0,
-            z1: [0.0; 2],
-            z2: [0.0; 2],
-        }
+        self.b0 = (1.0 + cos) / 2.0 / a0;
+        self.b1 = -(1.0 + cos) / a0;
+        self.b2 = (1.0 + cos) / 2.0 / a0;
+        self.a1 = (-2.0 * cos) / a0;
+        self.a2 = (1.0 - alpha) / a0;
     }
 
     #[inline]
@@ -323,14 +507,48 @@ pub fn eq8_response_db(gains: &[f32; 8], frequency: f32, rate: u32) -> f32 {
 #[derive(Debug)]
 struct Eq8 {
     bands: [Biquad; 8],
+    db: [Linear; 8],
+    rate: u32,
+    glide: u32,
+    countdown: u32,
+    moving: bool,
 }
 impl Eq8 {
     fn new(spec: &BuiltinEffect, rate: u32) -> Self {
         Self {
             bands: std::array::from_fn(|i| Biquad::peaking(EQ8_HZ[i], 1.1, spec.gains_db[i], rate)),
+            db: std::array::from_fn(|i| Linear::new(spec.gains_db[i].clamp(-24.0, 24.0))),
+            rate,
+            glide: glide_frames(EQ8_GLIDE_S, rate),
+            countdown: 0,
+            moving: false,
         }
     }
+    fn retarget(&mut self, values: &Values) {
+        for (band, db) in self.db.iter_mut().enumerate() {
+            db.set_target(values[P::Gain0.index() + band].clamp(-24.0, 24.0), self.glide);
+            self.moving |= db.moving();
+        }
+    }
+    fn glide(&mut self) {
+        let mut still = false;
+        for db in &mut self.db {
+            db.next();
+            still |= db.moving();
+        }
+        if self.countdown == 0 || !still {
+            for (band, filter) in self.bands.iter_mut().enumerate() {
+                filter.set_peaking(EQ8_HZ[band], 1.1, self.db[band].value, self.rate);
+            }
+            self.countdown = COEFF_INTERVAL;
+        }
+        self.countdown -= 1;
+        self.moving = still;
+    }
     fn process(&mut self, frame: StereoFrame) -> StereoFrame {
+        if self.moving {
+            self.glide();
+        }
         let mut left = frame.left;
         let mut right = frame.right;
         for band in &mut self.bands {
@@ -344,12 +562,20 @@ impl Eq8 {
             band.reset();
         }
     }
+    fn copy_state_from(&mut self, other: &Self) {
+        self.bands = other.bands;
+        self.db = other.db;
+        self.countdown = other.countdown;
+        self.moving = other.moving;
+    }
 }
 
 #[derive(Debug)]
 struct Comb {
     buffer: Vec<f32>,
     cursor: usize,
+    /// Delay in seconds; the feedback follows the decay knob from it.
+    delay_seconds: f32,
     feedback: f32,
     damping: f32,
     filtered: f32,
@@ -357,16 +583,22 @@ struct Comb {
 impl Comb {
     fn new(delay_seconds: f32, rate: u32, decay_seconds: f32, damping: f32) -> Self {
         let samples = (delay_seconds * rate as f32).round().max(1.0) as usize;
-        let feedback = 10.0_f32
-            .powf(-3.0 * delay_seconds / decay_seconds.max(0.2))
-            .clamp(0.0, 0.97);
-        Self {
+        let mut comb = Self {
             buffer: vec![0.0; samples],
             cursor: 0,
-            feedback,
-            damping: damping.clamp(0.05, 0.95),
+            delay_seconds,
+            feedback: 0.0,
+            damping: 0.0,
             filtered: 0.0,
-        }
+        };
+        comb.set_shape(decay_seconds, damping);
+        comb
+    }
+    fn set_shape(&mut self, decay_seconds: f32, damping: f32) {
+        self.feedback = 10.0_f32
+            .powf(-3.0 * self.delay_seconds / decay_seconds.max(0.2))
+            .clamp(0.0, 0.97);
+        self.damping = damping.clamp(0.05, 0.95);
     }
     fn process(&mut self, input: f32) -> f32 {
         let out = self.buffer[self.cursor];
@@ -383,12 +615,30 @@ impl Comb {
         self.filtered = 0.0;
         self.cursor = 0;
     }
+    /// Copy the tail from an equally long line; false otherwise.
+    fn copy_state_from(&mut self, other: &Self) -> bool {
+        if self.buffer.len() != other.buffer.len() {
+            return false;
+        }
+        self.buffer.copy_from_slice(&other.buffer);
+        self.cursor = other.cursor;
+        self.filtered = other.filtered;
+        self.feedback = other.feedback;
+        self.damping = other.damping;
+        true
+    }
 }
 
 #[derive(Debug)]
 struct Reverb {
     lines: [Comb; 8],
-    wet: f32,
+    guitar: bool,
+    wet: Linear,
+    decay: Linear,
+    tone: Linear,
+    glide: u32,
+    countdown: u32,
+    moving: bool,
 }
 impl Reverb {
     fn new(spec: &BuiltinEffect, rate: u32) -> Self {
@@ -399,7 +649,8 @@ impl Reverb {
             [0.029, 0.033, 0.039, 0.043]
         };
         let decay = spec.decay_s.clamp(0.2, 8.0);
-        let damping = spec.tone.clamp(0.0, 1.0) * 0.75 + 0.1;
+        let tone = spec.tone.clamp(0.0, 1.0);
+        let damping = Self::damping(tone);
         Self {
             lines: std::array::from_fn(|i| {
                 Comb::new(
@@ -409,10 +660,45 @@ impl Reverb {
                     damping,
                 )
             }),
-            wet: spec.wet.clamp(0.0, 1.0),
+            guitar,
+            wet: Linear::new(spec.wet.clamp(0.0, 1.0)),
+            decay: Linear::new(decay),
+            tone: Linear::new(tone),
+            glide: glide_frames(GLIDE_S, rate),
+            countdown: 0,
+            moving: false,
         }
     }
+    fn damping(tone: f32) -> f32 {
+        tone * 0.75 + 0.1
+    }
+    fn retarget(&mut self, values: &Values) {
+        self.wet
+            .set_target(values[P::Wet.index()].clamp(0.0, 1.0), self.glide);
+        self.decay
+            .set_target(values[P::Decay.index()].clamp(0.2, 8.0), self.glide);
+        self.tone
+            .set_target(values[P::Tone.index()].clamp(0.0, 1.0), self.glide);
+        self.moving |= self.decay.moving() || self.tone.moving();
+    }
+    fn glide(&mut self) {
+        let decay = self.decay.next();
+        let tone = self.tone.next();
+        let still = self.decay.moving() || self.tone.moving();
+        if self.countdown == 0 || !still {
+            let damping = Self::damping(tone);
+            for line in &mut self.lines {
+                line.set_shape(decay, damping);
+            }
+            self.countdown = COEFF_INTERVAL;
+        }
+        self.countdown -= 1;
+        self.moving = still;
+    }
     fn process(&mut self, frame: StereoFrame) -> StereoFrame {
+        if self.moving {
+            self.glide();
+        }
         let mut left = 0.0;
         let mut right = 0.0;
         for i in 0..4 {
@@ -420,7 +706,7 @@ impl Reverb {
             right += self.lines[i + 4].process(frame.right);
         }
         // Parallel filtered combs; normalize so a dense tail can't explode.
-        let w = self.wet;
+        let w = self.wet.next();
         StereoFrame {
             left: frame.left * (1.0 - w) + left * (w * 0.25),
             right: frame.right * (1.0 - w) + right * (w * 0.25),
@@ -430,6 +716,26 @@ impl Reverb {
         for line in &mut self.lines {
             line.reset();
         }
+    }
+    fn copy_state_from(&mut self, other: &Self) -> bool {
+        if self.guitar != other.guitar
+            || self
+                .lines
+                .iter()
+                .zip(&other.lines)
+                .any(|(a, b)| a.buffer.len() != b.buffer.len())
+        {
+            return false;
+        }
+        for (line, source) in self.lines.iter_mut().zip(&other.lines) {
+            line.copy_state_from(source);
+        }
+        self.wet = other.wet;
+        self.decay = other.decay;
+        self.tone = other.tone;
+        self.countdown = other.countdown;
+        self.moving = other.moving;
+        true
     }
 }
 
@@ -452,12 +758,16 @@ pub fn compressor_reduction_db(input_db: f32, threshold_db: f32, ratio: f32) -> 
 
 /// Clamp compressor parameters to the ranges the device exposes.
 pub fn compressor_settings(spec: &BuiltinEffect) -> (f32, f32, f32, f32, f32) {
+    compressor_values(&spec.param_values())
+}
+
+fn compressor_values(values: &Values) -> (f32, f32, f32, f32, f32) {
     (
-        finite_or(spec.threshold_db, -18.0).clamp(-60.0, 0.0),
-        finite_or(spec.ratio, 4.0).clamp(1.0, 20.0),
-        finite_or(spec.attack_ms, 10.0).clamp(0.1, 200.0),
-        finite_or(spec.release_ms, 120.0).clamp(5.0, 2000.0),
-        finite_or(spec.makeup_db, 0.0).clamp(0.0, 24.0),
+        finite_or(values[P::Threshold.index()], -18.0).clamp(-60.0, 0.0),
+        finite_or(values[P::Ratio.index()], 4.0).clamp(1.0, 20.0),
+        finite_or(values[P::Attack.index()], 10.0).clamp(0.1, 200.0),
+        finite_or(values[P::Release.index()], 120.0).clamp(5.0, 2000.0),
+        finite_or(values[P::Makeup.index()], 0.0).clamp(0.0, 24.0),
     )
 }
 
@@ -469,11 +779,13 @@ fn finite_or(value: f32, fallback: f32) -> f32 {
 /// louder channel so the stereo image does not shift under reduction.
 #[derive(Debug)]
 struct Compressor {
-    threshold_db: f32,
-    ratio: f32,
+    threshold_db: Linear,
+    ratio: Linear,
     attack: f32,
     release: f32,
-    makeup: f32,
+    makeup: Geometric,
+    rate: u32,
+    glide: u32,
     /// Smoothed gain reduction in positive dB.
     reduction_db: f32,
     /// Deepest reduction since the meter last read it.
@@ -495,8 +807,10 @@ const KEY_FALL_MS: f32 = 30.0;
 #[derive(Debug)]
 struct KeyPath {
     slot: usize,
-    gain: f32,
-    hpf: Option<Biquad>,
+    gain: Geometric,
+    hpf: Biquad,
+    hpf_on: bool,
+    hpf_hz: f32,
     listen: bool,
     hold_samples: u32,
     hold_left: u32,
@@ -506,14 +820,20 @@ struct KeyPath {
     peak: f32,
 }
 
+fn key_gain(db: f32) -> f32 {
+    10_f32.powf(finite_or(db, 0.0).clamp(-24.0, 24.0) / 20.0)
+}
+
 impl KeyPath {
     fn new(slot: usize, config: &daw_core::SidechainConfig, rate: u32) -> Self {
         let rate_f = rate.max(1) as f32;
         let hpf_hz = finite_or(config.hpf_hz, 0.0);
         Self {
             slot,
-            gain: 10_f32.powf(finite_or(config.key_gain_db, 0.0).clamp(-24.0, 24.0) / 20.0),
-            hpf: (hpf_hz >= 1.0).then(|| Biquad::highpass(hpf_hz.clamp(30.0, 500.0), rate)),
+            gain: Geometric::new(key_gain(config.key_gain_db)),
+            hpf: Biquad::highpass(hpf_hz.clamp(30.0, 500.0), rate),
+            hpf_on: hpf_hz >= 1.0,
+            hpf_hz,
             listen: config.listen,
             hold_samples: (KEY_HOLD_MS * 0.001 * rate_f).round() as u32,
             hold_left: 0,
@@ -523,14 +843,30 @@ impl KeyPath {
         }
     }
 
+    fn retarget(&mut self, values: &Values, rate: u32, glide: u32) {
+        self.gain
+            .set_target(key_gain(values[P::KeyGain.index()]), glide);
+        let hpf_hz = finite_or(values[P::KeyHpf.index()], 0.0);
+        if hpf_hz != self.hpf_hz {
+            self.hpf_hz = hpf_hz;
+            let on = hpf_hz >= 1.0;
+            if on && !self.hpf_on {
+                self.hpf.reset();
+            }
+            self.hpf_on = on;
+            self.hpf.set_highpass(hpf_hz.clamp(30.0, 500.0), rate);
+        }
+        self.listen = values[P::KeyListen.index()] >= 0.5;
+    }
+
     /// Condition one key frame; returns it (for LISTEN) and its detector level.
     #[inline]
     fn condition(&mut self, key: StereoFrame) -> (StereoFrame, f32) {
-        let mut key = key.scaled(self.gain);
-        if let Some(hpf) = self.hpf.as_mut() {
+        let mut key = key.scaled(self.gain.next());
+        if self.hpf_on {
             key = StereoFrame {
-                left: hpf.run(key.left, 0),
-                right: hpf.run(key.right, 1),
+                left: self.hpf.run(key.left, 0),
+                right: self.hpf.run(key.right, 1),
             };
         }
         let level = key.left.abs().max(key.right.abs());
@@ -552,32 +888,58 @@ impl KeyPath {
     }
 
     fn reset(&mut self) {
-        if let Some(hpf) = self.hpf.as_mut() {
-            hpf.reset();
-        }
+        self.hpf.reset();
         self.hold_left = 0;
         self.held = 0.0;
         self.peak = 0.0;
+    }
+
+    fn copy_state_from(&mut self, other: &Self) {
+        self.gain = other.gain;
+        self.hpf = other.hpf;
+        self.hpf_on = other.hpf_on;
+        self.hpf_hz = other.hpf_hz;
+        self.listen = other.listen;
+        self.hold_left = other.hold_left;
+        self.held = other.held;
+        self.peak = other.peak;
     }
 }
 
 impl Compressor {
     fn new(spec: &BuiltinEffect, rate: u32) -> Self {
         let (threshold_db, ratio, attack_ms, release_ms, makeup_db) = compressor_settings(spec);
-        let coefficient = |ms: f32| {
-            (-1.0 / (ms * 0.001 * rate.max(1) as f32))
-                .exp()
-                .clamp(0.0, 0.999_999)
-        };
         Self {
-            threshold_db,
-            ratio,
-            attack: coefficient(attack_ms),
-            release: coefficient(release_ms),
-            makeup: 10_f32.powf(makeup_db / 20.0),
+            threshold_db: Linear::new(threshold_db),
+            ratio: Linear::new(ratio),
+            attack: Self::coefficient(attack_ms, rate),
+            release: Self::coefficient(release_ms, rate),
+            makeup: Geometric::new(10_f32.powf(makeup_db / 20.0)),
+            rate,
+            glide: glide_frames(GLIDE_S, rate),
             reduction_db: 0.0,
             peak_reduction_db: 0.0,
             key: None,
+        }
+    }
+
+    fn coefficient(ms: f32, rate: u32) -> f32 {
+        (-1.0 / (ms * 0.001 * rate.max(1) as f32))
+            .exp()
+            .clamp(0.0, 0.999_999)
+    }
+
+    fn retarget(&mut self, values: &Values) {
+        let (threshold_db, ratio, attack_ms, release_ms, makeup_db) = compressor_values(values);
+        self.threshold_db.set_target(threshold_db, self.glide);
+        self.ratio.set_target(ratio, self.glide);
+        // Time constants change no level by themselves: apply at once.
+        self.attack = Self::coefficient(attack_ms, self.rate);
+        self.release = Self::coefficient(release_ms, self.rate);
+        self.makeup
+            .set_target(10_f32.powf(makeup_db / 20.0), self.glide);
+        if let Some(key) = self.key.as_mut() {
+            key.retarget(values, self.rate, self.glide);
         }
     }
 
@@ -610,7 +972,10 @@ impl Compressor {
         } else {
             -120.0
         };
-        let target = compressor_reduction_db(input_db, self.threshold_db, self.ratio);
+        let threshold_db = self.threshold_db.next();
+        let ratio = self.ratio.next();
+        let makeup = self.makeup.next();
+        let target = compressor_reduction_db(input_db, threshold_db, ratio);
         let coefficient = if target > self.reduction_db {
             self.attack
         } else {
@@ -622,9 +987,9 @@ impl Compressor {
         }
         self.peak_reduction_db = self.peak_reduction_db.max(self.reduction_db);
         let gain = if self.reduction_db > 0.0 {
-            10_f32.powf(-self.reduction_db / 20.0) * self.makeup
+            10_f32.powf(-self.reduction_db / 20.0) * makeup
         } else {
-            self.makeup
+            makeup
         };
         frame.scaled(gain)
     }
@@ -634,6 +999,19 @@ impl Compressor {
         self.peak_reduction_db = 0.0;
         if let Some(key) = self.key.as_mut() {
             key.reset();
+        }
+    }
+
+    fn copy_state_from(&mut self, other: &Self) {
+        self.threshold_db = other.threshold_db;
+        self.ratio = other.ratio;
+        self.attack = other.attack;
+        self.release = other.release;
+        self.makeup = other.makeup;
+        self.reduction_db = other.reduction_db;
+        self.peak_reduction_db = other.peak_reduction_db;
+        if let (Some(key), Some(source)) = (self.key.as_mut(), other.key.as_ref()) {
+            key.copy_state_from(source);
         }
     }
 }
@@ -970,6 +1348,163 @@ mod tests {
             (previous - 0.01).abs() < 1e-4,
             "fully released to {previous}"
         );
+    }
+
+    fn shared(spec: &BuiltinEffect) -> (EffectRack, Arc<EffectParams>) {
+        let params = Arc::new(EffectParams::from_effect(spec));
+        let shared = Arc::clone(&params);
+        let rack = EffectRack::prepare_shared(std::slice::from_ref(spec), 48_000, move |_, _| {
+            Arc::clone(&shared)
+        });
+        (rack, params)
+    }
+
+    fn dc(x: f32) -> StereoFrame {
+        StereoFrame { left: x, right: x }
+    }
+
+    /// Largest level change between consecutive output samples, in dB.
+    fn max_step_db(outputs: &[f32]) -> f32 {
+        outputs
+            .windows(2)
+            .map(|pair| (20.0 * (pair[1].abs() / pair[0].abs()).log10()).abs())
+            .fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn a_knob_reaches_the_running_unit_within_one_block() {
+        let mut spec = spec(BuiltinEffectKind::Compressor);
+        spec.threshold_db = 0.0;
+        let (mut rack, params) = shared(&spec);
+        let mut before = 0.0;
+        for _ in 0..256 {
+            rack.begin_block();
+            before = rack.process(dc(0.01)).left;
+        }
+        assert!((before - 0.01).abs() < 1e-6);
+        params.set(daw_core::EffectParam::Makeup.index(), 12.0);
+        rack.begin_block();
+        let mut block = [0.0_f32; 256];
+        for out in &mut block {
+            *out = rack.process(dc(0.01)).left;
+        }
+        assert!(block[0] > before, "moves on the first frame of the next block");
+        let expected = 0.01 * 10_f32.powf(12.0 / 20.0);
+        // The glide is 20 ms: settled after 960 frames.
+        for _ in 0..960 {
+            rack.process(dc(0.01));
+        }
+        assert!((rack.process(dc(0.01)).left - expected).abs() < 1e-6);
+    }
+
+    #[test]
+    fn gain_sweeps_never_step_more_than_one_db_per_sample() {
+        // EQ3 low band at DC, swept across its whole range both ways.
+        let mut eq = spec(BuiltinEffectKind::Eq3);
+        eq.gains_db[0] = -24.0;
+        let (mut rack, params) = shared(&eq);
+        for _ in 0..48_000 {
+            rack.begin_block();
+            rack.process(dc(0.1));
+        }
+        let mut outputs = Vec::new();
+        for target in [24.0, -24.0, 3.0] {
+            params.set(0, target);
+            for _ in 0..8 {
+                rack.begin_block();
+                for _ in 0..256 {
+                    outputs.push(rack.process(dc(0.1)).left);
+                }
+            }
+        }
+        assert!(max_step_db(&outputs) < 1.0, "EQ3 step {}", max_step_db(&outputs));
+        let settled = *outputs.last().unwrap();
+        assert!((20.0 * (settled / 0.1).log10() - 3.0).abs() < 0.05);
+
+        // COMP makeup 0 -> 24 dB below the threshold.
+        let (mut rack, params) = shared(&spec(BuiltinEffectKind::Compressor));
+        let mut outputs = Vec::new();
+        for target in [24.0, 0.0] {
+            params.set(daw_core::EffectParam::Makeup.index(), target);
+            for _ in 0..8 {
+                rack.begin_block();
+                for _ in 0..256 {
+                    outputs.push(rack.process(dc(0.001)).left);
+                }
+            }
+        }
+        assert!(max_step_db(&outputs) < 1.0, "makeup step {}", max_step_db(&outputs));
+
+        // Reverb mix swept fully dry to fully wet stays bounded and finite.
+        let (mut rack, params) = shared(&spec(BuiltinEffectKind::VocalReverb));
+        params.set(daw_core::EffectParam::Wet.index(), 1.0);
+        params.set(daw_core::EffectParam::Decay.index(), 8.0);
+        params.set(daw_core::EffectParam::Tone.index(), 0.0);
+        for _ in 0..40 {
+            rack.begin_block();
+            for i in 0..256 {
+                let x = rack.process(dc(if i % 64 == 0 { 0.5 } else { 0.0 }));
+                assert!(x.left.is_finite() && x.left.abs() < 4.0);
+            }
+        }
+    }
+
+    #[test]
+    fn eq8_glides_to_the_same_filter_a_rebuild_would_make() {
+        let mut target = spec(BuiltinEffectKind::Eq8);
+        let (mut live, params) = shared(&target);
+        target.gains_db[4] = 9.0;
+        target.gains_db[0] = -6.0;
+        params.store_effect(&target);
+        let mut rebuilt = EffectRack::prepare(std::slice::from_ref(&target), 48_000);
+        let mut last = (0.0, 0.0);
+        for i in 0..48_000 {
+            live.begin_block();
+            let x = sine(700.0, i, 0.2);
+            last = (live.process(dc(x)).left, rebuilt.process(dc(x)).left);
+        }
+        assert!((last.0 - last.1).abs() < 1e-4, "{last:?}");
+    }
+
+    #[test]
+    fn unchanged_parameters_keep_the_output_bit_identical() {
+        // Calling begin_block with no knob change must not alter the DSP.
+        let mut chain = vec![
+            spec(BuiltinEffectKind::Eq3),
+            spec(BuiltinEffectKind::Eq8),
+            spec(BuiltinEffectKind::Compressor),
+            spec(BuiltinEffectKind::GuitarReverb),
+        ];
+        chain[0].gains_db = [3.0, -2.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        chain[1].gains_db[3] = 5.0;
+        let mut plain = EffectRack::prepare(&chain, 48_000);
+        let mut polled = EffectRack::prepare(&chain, 48_000);
+        for i in 0..10_000 {
+            if i % 37 == 0 {
+                polled.begin_block();
+            }
+            let frame = dc(sine(220.0, i, 0.7));
+            assert_eq!(plain.process(frame), polled.process(frame));
+        }
+    }
+
+    #[test]
+    fn copied_state_continues_a_reverb_tail_exactly() {
+        let reverb = spec(BuiltinEffectKind::VocalReverb);
+        let mut a = EffectRack::prepare(std::slice::from_ref(&reverb), 48_000);
+        let mut b = EffectRack::prepare(std::slice::from_ref(&reverb), 48_000);
+        let mut other = spec(BuiltinEffectKind::VocalReverb);
+        other.uid = reverb.uid.wrapping_add(1);
+        let mut unrelated = EffectRack::prepare(&[other], 48_000);
+        a.process(dc(1.0));
+        for _ in 0..3_000 {
+            a.process(StereoFrame::ZERO);
+        }
+        assert_eq!(unrelated.copy_state_from(&a), 0, "different uid");
+        assert_eq!(b.copy_state_from(&a), 1);
+        for _ in 0..10_000 {
+            assert_eq!(a.process(StereoFrame::ZERO), b.process(StereoFrame::ZERO));
+        }
     }
 
     #[test]

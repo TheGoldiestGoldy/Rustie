@@ -1212,6 +1212,7 @@ impl AudioGraph {
                 StereoFrame::ZERO
             };
             let source = self.source_delays[index].process(source);
+            node.effects.begin_block();
             let mut result = self.scratch[index];
             result.add(source);
             let keys = &mut self.keys[index];
@@ -1303,6 +1304,7 @@ impl BlockJob {
             let own_key = *self.key_out_index.add(index);
             let base = index * MAX_BLOCK;
             let mut peak = *self.node_peaks.add(index);
+            node.effects.begin_block();
             for i in 0..self.len {
                 let project_frame = self.start + i as u64;
                 // Pull inputs in the order the frame path pushes them.
