@@ -197,15 +197,15 @@ mod durability_tests {
         let legacy = dir.with_extension("slate.json");
         fs::write(&legacy, b"{}").unwrap();
         for second in 0..8u64 {
-            write_autosave(&dir, b"{}", 1_000 + second).unwrap();
+            write_autosave(&dir, b"{}", 1_000 + second, AUTOSAVE_KEEP_DEFAULT).unwrap();
         }
         let list = list_autosaves(&dir, &legacy);
         let names: Vec<_> = list.iter().map(|e| e.written).collect();
-        assert_eq!(list.len(), AUTOSAVE_KEEP + 1, "five rotating files plus the old single file");
+        assert_eq!(list.len(), AUTOSAVE_KEEP_DEFAULT + 1, "five rotating files plus the old single file");
         assert_eq!(list[0].path, legacy, "the old single file was written just now");
         assert_eq!(&names[1..], &[1007, 1006, 1005, 1004, 1003]);
         // Two autosaves in the same second never overwrite each other.
-        write_autosave(&dir, b"{}", 1007).unwrap();
+        write_autosave(&dir, b"{}", 1007, AUTOSAVE_KEEP_DEFAULT).unwrap();
         assert!(dir.join("autosave-1008.slate.json").is_file());
         assert_eq!(age_label(1000, 1000 + 125), "2 min ago");
         fs::remove_dir_all(&dir).unwrap();
@@ -218,8 +218,8 @@ mod durability_tests {
         let mut source = Studio::with_sample_rate(48_000);
         source.project.name = "Recovered song".into();
         let bytes = daw_core::project_to_json(&source.project, false).unwrap();
-        let newest = write_autosave(&dir, &bytes, unix_now()).unwrap();
-        write_autosave(&dir, &bytes, unix_now() - 600).unwrap();
+        let newest = write_autosave(&dir, &bytes, unix_now(), AUTOSAVE_KEEP_DEFAULT).unwrap();
+        write_autosave(&dir, &bytes, unix_now() - 600, AUTOSAVE_KEEP_DEFAULT).unwrap();
         let mut studio = Studio::with_sample_rate(48_000);
         studio.recover_list = Some(list_autosaves(&dir, Path::new("")));
         let ctx = eg_test_context();

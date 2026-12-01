@@ -1017,6 +1017,7 @@ fn swung_session_midi_loops_without_allocating() {
         &clip,
         Some(0),
         plan.as_ref(),
+        None,
         &map,
     ));
     let mut builder = GraphBuilder::new(rate);

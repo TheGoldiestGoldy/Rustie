@@ -166,6 +166,8 @@ pub struct Studio {
     /// Output buffer size in frames (Audio / MIDI devices).
     buffer_frames: u32,
     audio_health: AudioHealthState,
+    /// App preferences and the SETTINGS window (studio_settings.rs).
+    settings: AppSettings,
     show_devices: bool,
     plugin_windows: PluginWindows,
     device_tab: DeviceTab,
@@ -516,6 +518,7 @@ impl Studio {
     }
 
     fn with_sample_rate(sample_rate: u32) -> Self {
+        let settings = AppSettings::load(default_config_dir());
         let mut project = Project::new("Untitled Session", Tempo::default());
         project.global_scale = Some(ScaleDefinition::new(PitchClass::C, ScaleMode::Major));
         let mut track = Track::new(1, "Demo Sine Synth", TrackKind::Midi);
@@ -623,13 +626,14 @@ impl Studio {
             output_warm_attempted: false,
             // Desktop PulseAudio usually owns the physical audio interface;
             // direct ALSA often opens a discovered but busy device.
-            backend: Backend::PulseAudio,
+            backend: load_backend(settings.config_dir.as_deref()).unwrap_or(Backend::PulseAudio),
             buffer_frames: if cfg!(test) {
                 128
             } else {
                 load_buffer_frames(&audio_buffer_path())
             },
             audio_health: AudioHealthState::default(),
+            settings,
             show_devices: false,
             plugin_windows: PluginWindows::default(),
             device_tab: DeviceTab::Hardware,
@@ -1271,12 +1275,14 @@ impl Studio {
                             let origin = (self.session_active.get(&track.id) == Some(&clip.id))
                                 .then_some(self.playhead_frame);
                             let groove = self.clip_groove_plan(clip);
+                            let pads = track_pad_grooves(track);
                             let voice = daw_engine::session::SessionVoice::new_grooved(
                                 clock.clone(),
                                 lane,
                                 clip,
                                 origin,
                                 groove.as_ref(),
+                                pads.as_ref(),
                                 &self.project.tempo_map,
                             );
                             self.session_meters.insert(clip.id, voice.meter());
@@ -1590,6 +1596,8 @@ impl Studio {
             // the next clip's first value on a shared frame.
             let mut clips: Vec<&Clip> = track.clips.iter().collect();
             clips.sort_by_key(|clip| clip.start.ticks());
+            // Drum-pad swing, built once per track.
+            let pads = track_pad_grooves(track);
             for clip in clips {
                 let ClipKind::Midi(midi) = &clip.kind else {
                     continue;
@@ -1622,6 +1630,7 @@ impl Studio {
                     clip.duration.ticks(),
                     clip.start.ticks(),
                     groove.as_ref(),
+                    pads.as_ref(),
                     &self.project.tempo_map,
                 );
                 for note in notes {
@@ -1682,7 +1691,7 @@ impl Studio {
         // microphone. If the input was switched between 44.1/48 kHz while
         // Rusty was open, recompile and resample all cached media at the new
         // rate before starting the next playback stream.
-        if self.backend == Backend::PulseAudio && self.recorder.is_none() {
+        if self.follows_stream_rate() && self.recorder.is_none() {
             let rate = self.play_sample_rate();
             if rate != self.sample_rate {
                 self.switch_sample_rate(rate);
@@ -2363,7 +2372,7 @@ impl Studio {
                     ui.weak("Audio engine idle");
                 }
                 ui.separator();
-                ui.small("F3 Devices · Tab switches view · Help opens the guide")
+                ui.small("F3 / Ctrl+, Settings · Tab switches view · Help opens the guide")
                     .help("SHORTCUTS", "Space plays or stops. Shift+Tab switches the editor. Ctrl+C/V copies and pastes clips. S splits and Delete removes the selected clip. Q toggles snap; right-click the timeline for grid spacing. Arrow keys move the selected clip on the grid (Shift: a bar; Up/Down: next track), or seek by bar with nothing selected. Ctrl+Z/Y undoes or redoes an edit.");
             });
         });
@@ -2377,6 +2386,7 @@ impl eframe::App for Studio {
         }
         self.collect_retired_graphs();
         self.poll_audio_health(ctx);
+        self.settings_shortcuts(ctx);
         self.meters_need_repaint = false;
         self.update_track_meters(ctx.input(|input| input.stable_dt).min(0.1));
         if self.meters_need_repaint {
@@ -2667,7 +2677,11 @@ impl eframe::App for Studio {
                 ));
                 self.status = "Recording stopped: output clock lost".into();
             } else if stalled {
-                let rate = if self.backend == Backend::PulseAudio && self.recorder.is_none() {
+                // A rate chosen in Settings is kept; only AUTO follows the server.
+                let rate = if self.backend == Backend::PulseAudio
+                    && self.recorder.is_none()
+                    && self.settings.preferred_sample_rate.is_none()
+                {
                     Some(Self::negotiate_sample_rate())
                 } else {
                     None
@@ -2753,6 +2767,7 @@ impl eframe::App for Studio {
             }
         }
         self.plugin_windows_ui(ctx);
+        self.settings_window(ctx);
         if !self.show_devices
             && let Some(note) = self.keyboard_mouse_note.take()
         {
@@ -2886,6 +2901,7 @@ include!("studio_input_picker.rs");
 include!("studio_plugins_menu.rs");
 include!("studio_channel.rs");
 include!("studio_channel_clipboard.rs");
+include!("studio_settings.rs");
 
 #[cfg(test)]
 mod sample_rate_selection_tests {

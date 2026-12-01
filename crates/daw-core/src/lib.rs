@@ -28,8 +28,8 @@ pub use drum_rack::{
     DRUM_FIRST_NOTE, DRUM_PADS, DRUM_RACK_BANK, DrumPad, DrumRackState, SAMPLER_BANK, SampleRef,
 };
 pub use groove::{
-    ClipGroove, GrooveGrid, GroovePlan, GrooveSettings, GrooveTemplate, GroovedNote, commit_groove,
-    groove_clip_notes,
+    ClipGroove, GrooveGrid, GroovePlan, GrooveSettings, GrooveTemplate, GroovedNote, PitchGrooves,
+    commit_groove, groove_clip_notes,
 };
 pub use instruments::{
     BuiltinInstrument, DEFAULT_PRESET, EPN1_BANK, FM1_BANK, InstrumentCategory, InstrumentPreset,

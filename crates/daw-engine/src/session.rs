@@ -3,8 +3,8 @@
 use crate::graph::{NodeSpec, Source, deliver_live_midi};
 use crate::live_plugin::LiveMidiMessage;
 use daw_core::{
-    Clip, ClipKind, ControllerTarget, GroovePlan, PPQ, TempoMap, clip_controller_events,
-    groove_clip_notes,
+    Clip, ClipKind, ControllerTarget, GroovePlan, PPQ, PitchGrooves, TempoMap,
+    clip_controller_events, groove_clip_notes,
 };
 use std::sync::{
     Arc,
@@ -173,26 +173,28 @@ pub struct SessionVoice {
 
 impl SessionVoice {
     pub fn new(clock: Arc<SessionClock>, track: usize, clip: &Clip, origin: Option<u64>) -> Self {
-        Self::new_grooved(clock, track, clip, origin, None, &TempoMap::default())
+        Self::new_grooved(clock, track, clip, origin, None, None, &TempoMap::default())
     }
 
     /// Like [`SessionVoice::new`], with the clip's groove applied. The swung
     /// note times are computed here, on the control thread, so the render
     /// thread only walks a sorted list. Session clips swing on their own
-    /// grid (clip start = bar line of the launch quantum).
+    /// grid (clip start = bar line of the launch quantum). `pads` is the
+    /// track's drum-pad swing, built by the caller on the control thread.
     pub fn new_grooved(
         clock: Arc<SessionClock>,
         track: usize,
         clip: &Clip,
         origin: Option<u64>,
         groove: Option<&GroovePlan>,
+        pads: Option<&PitchGrooves>,
         tempo: &TempoMap,
     ) -> Self {
         let duration = clip.duration.ticks().max(1);
         let mut events = Vec::new();
         let mut resets = Vec::new();
         if let ClipKind::Midi(midi) = &clip.kind {
-            for note in groove_clip_notes(&midi.notes, duration, 0, groove, tempo) {
+            for note in groove_clip_notes(&midi.notes, duration, 0, groove, pads, tempo) {
                 events.push(NoteEvent {
                     tick: note.start,
                     message: VoiceMessage::NoteOn(note.pitch, note.velocity),
@@ -431,7 +433,7 @@ mod tests {
             groove: None,
         };
         let plan = GroovePlan::swing(60.0, GrooveGrid::Sixteenth).unwrap();
-        let voice = SessionVoice::new_grooved(clock, 0, &clip, Some(0), Some(&plan), &map);
+        let voice = SessionVoice::new_grooved(clock, 0, &clip, Some(0), Some(&plan), None, &map);
         let ons: Vec<i64> = voice
             .events
             .iter()
@@ -456,6 +458,54 @@ mod tests {
             held = on;
         }
         assert!(voice.events.iter().all(|e| (0..=4 * PPQ).contains(&e.tick)));
+    }
+
+    #[test]
+    fn session_voice_on_a_drum_rack_plays_the_swung_pad_late() {
+        use daw_core::{DrumRackState, MidiClip, MidiNote};
+        let map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
+        let clock = Arc::new(SessionClock::new(&map, 48_000).unwrap());
+        // Kick (36) and closed hat (42) on every 1/16.
+        let notes = (0..8)
+            .flat_map(|i| {
+                [36, 42].map(|pitch| MidiNote {
+                    pitch,
+                    start: MusicalTime::from_ticks(i * PPQ / 4),
+                    duration: MusicalTime::from_ticks(PPQ / 8),
+                    velocity: 100,
+                    muted: false,
+                })
+            })
+            .collect();
+        let clip = Clip {
+            id: 4,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(2 * PPQ),
+            kind: ClipKind::Midi(MidiClip::new(notes)),
+            scale_override: None,
+            groove: None,
+        };
+        let mut rack = DrumRackState::default();
+        let hat = rack.pad_for_note(42).unwrap();
+        rack.pads[hat].swing_percent = 60.0;
+        let pads = PitchGrooves::from_drum_rack(&rack).unwrap();
+        let voice = SessionVoice::new_grooved(clock, 0, &clip, Some(0), None, Some(&pads), &map);
+        let ons = |pitch: u8| -> Vec<i64> {
+            voice
+                .events
+                .iter()
+                .filter(|e| e.message == VoiceMessage::NoteOn(pitch, 100))
+                .map(|e| e.tick)
+                .collect()
+        };
+        let grid: Vec<i64> = (0..8).map(|i| i * PPQ / 4).collect();
+        assert_eq!(ons(36), grid, "kick pad stays straight");
+        let hats = ons(42);
+        assert_eq!(hats.len(), 8);
+        for (i, (hat, straight)) in hats.iter().zip(&grid).enumerate() {
+            let late = if i % 2 == 1 { PPQ / 4 / 5 } else { 0 };
+            assert_eq!(*hat, straight + late, "hat {i}");
+        }
     }
 
     #[test]
@@ -486,7 +536,7 @@ mod tests {
             groove: None,
         };
         let plan = GroovePlan::swing(66.0, GrooveGrid::Sixteenth).unwrap();
-        let voice = SessionVoice::new_grooved(clock, 0, &clip, Some(0), Some(&plan), &map);
+        let voice = SessionVoice::new_grooved(clock, 0, &clip, Some(0), Some(&plan), None, &map);
         let note_on = voice
             .events
             .iter()
