@@ -1672,7 +1672,7 @@ impl BlockJob {
                 } else {
                     (1.0, StereoFrame::ZERO)
                 };
-// As in the frame path: armed inputs are heard while stopped.
+                // As in the frame path: armed inputs are heard while stopped.
                 let mut source = if self.with_audio
                     || node.kind == NodeKind::MidiTrack
                     || matches!(node.source, Source::LiveInput { .. })

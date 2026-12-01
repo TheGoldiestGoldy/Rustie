@@ -2,6 +2,10 @@
 
 Different checks answer different questions. Test counts belong to a source snapshot, not to the product forever.
 
+## 1 December combined candidate working tree
+
+Candidate `4dcbb1c1b9d037e92c409cd2c85994642139a639` plus the uncommitted reconciliation patch passed **575 workspace tests** with **12 ignored opt-in tests**, strict locked all-target Clippy, format, **30 release realtime allocation guards**, the generated-notices check and `git diff --check`. The installed LSP Limiter Stereo CLAP passed the named non-realtime bridge and Arrangement-export tests through the clone-local release worker. `RUSTIE_SURGE_CLAP` and `RUSTIE_SURGE_VST3` were unset, so the official Surge tests could not run in this checkout. No hardware or speaker evidence was collected. The Git commit was blocked by the read-only `.git` mount. See the [combined integration report](agent-reports/2026-12-01-brain-hands-integration.md).
+
 | Snapshot | Evidence | What it does not establish |
 |---|---|---|
 | 21 November integration, `028e2b1a8cd5` | 154 workspace tests; eight realtime allocation guards; format/Clippy/release checks; 615.816 s virtual recording, zero drops; native editing, Session, FX, SoundFont and named plug-in exercises | Prompt physical startup, headphone listening, analogue alignment, universal compatibility or release readiness |

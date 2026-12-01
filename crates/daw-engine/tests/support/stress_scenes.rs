@@ -20,7 +20,7 @@ use daw_engine::{
     drum_rack::PADS,
     drum_synth::{factory_kits, render_factory_voice},
     effects::EffectRack,
-    session::{SessionClock, SessionVoice},
+    session::{SessionClock, SessionLane, SessionVoice},
 };
 
 pub const RATE: u32 = 48_000;
@@ -460,17 +460,30 @@ pub fn live_midi_targets(tracks: u32) -> Vec<u32> {
 }
 
 /// Session scene: `tracks` tracks with two clips each (MIDI clips on a
-/// DRUM RACK or synth, audio clips looping), every clip its own node as
+/// DRUM RACK or synth, audio clips looping), one lane node per track as
 /// the app compiles Session view. Clip `track * 2` starts active.
 pub fn session_graph(tracks: u32, assets: &Assets) -> AudioGraph {
     let clock = Arc::new(SessionClock::new(&TempoMap::default(), RATE).expect("session clock"));
     let bar_ticks = PPQ * 4;
     let mut builder = GraphBuilder::new(RATE);
     for track in 0..tracks {
+        let id = 10_000 + track;
+        let midi = track % 2 == 0;
+        let mut node = if midi {
+            let (node, _) = if track % 4 == 0 {
+                source(0, assets)
+            } else {
+                source(8 + (track / 2) % 4, assets)
+            };
+            let mut node = node;
+            node.id = id;
+            node
+        } else {
+            NodeSpec::audio(id, Source::Silence)
+        };
+        let mut voices = Vec::with_capacity(2);
         for clip_index in 0..2_u32 {
             let clip_id = u64::from(track * 2 + clip_index);
-            let id = 10_000 + track * 2 + clip_index;
-            let midi = track % 2 == 0;
             let notes: Vec<MidiNote> = (0..16)
                 .map(|step| MidiNote {
                     pitch: if track % 4 == 0 {
@@ -492,42 +505,32 @@ pub fn session_graph(tracks: u32, assets: &Assets) -> AudioGraph {
                 scale_override: None,
                 groove: None,
             };
-            let mut node = if midi {
-                let (node, _) = if track % 4 == 0 {
-                    source(0, assets)
-                } else {
-                    source(8 + (track / 2) % 4, assets)
-                };
-                let mut node = node;
-                node.id = id;
-                node
+            let voice = if midi {
+                SessionVoice::new(&clip)
             } else {
                 let frames = Arc::clone(&assets.loops[(track as usize) % assets.loops.len()]);
-                NodeSpec::audio(
-                    id,
-                    Source::LoopedSamples {
-                        frames,
-                        start_frame: 0,
-                        loop_frames: BAR,
-                        source_offset_frames: 0,
-                        gain: 1.0,
-                        fade_in_frames: 32,
-                        fade_out_frames: 32,
-                    },
-                )
+                SessionVoice::new(&clip).with_audio(Source::LoopedSamples {
+                    frames,
+                    start_frame: 0,
+                    loop_frames: BAR,
+                    source_offset_frames: 0,
+                    gain: 1.0,
+                    fade_in_frames: 32,
+                    fade_out_frames: 32,
+                })
             };
-            let origin = (clip_index == 0).then_some(0);
-            node.session = Some(SessionVoice::new(
-                Arc::clone(&clock),
-                track as usize,
-                &clip,
-                origin,
-            ));
-            node.gain = track_gain(tracks);
-            node.effects = EffectRack::prepare(&effect_specs(1), RATE);
-            builder.add_node(node);
-            builder.route(id, MASTER, 1.0);
+            voices.push(voice);
         }
+        node.session = Some(SessionLane::new(
+            Arc::clone(&clock),
+            track as usize,
+            voices,
+            Some((u64::from(track * 2), 0)),
+        ));
+        node.gain = track_gain(tracks);
+        node.effects = EffectRack::prepare(&effect_specs(1), RATE);
+        builder.add_node(node);
+        builder.route(id, MASTER, 1.0);
     }
     builder.add_node(NodeSpec::master(MASTER));
     builder.build().expect("session graph builds")

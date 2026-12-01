@@ -1,6 +1,14 @@
-# Current project status — 22 November 2026
+# Current project status — 1 December 2026
 
-**Development preview. Beta 1 remains NO-GO. Both requested agent updates are not fully accepted.**
+**Development preview. Beta 1 remains NO-GO. Automated combined-candidate qualification passed; hardware acceptance remains open.**
+
+## 1 December combined candidate qualification
+
+The `brain-hands/reconcile` working tree combines PR41 block ramps/stopped input monitoring, PR39 Session lanes and PR43 Arrangement export through fresh isolated plug-ins. Review found and corrected two integration regressions: the stress fixture still used the removed per-clip Session API, and Offline native-device graphs shared live UI parameter handles instead of a private export snapshot. Realtime and plug-in-Disabled graphs continue to use their live handles.
+
+Automated gates passed 575 workspace tests with 12 ignored opt-in tests, 30 release realtime allocation guards, strict all-target Clippy, formatting, notices and whitespace. The installed LSP Limiter Stereo CLAP passed both its named non-realtime bridge test and Arrangement export test. The official Surge CLAP/VST3 fixture environment variables were unavailable, so those combined tests were not run. No physical audio, hardware MIDI, microphone, GUI or speaker acceptance was performed.
+
+Git HEAD remains candidate `4dcbb1c1b9d037e92c409cd2c85994642139a639`: the reconciliation commit was blocked because the checkout's Git metadata is read-only. Exact commands and the restartable file list are in the [combined integration report](agent-reports/2026-12-01-brain-hands-integration.md).
 
 ## 23 November experimental instrument work
 

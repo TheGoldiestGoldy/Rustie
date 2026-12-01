@@ -29,14 +29,17 @@ struct InstrumentSources<'a> {
 impl InstrumentSources<'_> {
     /// Build the sound source for one MIDI node of track `track_id`, or `None`
     /// to keep the node's default (the legacy sine voice). `node_id` is the
-    /// graph node the source will live in; `enable_live` is false for offline
-    /// renders.
+    /// graph node the source will live in. `enable_live` controls nonblocking
+    /// sample loading and SoundFont UI handles; `share_native_handles` keeps
+    /// Realtime and plug-in-Disabled graphs connected to native device knobs,
+    /// while Offline export gets a private parameter snapshot.
     fn build(
         &mut self,
         track_id: u64,
         instrument: &BuiltinInstrument,
         node_id: u32,
         enable_live: bool,
+        share_native_handles: bool,
     ) -> Option<Source> {
         if let Some(device) = instrument.native_device() {
             return match device.bank {
@@ -45,11 +48,14 @@ impl InstrumentSources<'_> {
                         .lnf1_params
                         .map(daw_engine::Lnf1Params::from_values)
                         .unwrap_or_default();
-                    let handle = self
-                        .lnf1_handles
-                        .entry(track_id)
-                        .or_insert_with(|| Lnf1ParamStore::new(params))
-                        .clone();
+                    let handle = if share_native_handles {
+                        self.lnf1_handles
+                            .entry(track_id)
+                            .or_insert_with(|| Lnf1ParamStore::new(params))
+                            .clone()
+                    } else {
+                        Lnf1ParamStore::new(params)
+                    };
                     handle.set_params(params);
                     Some(Source::SoundFont {
                         instrument: Box::new(Lnf1Instrument::with_param_store(
@@ -62,11 +68,14 @@ impl InstrumentSources<'_> {
                 bank if daw_engine::NativeKind::from_bank(bank).is_some() => {
                     let kind = daw_engine::NativeKind::from_bank(bank)?;
                     let values = native_values_for(instrument, kind);
-                    let handle = self
-                        .native_handles
-                        .entry(track_id)
-                        .or_insert_with(|| NativeParamStore::new(&values))
-                        .clone();
+                    let handle = if share_native_handles {
+                        self.native_handles
+                            .entry(track_id)
+                            .or_insert_with(|| NativeParamStore::new(&values))
+                            .clone()
+                    } else {
+                        NativeParamStore::new(&values)
+                    };
                     handle.set_values(&values);
                     Some(Source::SoundFont {
                         instrument: daw_engine::build_native_instrument(
@@ -80,11 +89,14 @@ impl InstrumentSources<'_> {
                     let fallback = daw_core::DrumRackState::default();
                     let state = instrument.drum_rack.as_ref().unwrap_or(&fallback);
                     let params = daw_engine::DrumRackParams::from_state(state);
-                    let handle = self
-                        .drum_rack_handles
-                        .entry(track_id)
-                        .or_insert_with(|| DrumRackShared::new(params))
-                        .clone();
+                    let handle = if share_native_handles {
+                        self.drum_rack_handles
+                            .entry(track_id)
+                            .or_insert_with(|| DrumRackShared::new(params))
+                            .clone()
+                    } else {
+                        DrumRackShared::new(params)
+                    };
                     handle.set_params(params);
                     // Live graphs never wait for a decode: a pad whose sample
                     // is still loading stays silent until the load finishes and
@@ -109,16 +121,20 @@ impl InstrumentSources<'_> {
                     track_id,
                     instrument.multisampler.as_ref()?,
                     !enable_live,
+                    share_native_handles,
                 ),
                 daw_core::SAMPLER_BANK => {
                     let fallback = daw_core::SamplerState::default();
                     let state = instrument.sampler.as_ref().unwrap_or(&fallback);
                     let params = daw_engine::SamplerParams::from_state(state);
-                    let handle = self
-                        .sampler_handles
-                        .entry(track_id)
-                        .or_insert_with(|| SamplerShared::new(params))
-                        .clone();
+                    let handle = if share_native_handles {
+                        self.sampler_handles
+                            .entry(track_id)
+                            .or_insert_with(|| SamplerShared::new(params))
+                            .clone()
+                    } else {
+                        SamplerShared::new(params)
+                    };
                     handle.set_params(params);
                     self.native_samples.set_rate(self.sample_rate);
                     let sample = state
@@ -166,5 +182,52 @@ impl InstrumentSources<'_> {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod native_handle_isolation_tests {
+    use super::*;
+
+    #[test]
+    fn offline_graph_keeps_the_playing_native_parameter_handle_isolated() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        let track_id = studio
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.kind == TrackKind::Midi)
+            .unwrap()
+            .id;
+        studio.selected_track = Some(track_id);
+        studio.assign_native_device(BuiltinKind::Piano, 0);
+        let _playing = studio.compiled_graph().unwrap();
+        let live = Arc::clone(&studio.native_handles[&track_id]);
+        let before = live.get(0);
+
+        let saved = studio
+            .project
+            .track_mut(track_id)
+            .unwrap()
+            .instrument
+            .as_mut()
+            .unwrap()
+            .native_params
+            .as_mut()
+            .unwrap();
+        saved[0] = if before < 0.5 { 0.9 } else { 0.1 };
+
+        let _offline = studio
+            .compiled_graph_with_plugins(PluginGraphMode::Offline)
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&live, &studio.native_handles[&track_id]),
+            "offline compile must not replace the live UI handle"
+        );
+        assert_eq!(
+            live.get(0),
+            before,
+            "offline compile must not write project values into the playing instrument"
+        );
     }
 }

@@ -1149,12 +1149,17 @@ fn build_multisampler_source(
     track_id: u64,
     state: &MultiSamplerState,
     wait: bool,
+    enable_live: bool,
 ) -> Option<Source> {
     let set = cache.get(state.sfz.as_ref()?, wait)?;
-    let handle = handles
-        .entry(track_id)
-        .or_insert_with(|| MultiSamplerShared::new(state))
-        .clone();
+    let handle = if enable_live {
+        handles
+            .entry(track_id)
+            .or_insert_with(|| MultiSamplerShared::new(state))
+            .clone()
+    } else {
+        MultiSamplerShared::new(state)
+    };
     handle.set(state);
     Some(Source::SoundFont {
         instrument: Box::new(MultiSamplerInstrument::new(sample_rate, set, handle)),

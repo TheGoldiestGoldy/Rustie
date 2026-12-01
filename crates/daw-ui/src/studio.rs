@@ -1470,6 +1470,7 @@ impl Studio {
                                 instrument,
                                 id,
                                 enable_live,
+                                plugin_mode != PluginGraphMode::Offline,
                             )
                         {
                             spec.source = source;
