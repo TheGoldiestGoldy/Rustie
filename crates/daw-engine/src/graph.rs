@@ -170,6 +170,18 @@ pub struct ClipLane {
     /// First clip that may still sound at the last rendered position.
     cursor: usize,
     last_position: u64,
+    /// Arrangement loop to smooth at its wrap, if one is active.
+    seam: Option<LoopSeam>,
+}
+
+/// The last `frames` frames before a loop's `end` crossfade into the audio
+/// just before its `start`, so the wrap continues from where the fade
+/// arrived instead of cutting mid-sound (maturity 2).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LoopSeam {
+    start: u64,
+    end: u64,
+    frames: u64,
 }
 
 impl ClipLane {
@@ -188,6 +200,7 @@ impl ClipLane {
             max_end,
             cursor: 0,
             last_position: 0,
+            seam: None,
         }
     }
 
@@ -200,6 +213,46 @@ impl ClipLane {
     }
 
     fn sample(&mut self, position: u64) -> StereoFrame {
+        let out = self.sample_tracked(position);
+        let Some(seam) = self.seam else {
+            return out;
+        };
+        if position >= seam.end || position + seam.frames < seam.end {
+            return out;
+        }
+        // `ahead` runs from `frames` down to 1 across the fade.
+        let ahead = seam.end - position;
+        let partner = seam
+            .start
+            .checked_sub(ahead)
+            .map_or(StereoFrame::ZERO, |before| self.sample_at(before));
+        let x = (seam.frames + 1 - ahead) as f32 / (seam.frames + 1) as f32;
+        StereoFrame {
+            left: out.left * (1.0 - x) + partner.left * x,
+            right: out.right * (1.0 - x) + partner.right * x,
+        }
+    }
+
+    /// Lane output at `position` without moving the cursor (for the seam's
+    /// look-back). Walks back from the last clip starting at or before it.
+    fn sample_at(&self, position: u64) -> StereoFrame {
+        let mut out = StereoFrame::ZERO;
+        let started = self
+            .clips
+            .partition_point(|clip| clip.start_frame <= position);
+        for index in (0..started).rev() {
+            if self.max_end[index] <= position {
+                break;
+            }
+            let clip = &self.clips[index];
+            if position < clip.end_frame {
+                out.add(clip.sample(position));
+            }
+        }
+        out
+    }
+
+    fn sample_tracked(&mut self, position: u64) -> StereoFrame {
         if position < self.last_position {
             self.cursor = 0; // Seek or loop back: rescan once.
         }
@@ -812,6 +865,24 @@ impl AudioGraph {
     /// Project frame of the sequencer's next event, if any.
     pub(crate) fn sequencer_next_frame(&self) -> Option<u64> {
         self.sequencer.as_ref().and_then(|s| s.next_frame())
+    }
+
+    /// Crossfade audio clip lanes over `frames` frames before the loop's end
+    /// into the audio before its start (`None` or 0 frames: hard wrap).
+    /// Realtime-safe.
+    pub fn set_loop_seam(&mut self, range: Option<(u64, u64)>, frames: u64) {
+        let seam = range
+            .filter(|(start, end)| end > start && frames > 0)
+            .map(|(start, end)| LoopSeam {
+                start,
+                end,
+                frames: frames.min(end - start),
+            });
+        for node in &mut self.nodes {
+            if let Source::ClipLane(lane) = &mut node.source {
+                lane.seam = seam;
+            }
+        }
     }
 
     /// Revision of the attached sequencer, if any.

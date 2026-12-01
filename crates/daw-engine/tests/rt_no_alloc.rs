@@ -1201,3 +1201,53 @@ fn arrangement_sequencer_dispatch_chase_wrap_and_replacement_do_not_allocate() {
     });
     controller.collect_retired();
 }
+
+#[test]
+fn loop_wrap_crossfade_on_clip_lanes_does_not_allocate() {
+    let wave: std::sync::Arc<[StereoFrame]> = (0..8_000)
+        .map(|i| StereoFrame {
+            left: (i as f32 * 0.01).sin(),
+            right: (i as f32 * 0.013).sin(),
+        })
+        .collect();
+    let clips = (0..4)
+        .map(|i| LaneClip {
+            frames: wave.clone(),
+            start_frame: i * 2_000,
+            end_frame: i * 2_000 + 3_000,
+            source_offset_frames: 0,
+            gain: 0.5,
+            fade_in_frames: 32,
+            fade_out_frames: 32,
+        })
+        .collect();
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(NodeSpec::audio(1, Source::clip_lane(clips)))
+        .add_node(NodeSpec::master(9));
+    builder.route(1, 9, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller
+        .immediate(EngineCommand::SetArrangementLoop {
+            start: 1_500,
+            end: 6_100,
+            enabled: true,
+        })
+        .unwrap();
+    controller.seek_arrangement(1_000, 1).unwrap();
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut output = [0.0_f32; 512];
+    assert_no_alloc(|| {
+        for _ in 0..200 {
+            engine.process_interleaved(&mut output, 2);
+        }
+    });
+    controller
+        .immediate(EngineCommand::SetLoopCrossfade { frames: 960 })
+        .unwrap();
+    assert_no_alloc(|| {
+        for _ in 0..200 {
+            engine.process_interleaved(&mut output, 2);
+        }
+    });
+}

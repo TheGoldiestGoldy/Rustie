@@ -95,6 +95,11 @@ pub enum EngineCommand {
         end: u64,
         enabled: bool,
     },
+    /// Length of the crossfade audio clips get at the loop wrap (default
+    /// [`LOOP_SEAM_MS`]); 0 gives a hard wrap.
+    SetLoopCrossfade {
+        frames: u32,
+    },
     /// Linear pan ramp over exactly duration_frames engine samples.
     RampPan {
         node: u32,
@@ -420,9 +425,15 @@ pub struct RenderEngine {
     chase_pending: bool,
     /// The loop just wrapped: release the sequencer's notes, then chase.
     wrap_pending: bool,
+    /// Crossfade length for audio clips at the loop wrap.
+    loop_seam_frames: u64,
 }
 
+/// Default loop-wrap crossfade for audio clips.
+pub const LOOP_SEAM_MS: u64 = 5;
+
 pub fn create_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
+    let loop_seam_frames = u64::from(graph.sample_rate()) * LOOP_SEAM_MS / 1000;
     let (queue, commands) = RingBuffer::new(COMMAND_RING_CAPACITY);
     let (session_queue, sessions) = RingBuffer::new(16);
     let (graph_queue, graphs) = RingBuffer::new(GRAPH_SWAP_CAPACITY);
@@ -469,6 +480,7 @@ pub fn create_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
         pool: None,
         chase_pending: true,
         wrap_pending: false,
+        loop_seam_frames,
         loop_range: None,
         timeline_frame: 0,
     };
@@ -502,6 +514,7 @@ impl RenderEngine {
                 break;
             };
             self.keep_newest_sequencer(&mut next);
+            next.set_loop_seam(self.loop_range, self.loop_seam_frames);
             if let Some(revision) = next.live_swap.take() {
                 let old = std::mem::replace(&mut self.graph, next);
                 self.fading = Some(old);
@@ -757,6 +770,13 @@ impl RenderEngine {
                 enabled,
             } => {
                 self.loop_range = (enabled && end > start).then_some((start, end));
+                self.graph
+                    .set_loop_seam(self.loop_range, self.loop_seam_frames);
+            }
+            EngineCommand::SetLoopCrossfade { frames } => {
+                self.loop_seam_frames = u64::from(frames);
+                self.graph
+                    .set_loop_seam(self.loop_range, self.loop_seam_frames);
             }
             EngineCommand::SetRouteGain { from, to, gain } => {
                 self.graph.set_route_gain(from, to, gain);
