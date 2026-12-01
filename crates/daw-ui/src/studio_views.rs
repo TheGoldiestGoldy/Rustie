@@ -542,28 +542,27 @@ impl Studio {
                     }).response.help("EDIT", "Undo, copy, paste, split and delete.");
                     ui.menu_button("View", |ui| {
                         if ui.button("Audio / MIDI devices…    F3")
-                            .help("AUDIO / MIDI", "Choose audio inputs, the MIDI keyboard and the output.")
+                            .help("AUDIO / MIDI", "Open Settings on DEVICES: audio inputs and the MIDI keyboard.")
                             .clicked() {
-                            self.device_tab = DeviceTab::Hardware;
-                            self.show_devices = true;
+                            self.open_settings(SettingsSection::Devices);
+                            ui.close();
+                        }
+                        if ui.button("Settings…    Ctrl+,")
+                            .help("SETTINGS", "Audio driver, sample rate, buffer, devices, plug-in folders and general preferences.")
+                            .clicked() {
+                            self.open_settings(self.settings.section);
                             ui.close();
                         }
                         ui.separator();
                         self.hover_help_mode_menu(ui);
-                    }).response.help("VIEW", "Audio / MIDI devices and hover help.");
+                    }).response.help("VIEW", "Settings, Audio / MIDI devices and hover help.");
                     self.plugins_menu(ui);
-                    let devices = ui.selectable_label(self.show_devices, "Devices")
-                        .help("DEVICES", "Audio, MIDI, instruments and plug-ins. Key: F3.");
-                    if devices.clicked() || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F3)) {
-                        self.show_devices = !self.show_devices;
+                    if ui.selectable_label(self.settings.open, "Settings")
+                        .help("SETTINGS", "All preferences: audio, devices, plug-in folders, general. Keys: Ctrl+, and F3 (devices).")
+                        .clicked()
+                    {
+                        self.toggle_settings(None);
                     }
-                    devices.context_menu(|ui| {
-                        if ui.button("Audio / MIDI").help("AUDIO / MIDI", "Open the audio and MIDI device setup.").clicked() {
-                            self.device_tab = DeviceTab::Hardware;
-                            self.show_devices = true;
-                            ui.close();
-                        }
-                    });
                     if ui.button("Help").help("GUIDE", "Open the short quick-start guide.").clicked() {
                         self.show_tutorial = true;
                     }
@@ -618,7 +617,11 @@ impl Studio {
                                         "PipeWire / JACK");
                                 }).response.help("OUTPUT", "Audio system for playback: ALSA, PulseAudio or JACK.");
                         });
-                        if self.backend != previous { action = Some("refresh"); }
+                        if self.backend != previous {
+                            // Same path as Settings > AUDIO: saved, then the stream reopens.
+                            let chosen = std::mem::replace(&mut self.backend, previous);
+                            self.set_backend(chosen);
+                        }
                         ui.label(egui::RichText::new("OUTPUT").font(eg_mono(9.5)).color(EG_ASH));
                     });
                 });
