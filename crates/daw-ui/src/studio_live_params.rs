@@ -17,11 +17,12 @@ fn effect_rack(
     track_id: u64,
     effects: &[BuiltinEffect],
     sample_rate: u32,
+    tempo: daw_engine::beat_effects::RackTempo,
 ) -> EffectRack {
     if !shared {
-        return EffectRack::prepare(effects, sample_rate);
+        return EffectRack::prepare_with_tempo(effects, sample_rate, tempo);
     }
-    EffectRack::prepare_shared(effects, sample_rate, |_, effect| {
+    EffectRack::prepare_shared_with_tempo(effects, sample_rate, tempo, |_, effect| {
         let bank = banks
             .entry((track_id, effect.uid))
             .or_insert_with(|| Arc::new(daw_engine::EffectParams::from_effect(effect)));
@@ -213,6 +214,45 @@ mod live_param_tests {
         // Instrument and mixer knobs stay off the compile path too.
         studio.volume_changed(track);
         assert_eq!(studio.graph_compiles, compiles);
+    }
+
+    #[test]
+    fn beat_device_knobs_never_recompile_and_reach_the_bank() {
+        let (mut studio, track) = studio_with_fx();
+        let fx = &mut studio.project.track_mut(track).unwrap().effects;
+        for kind in [
+            BuiltinEffectKind::Delay,
+            BuiltinEffectKind::Filter,
+            BuiltinEffectKind::Saturator,
+            BuiltinEffectKind::Limiter,
+            BuiltinEffectKind::Bitcrusher,
+        ] {
+            fx.push(BuiltinEffect::new(kind));
+        }
+        studio.compiled_graph().expect("graph compiles");
+        let compiles = studio.graph_compiles;
+        for step in 0..60 {
+            let t = step as f32 / 60.0;
+            turn(&mut studio, track, 2, |fx| {
+                fx.beat.delay_sync = daw_core::DelaySync::ALL[step % 11];
+                fx.beat.feedback = 0.9 * t;
+            });
+            turn(&mut studio, track, 3, |fx| {
+                fx.beat.cutoff_hz = 100.0 + 10_000.0 * t;
+                fx.beat.filter_mode = daw_core::FilterMode::ALL[step % 4];
+            });
+            turn(&mut studio, track, 4, |fx| fx.beat.sat_curve = daw_core::SatCurve::Hard);
+            turn(&mut studio, track, 5, |fx| fx.beat.ceiling_db = -6.0 * t);
+            turn(&mut studio, track, 6, |fx| fx.beat.bits = 1.0 + 15.0 * t);
+        }
+        assert!(!studio.fx_rebuild_pending, "beat device knobs are live");
+        assert_eq!(studio.graph_compiles, compiles, "no compile during the drag");
+        use daw_core::EffectParam as P;
+        assert_eq!(bank(&studio, track, 2).get(P::DelaySync.index()), (59 % 11) as f32);
+        assert_eq!(bank(&studio, track, 3).get(P::FilterMode.index()), (59 % 4) as f32);
+        assert_eq!(bank(&studio, track, 4).get(P::SatCurve.index()), 1.0);
+        assert!((bank(&studio, track, 5).get(P::Ceiling.index()) + 5.9).abs() < 1e-5);
+        assert!((bank(&studio, track, 6).get(P::Bits.index()) - 15.75).abs() < 1e-5);
     }
 
     #[test]

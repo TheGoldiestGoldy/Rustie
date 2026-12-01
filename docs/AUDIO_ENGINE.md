@@ -152,3 +152,12 @@ The tone is intentionally low-volume. Disable/stop other sound sources if you ne
 7. Verify continuous playback while browsing samples, loading assets and moving windows.
 
 Avoid attributing all delays to buffer size without measuring the real signal path.
+
+## Beat effects pack (marathon 06)
+
+`daw-engine/src/beat_effects.rs` adds DELAY, FILTER, SATURATOR, LIMITER and BITCRUSH as `EffectRack` units. Their knobs live in the same lock-free parameter bank as EQ/COMP/reverb (`EFFECT_PARAM_COUNT` grew to 42; slots 19-41, WET and RELEASE are shared slots), so turning them never recompiles. Settings persist in `BuiltinEffect::beat` (`daw-core/src/beat_fx.rs`), written only when not default.
+
+- Tempo: racks are built with `RackTempo` (opening tempo, quarters per bar). A tempo change rebuilds the graph. The delay buffer is allocated at prepare for max(2 s, 1 bar at 40 BPM).
+- Song position: `EffectRack::begin_block_at(frame)` sets the position; every processed frame advances it. The synced FILTER LFO reads its phase from it, so loops repeat identically and export matches playback.
+- Latency: `EffectRack::latency_samples()` (LIMITER 1.5 ms lookahead, SATURATOR 11 frames) is added to the node's latency in `GraphBuilder::add_node`, so PDC aligns it like plug-in latency.
+- LIMITER gain reduction feeds the COMP's gain-reduction telemetry (`take_gain_reduction_db`).

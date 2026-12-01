@@ -2,6 +2,7 @@
 //! Mutable edit history stays off the eventual real-time audio callback.
 #![forbid(unsafe_code)]
 
+pub mod beat_fx;
 pub mod commands;
 pub mod content;
 pub mod controllers;
@@ -22,6 +23,9 @@ pub mod sfz;
 pub mod snapshot;
 pub mod time;
 
+pub use beat_fx::{
+    BeatFxParams, DelaySync, FilterMode, LfoShape, LfoSync, SatCurve, choice_at, choice_index,
+};
 pub use commands::{Command, CommandError, RenameProject, UndoStack};
 pub use controllers::{
     COMMON_CONTROLLERS, CONTROLLER_RESOLUTION_TICKS, ControllerEvent, ControllerLane,

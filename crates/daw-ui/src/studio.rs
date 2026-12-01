@@ -355,6 +355,8 @@ pub struct Studio {
     loop_drag: Option<LoopDrag>,
     /// Automation breakpoint being dragged: (track, lane, point index).
     automation_drag: Option<(u64, usize, usize)>,
+    /// TAP key burst (studio_tap_tempo.rs).
+    tap: TapTempo,
     dirty: bool,
 }
 
@@ -791,6 +793,7 @@ impl Studio {
             play_project_start: 0,
             loop_drag: None,
             automation_drag: None,
+            tap: TapTempo::default(),
             dirty: false,
         };
         if studio.view == View::Session {
@@ -1189,6 +1192,13 @@ impl Studio {
             .tempo_map
             .tempo_at(MusicalTime::ZERO)
             .map_or(120.0, |tempo| tempo.bpm());
+        // DELAY and FILTER LFO sync to the opening tempo; a tempo change
+        // rebuilds the graph.
+        let rack_tempo = daw_engine::beat_effects::RackTempo {
+            bpm: bpm as f32,
+            quarters_per_bar: self.project.time_signature.numerator as f32 * 4.0
+                / self.project.time_signature.denominator.max(1) as f32,
+        };
         let mut click = NodeSpec::audio(
             METRONOME_ID,
             Source::Metronome {
@@ -1223,6 +1233,7 @@ impl Studio {
                 group.id,
                 &group.effects,
                 self.sample_rate,
+                rack_tempo,
             );
             if enable_live {
                 let mut latency = 0;
@@ -1307,6 +1318,7 @@ impl Studio {
                             track.id,
                             &track.effects,
                             self.sample_rate,
+                            rack_tempo,
                         );
                         let mut uses_live_instrument = false;
                         if enable_live
@@ -1476,6 +1488,7 @@ impl Studio {
                         track.id,
                         &track.effects,
                         self.sample_rate,
+                        rack_tempo,
                     );
                     builder.add_node(node);
                     key_nodes.entry(track.id).or_default().push(monitor_id);
@@ -1526,6 +1539,7 @@ impl Studio {
                             track.id,
                             &track.effects,
                             self.sample_rate,
+                            rack_tempo,
                         );
                         builder.add_node(spec);
                         key_nodes.entry(track.id).or_default().push(id);
@@ -1575,6 +1589,7 @@ impl Studio {
                             track.id,
                             &track.effects,
                             self.sample_rate,
+                            rack_tempo,
                         );
                         builder.add_node(spec);
                         key_nodes.entry(track.id).or_default().push(id);
@@ -2805,7 +2820,14 @@ impl eframe::App for Studio {
         {
             self.arrangement_selection.clear();
         }
-        let gesture_active = ctx.input(|i| i.pointer.any_down()) || ctx.wants_keyboard_input();
+        // A live TAP burst is one gesture: one undo step per burst.
+        let tap_now = Instant::now();
+        if let Some(left) = self.tap.burst_remaining(tap_now) {
+            ctx.request_repaint_after(left + Duration::from_millis(20));
+        }
+        let gesture_active = ctx.input(|i| i.pointer.any_down())
+            || ctx.wants_keyboard_input()
+            || self.tap.burst_active(tap_now);
         let selection = self.editor_selection();
         let had_input = ctx.input(|i| !i.events.is_empty() || i.pointer.any_released());
         self.history
@@ -2900,6 +2922,7 @@ include!("studio_recording.rs");
 include!("studio_midi_input.rs");
 include!("studio_midi_recording.rs");
 include!("studio_devices.rs");
+include!("studio_beat_fx.rs");
 include!("studio_audio_editor.rs");
 include!("studio_plugin_discovery.rs");
 include!("studio_plugin_render.rs");
@@ -2928,6 +2951,7 @@ include!("studio_channel.rs");
 include!("studio_stress_tests.rs");
 include!("studio_channel_clipboard.rs");
 include!("studio_settings.rs");
+include!("studio_tap_tempo.rs");
 include!("studio_steps.rs");
 
 #[cfg(test)]

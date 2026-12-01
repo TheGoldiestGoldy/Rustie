@@ -7,12 +7,17 @@ enum DeviceTab {
     Hardware,
 }
 
-const BUILTIN_EFFECTS: [BuiltinEffectKind; 5] = [
+const BUILTIN_EFFECTS: [BuiltinEffectKind; 10] = [
     BuiltinEffectKind::Eq3,
     BuiltinEffectKind::Eq8,
     BuiltinEffectKind::Compressor,
     BuiltinEffectKind::VocalReverb,
     BuiltinEffectKind::GuitarReverb,
+    BuiltinEffectKind::Delay,
+    BuiltinEffectKind::Filter,
+    BuiltinEffectKind::Saturator,
+    BuiltinEffectKind::Limiter,
+    BuiltinEffectKind::Bitcrusher,
 ];
 
 fn effect_description(kind: BuiltinEffectKind) -> &'static str {
@@ -24,6 +29,15 @@ fn effect_description(kind: BuiltinEffectKind) -> &'static str {
         BuiltinEffectKind::Compressor => {
             "Evens out levels. Can be keyed from another track."
         }
+        BuiltinEffectKind::Delay => {
+            "Tempo-synced echo with feedback filters and ping-pong."
+        }
+        BuiltinEffectKind::Filter => {
+            "Resonant low, high, band or notch filter with a song-synced LFO."
+        }
+        BuiltinEffectKind::Saturator => "Warmth and grit: soft, hard or tape curve.",
+        BuiltinEffectKind::Limiter => "Brickwall limiter for the master: nothing passes the ceiling.",
+        BuiltinEffectKind::Bitcrusher => "Lo-fi: fewer bits and a lower sample rate.",
     }
 }
 
@@ -484,6 +498,14 @@ impl Studio {
                                 key_choices.get(index).map_or(&[][..], Vec::as_slice), id, index,
                                 &mut effect.sidechain, key_level, effect.enabled);
                         }
+                        BuiltinEffectKind::Delay
+                        | BuiltinEffectKind::Filter
+                        | BuiltinEffectKind::Saturator
+                        | BuiltinEffectKind::Limiter
+                        | BuiltinEffectKind::Bitcrusher => {
+                            changed |= draw_beat_fx(ui, effect, id, index, gain_reduction,
+                                sample_rate);
+                        }
                         BuiltinEffectKind::VocalReverb | BuiltinEffectKind::GuitarReverb => {
                             let defaults = daw_core::BuiltinEffect::new(effect.kind);
                             ui.horizontal(|ui| {
@@ -544,6 +566,10 @@ fn fx_card_width(kind: BuiltinEffectKind) -> f32 {
     match kind {
         BuiltinEffectKind::Eq8 => 470.0,
         BuiltinEffectKind::Compressor => 430.0,
+        BuiltinEffectKind::Delay => 400.0,
+        BuiltinEffectKind::Filter => 400.0,
+        BuiltinEffectKind::Saturator => 330.0,
+        BuiltinEffectKind::Limiter => 430.0,
         _ => 300.0,
     }
 }
