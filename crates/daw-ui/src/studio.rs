@@ -144,6 +144,9 @@ pub struct Studio {
     last_autosave: Instant,
     autosave_job: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
     media: HashMap<PathBuf, PreparedAudio>,
+    /// Decoded media at the previous sample rate, kept so switching back
+    /// (44.1 <-> 48 kHz) does not decode and resample everything again.
+    media_other_rate: Option<(u32, HashMap<PathBuf, PreparedAudio>)>,
     driver: Option<AudioDriver>,
     parked_driver: Option<ParkedDriver>,
     master_meter: EgMeter,
@@ -153,6 +156,9 @@ pub struct Studio {
     scope_history: std::collections::VecDeque<f32>,
     output_warm_attempted: bool,
     backend: Backend,
+    /// Output buffer size in frames (Audio / MIDI devices).
+    buffer_frames: u32,
+    audio_health: AudioHealthState,
     show_devices: bool,
     plugin_windows: PluginWindows,
     device_tab: DeviceTab,
@@ -566,6 +572,7 @@ impl Studio {
             autosave_job: None,
             project,
             media: HashMap::new(),
+            media_other_rate: None,
             driver: None,
             parked_driver: None,
             master_meter: EgMeter::default(),
@@ -576,6 +583,12 @@ impl Studio {
             // Desktop PulseAudio usually owns the physical audio interface;
             // direct ALSA often opens a discovered but busy device.
             backend: Backend::PulseAudio,
+            buffer_frames: if cfg!(test) {
+                128
+            } else {
+                load_buffer_frames(&audio_buffer_path())
+            },
+            audio_health: AudioHealthState::default(),
             show_devices: false,
             plugin_windows: PluginWindows::default(),
             device_tab: DeviceTab::Hardware,
@@ -1525,10 +1538,9 @@ impl Studio {
         // Rusty was open, recompile and resample all cached media at the new
         // rate before starting the next playback stream.
         if self.backend == Backend::PulseAudio && self.recorder.is_none() {
-            let rate = Self::negotiate_sample_rate();
+            let rate = self.play_sample_rate();
             if rate != self.sample_rate {
-                self.sample_rate = rate;
-                self.media.clear();
+                self.switch_sample_rate(rate);
             }
         }
         self.watchdog_last_callbacks = 0;
@@ -1551,11 +1563,7 @@ impl Studio {
             self.playing = false;
             return;
         };
-        let config = DriverConfig {
-            sample_rate: self.sample_rate,
-            backend_preference: self.backend,
-            ..DriverConfig::default()
-        };
+        let config = self.driver_config();
         let acquired = self.acquire_driver(graph, &config);
         let Some(mut driver) = self.apply_error(acquired) else {
             self.playing = false;
@@ -1979,6 +1987,7 @@ impl Studio {
         self.live_plugin_runtimes.clear();
         self.live_clap_controls.clear();
         self.media = media;
+        self.media_other_rate = None;
         self.session_active.clear();
         self.session_meters.clear();
         self.piano_selected = None;
@@ -2191,9 +2200,10 @@ impl Studio {
         self.device_editor_compact(ui);
     }
 
-    fn footer(&self, ctx: &egui::Context) {
+    fn footer(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
+                self.audio_health_footer(ui);
                 if let Some(error) = &self.error {
                     ui.colored_label(Color32::from_rgb(255, 149, 141), format!("⚠ {error}"));
                 } else {
@@ -2229,6 +2239,7 @@ impl eframe::App for Studio {
             self.warm_output_once();
         }
         self.collect_retired_graphs();
+        self.poll_audio_health(ctx);
         self.meters_need_repaint = false;
         self.update_track_meters(ctx.input(|input| input.stable_dt).min(0.1));
         if self.meters_need_repaint {
@@ -2711,6 +2722,7 @@ include!("studio_clip_management.rs");
 include!("studio_history.rs");
 include!("studio_live_edit.rs");
 include!("studio_durability_tests.rs");
+include!("studio_audio_health.rs");
 include!("studio_persistence.rs");
 include!("studio_views.rs");
 include!("studio_browser.rs");

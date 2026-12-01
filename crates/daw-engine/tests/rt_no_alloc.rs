@@ -1,5 +1,7 @@
 //! Fails immediately if render code allocates *or frees* inside the guarded RT section.
 //! Tests the engine callback body, not the implementation inside ALSA/JACK/CPAL.
+//! Runs in debug and release builds (`assert_no_alloc` is used without its
+//! `disable_release` default, so release builds abort on allocation too).
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use daw_engine::{
     DrumRackInstrument, DrumRackParams, DrumRackShared, EngineCommand, GraphBuilder, Instrument,
@@ -1075,4 +1077,50 @@ fn live_graph_swap_adoption_crossfade_and_retirement_do_not_allocate() {
         }
     });
     assert_eq!(controller.collect_retired(), 1);
+}
+
+#[test]
+fn guarded_callbacks_xrun_accounting_and_the_silent_panic_path_do_not_allocate() {
+    use daw_engine::{StreamHealth, XrunDetector};
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(NodeSpec::audio(
+            1,
+            Source::Tone {
+                frequency_hz: 440.0,
+                phase: 0.0,
+            },
+        ))
+        .add_node(NodeSpec::master(2));
+    builder.route(1, 2, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller.immediate(EngineCommand::Play).unwrap();
+    let health = StreamHealth::default();
+    let mut detector = XrunDetector::default();
+    let mut output = [0.0_f32; 256];
+    assert_no_alloc(|| {
+        let mut now = 0_u64;
+        for step in 0..200_u64 {
+            now += if step % 50 == 49 {
+                20_000_000
+            } else {
+                2_666_666
+            };
+            let missed = detector.on_callback(now, 128, 48_000);
+            if missed > 0 {
+                health
+                    .xruns
+                    .fetch_add(missed, std::sync::atomic::Ordering::Relaxed);
+            }
+            health.record_stream_error(false);
+            health.guarded_process(&mut engine, &mut output, 2);
+        }
+        // After a panic the guard only writes silence.
+        health
+            .panicked
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        health.guarded_process(&mut engine, &mut output, 2);
+    });
+    assert!(output.iter().all(|sample| *sample == 0.0));
+    assert!(health.xruns.load(std::sync::atomic::Ordering::Relaxed) > 200);
 }

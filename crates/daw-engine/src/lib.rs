@@ -8,6 +8,7 @@ pub mod drum_synth;
 pub mod effects;
 pub mod engine;
 pub mod graph;
+pub mod health;
 pub mod instruments;
 pub mod live_plugin;
 pub mod lnf1;
@@ -35,6 +36,7 @@ pub use graph::{
     AudioGraph, ClipLane, GraphBuilder, GraphError, LaneClip, MAX_BLOCK, NodeKind, NodeSpec, Route,
     Source, StereoFrame,
 };
+pub use health::{StreamHealth, XrunDetector};
 pub use instruments::{
     Instrument, SF16_PARTS, Sf16Instrument, Sf16Listen, Sf16PartState, Sf16Settings, SoundFontBank,
     SoundFontHandle, SoundFontInstrument, SoundFontTone, apply_tone, build_synth,
