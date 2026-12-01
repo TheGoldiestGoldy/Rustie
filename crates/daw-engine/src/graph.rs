@@ -1613,7 +1613,11 @@ impl GraphBuilder {
         }
     }
 
-    pub fn add_node(&mut self, node: NodeSpec) -> &mut Self {
+    /// Add a node. The built-in effects' own delay (LIMITER lookahead,
+    /// SATURATOR oversampling) joins its reported latency here, so PDC
+    /// aligns it like a plug-in's.
+    pub fn add_node(&mut self, mut node: NodeSpec) -> &mut Self {
+        node.latency_samples += node.effects.latency_samples();
         self.nodes.push(node);
         self
     }

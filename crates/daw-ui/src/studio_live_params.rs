@@ -17,11 +17,12 @@ fn effect_rack(
     track_id: u64,
     effects: &[BuiltinEffect],
     sample_rate: u32,
+    tempo: daw_engine::beat_effects::RackTempo,
 ) -> EffectRack {
     if !shared {
-        return EffectRack::prepare(effects, sample_rate);
+        return EffectRack::prepare_with_tempo(effects, sample_rate, tempo);
     }
-    EffectRack::prepare_shared(effects, sample_rate, |_, effect| {
+    EffectRack::prepare_shared_with_tempo(effects, sample_rate, tempo, |_, effect| {
         let bank = banks
             .entry((track_id, effect.uid))
             .or_insert_with(|| Arc::new(daw_engine::EffectParams::from_effect(effect)));
