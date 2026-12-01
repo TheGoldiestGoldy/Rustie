@@ -19,6 +19,9 @@ pub mod session;
 pub mod snapshot;
 pub mod time;
 
+pub use beat_fx::{
+    BeatFxParams, DelaySync, FilterMode, LfoShape, LfoSync, SatCurve, choice_at, choice_index,
+};
 pub use commands::{Command, CommandError, RenameProject, UndoStack};
 pub use controllers::{
     COMMON_CONTROLLERS, CONTROLLER_RESOLUTION_TICKS, ControllerEvent, ControllerLane,
@@ -27,9 +30,6 @@ pub use controllers::{
 };
 pub use drum_rack::{
     DRUM_FIRST_NOTE, DRUM_PADS, DRUM_RACK_BANK, DrumPad, DrumRackState, SAMPLER_BANK, SampleRef,
-};
-pub use beat_fx::{
-    BeatFxParams, DelaySync, FilterMode, LfoShape, LfoSync, SatCurve, choice_at, choice_index,
 };
 pub use groove::{
     ClipGroove, GrooveGrid, GroovePlan, GrooveSettings, GrooveTemplate, GroovedNote, PitchGrooves,

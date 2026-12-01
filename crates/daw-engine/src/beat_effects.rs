@@ -166,8 +166,10 @@ impl Delay {
             finite_or(values[P::Feedback.index()], 0.35).clamp(0.0, 0.95),
             glide,
         );
-        self.wet
-            .set_target(finite_or(values[P::Wet.index()], 0.25).clamp(0.0, 1.0), glide);
+        self.wet.set_target(
+            finite_or(values[P::Wet.index()], 0.25).clamp(0.0, 1.0),
+            glide,
+        );
         self.ping_pong = values[P::PingPong.index()] >= 0.5;
         let nyquist = self.rate * 0.45;
         let hp = finite_or(values[P::DelayHp.index()], 20.0).clamp(20.0, 2000.0);
@@ -366,7 +368,11 @@ pub fn filter_response(
         num / den
     };
     let (ka, kb) = dampings(slope_24, resonance);
-    if slope_24 { stage(ka) * stage(kb) } else { stage(kb) }
+    if slope_24 {
+        stage(ka) * stage(kb)
+    } else {
+        stage(kb)
+    }
 }
 
 /// Damping of the fixed first stage (24 dB only) and the resonant stage.
@@ -639,7 +645,13 @@ impl OversampleChannel {
     /// Upsample `x` 2x, shape both samples, decimate back. Returns the
     /// shaped sample and the dry sample, both `SATURATOR_LATENCY` late.
     #[inline]
-    fn run(&mut self, x: f32, taps: &[f32; HALFBAND_TAPS], curve: SatCurve, drive: f32) -> (f32, f32) {
+    fn run(
+        &mut self,
+        x: f32,
+        taps: &[f32; HALFBAND_TAPS],
+        curve: SatCurve,
+        drive: f32,
+    ) -> (f32, f32) {
         self.input_pos = (self.input_pos + 1) % HALFBAND_TAPS;
         self.input[self.input_pos] = x;
         // Zero-stuffed input filtered by 2*h: the even phase uses the even
@@ -710,8 +722,10 @@ impl Saturator {
         self.low.set_target(db_amp(-tone), glide);
         self.high.set_target(db_amp(tone), glide);
         self.output.set_target(db_amp(output), glide);
-        self.wet
-            .set_target(finite_or(values[P::Wet.index()], 1.0).clamp(0.0, 1.0), glide);
+        self.wet.set_target(
+            finite_or(values[P::Wet.index()], 1.0).clamp(0.0, 1.0),
+            glide,
+        );
     }
 
     pub fn retarget(&mut self, values: &Values) {
@@ -984,11 +998,15 @@ impl Bitcrusher {
     }
 
     fn apply(&mut self, values: &Values, glide: u32) {
-        self.bits
-            .set_target(finite_or(values[P::Bits.index()], 8.0).clamp(1.0, 16.0), glide);
+        self.bits.set_target(
+            finite_or(values[P::Bits.index()], 8.0).clamp(1.0, 16.0),
+            glide,
+        );
         self.downsample = finite_or(values[P::Downsample.index()], 1.0).clamp(1.0, 50.0);
-        self.wet
-            .set_target(finite_or(values[P::Wet.index()], 1.0).clamp(0.0, 1.0), glide);
+        self.wet.set_target(
+            finite_or(values[P::Wet.index()], 1.0).clamp(0.0, 1.0),
+            glide,
+        );
     }
 
     pub fn retarget(&mut self, values: &Values) {
@@ -1170,7 +1188,10 @@ mod tests {
             let gain_at = sine_gain_db(&mut at, 1_000.0, 0.25);
             assert!(gain_below > -3.0, "{slope_24}: {gain_below} dB at 950 Hz");
             assert!(gain_above < -3.0, "{slope_24}: {gain_above} dB at 1050 Hz");
-            assert!((gain_at + 3.01).abs() < 0.2, "{slope_24}: {gain_at} dB at cutoff");
+            assert!(
+                (gain_at + 3.01).abs() < 0.2,
+                "{slope_24}: {gain_at} dB at cutoff"
+            );
             let drawn = 20.0
                 * filter_response(FilterMode::LowPass, slope_24, 1_000.0, 0.0, 1_000.0, RATE)
                     .log10();

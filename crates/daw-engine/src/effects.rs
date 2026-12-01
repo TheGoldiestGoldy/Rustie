@@ -120,19 +120,17 @@ impl EffectRack {
                             .map(|config| KeyPath::new(slot, config, sample_rate));
                         EffectUnit::Compressor(Box::new(comp))
                     }
-                    BuiltinEffectKind::Delay => EffectUnit::Delay(Box::new(Delay::new(
-                        &params.load(),
-                        sample_rate,
-                        tempo,
-                    ))),
+                    BuiltinEffectKind::Delay => {
+                        EffectUnit::Delay(Box::new(Delay::new(&params.load(), sample_rate, tempo)))
+                    }
                     BuiltinEffectKind::Filter => EffectUnit::Filter(Box::new(Filter::new(
                         &params.load(),
                         sample_rate,
                         tempo,
                     ))),
-                    BuiltinEffectKind::Saturator => EffectUnit::Saturator(Box::new(
-                        Saturator::new(&params.load(), sample_rate),
-                    )),
+                    BuiltinEffectKind::Saturator => {
+                        EffectUnit::Saturator(Box::new(Saturator::new(&params.load(), sample_rate)))
+                    }
                     BuiltinEffectKind::Limiter => {
                         EffectUnit::Limiter(Box::new(Limiter::new(&params.load(), sample_rate)))
                     }

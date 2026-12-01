@@ -944,7 +944,10 @@ mod new_effect_persistence_tests {
         assert_eq!(delay.beat.delay_sync, DelaySync::D8Dotted);
         assert_eq!((delay.beat.feedback, delay.wet), (0.35, 0.25));
         let crush = BuiltinEffect::new(BuiltinEffectKind::Bitcrusher);
-        assert_eq!((crush.beat.bits, crush.beat.downsample, crush.wet), (8.0, 1.0, 1.0));
+        assert_eq!(
+            (crush.beat.bits, crush.beat.downsample, crush.wet),
+            (8.0, 1.0, 1.0)
+        );
     }
 
     #[test]
