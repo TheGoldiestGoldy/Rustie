@@ -713,4 +713,134 @@ mod tests {
                 .contains(&LiveMidiMessage::ControlChange(64, 0))
         );
     }
+
+    fn dc_clip(id: u64, value: f32) -> SessionVoice {
+        let clip = Clip {
+            id,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(4 * PPQ),
+            kind: ClipKind::Audio(daw_core::AudioClip {
+                source: "dc".into(),
+                warped: false,
+                source_offset_frames: 0,
+                gain: 1.0,
+                fade_in_ms: 0,
+                fade_out_ms: 0,
+            }),
+            scale_override: None,
+            groove: None,
+        };
+        SessionVoice::new(&clip).with_audio(Source::LoopedSamples {
+            frames: vec![
+                StereoFrame {
+                    left: value,
+                    right: value
+                };
+                96_000
+            ]
+            .into(),
+            start_frame: 0,
+            loop_frames: 1,
+            source_offset_frames: 0,
+            gain: 1.0,
+            fade_in_frames: 0,
+            fade_out_frames: 0,
+        })
+    }
+
+    #[test]
+    fn launch_item_stays_small_with_a_lane_per_track() {
+        assert_eq!(SESSION_TRACKS, 128);
+        assert!(std::mem::size_of::<SessionLaunch>() < 4096);
+    }
+
+    #[test]
+    fn switching_clips_crossfades_over_128_frames_from_the_grid_frame() {
+        use crate::graph::GraphBuilder;
+        let map = TempoMap::default();
+        let clock = Arc::new(SessionClock::new(&map, 48_000).unwrap());
+        let voices = vec![dc_clip(1, 0.25), dc_clip(2, 0.5)];
+        let meters: Vec<_> = voices.iter().map(SessionVoice::meter).collect();
+        let mut node = NodeSpec::audio(1, Source::Silence);
+        node.session = Some(SessionLane::new(clock, 0, voices, Some((1, 0))));
+        let mut builder = GraphBuilder::new(48_000);
+        builder
+            .add_node(node)
+            .add_node(NodeSpec::master(9))
+            .route(1, 9, 1.0);
+        let mut graph = builder.build().unwrap();
+        let mut out = Vec::new();
+        for frame in 0..100 {
+            out.push(graph.render_frame(frame).left);
+        }
+        assert_eq!(out[0], 0.25 / 128.0, "track gate opens from silence");
+        let mut launch = SessionLaunch::new(PPQ / 4);
+        launch.tracks[0] = TrackLaunch::Clip(2);
+        graph.queue_session(&launch, 99);
+        assert_eq!(meters[0].state(), (true, true, 0));
+        assert_eq!(meters[1].state(), (false, true, 0));
+        for frame in 100..7_000 {
+            out.push(graph.render_frame(frame).left);
+        }
+        // 120 BPM at 48 kHz: the next sixteenth is frame 6000.
+        assert_eq!(out[5_999], 0.25);
+        for k in 0..128 {
+            let expected = 0.25 * (127 - k) as f32 / 128.0 + 0.5 * (k + 1) as f32 / 128.0;
+            assert!((out[6_000 + k] - expected).abs() < 1e-6, "frame {k}");
+        }
+        assert!(out[6_127..].iter().all(|&v| v == 0.5), "no overlap past the fade");
+        assert_eq!(meters[0].state(), (false, false, 0));
+        assert_eq!(meters[1].state(), (true, false, 6_000));
+        assert_eq!(meters[1].progress(6_000), 0.0);
+
+        // Track stop: the gate closes over 128 frames, the meter clears.
+        let mut stop = SessionLaunch::new(PPQ / 4);
+        stop.tracks[0] = TrackLaunch::Stop;
+        graph.queue_session(&stop, 6_999);
+        let tail: Vec<f32> = (7_000..12_200).map(|f| graph.render_frame(f).left).collect();
+        assert_eq!(tail[11_999 - 7_000], 0.5);
+        assert_eq!(tail[12_000 - 7_000], 0.5 * 127.0 / 128.0);
+        assert!(tail[12_127 - 7_000..].iter().all(|&v| v == 0.0));
+        assert!(!meters[1].state().0);
+    }
+
+    #[test]
+    fn scene_launch_switches_128_tracks_on_the_same_frame() {
+        use crate::graph::GraphBuilder;
+        let map = TempoMap::default();
+        let clock = Arc::new(SessionClock::new(&map, 48_000).unwrap());
+        let mut builder = GraphBuilder::new(48_000);
+        let mut meters = Vec::new();
+        for track in 0..SESSION_TRACKS {
+            let base = track as u64 * 10;
+            let voices = vec![dc_clip(base + 1, 0.001), dc_clip(base + 2, 0.002)];
+            meters.push((voices[0].meter(), voices[1].meter()));
+            let id = track as u32 + 1;
+            let mut node = NodeSpec::audio(id, Source::Silence);
+            node.session = Some(SessionLane::new(clock.clone(), track, voices, None));
+            builder.add_node(node).route(id, 1_000, 1.0);
+        }
+        builder.add_node(NodeSpec::master(1_000));
+        let mut graph = builder.build().unwrap();
+        let mut scene = SessionLaunch::new(PPQ);
+        for (track, action) in scene.tracks.iter_mut().enumerate() {
+            *action = TrackLaunch::Clip(track as u64 * 10 + 1);
+        }
+        graph.queue_session(&scene, 10);
+        assert_eq!(graph.render_frame(0).left, 0.0);
+        for frame in 1..24_001 {
+            graph.render_frame(frame);
+        }
+        assert!(meters.iter().all(|(a, b)| a.state() == (true, false, 24_000) && !b.state().0));
+        for (track, action) in scene.tracks.iter_mut().enumerate() {
+            *action = TrackLaunch::Clip(track as u64 * 10 + 2);
+        }
+        graph.queue_session(&scene, 24_001);
+        assert!(meters.iter().all(|(a, b)| a.state().1 && b.state().1));
+        for frame in 24_001..48_001 {
+            graph.render_frame(frame);
+        }
+        assert!(meters.iter().all(|(a, b)| !a.state().0 && b.state() == (true, false, 48_000)));
+    }
+
 }

@@ -975,6 +975,18 @@ impl AudioGraph {
             .map(|&i| self.edges[i].delay.delay_samples())
     }
 
+    /// Nodes in the compiled graph (tests and limits).
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Session lane nodes and the clips they hold, in node order (tests).
+    pub fn session_lanes(&self) -> impl Iterator<Item = (u32, usize)> + '_ {
+        self.nodes
+            .iter()
+            .filter_map(|n| n.session.as_ref().map(|lane| (n.id, lane.clip_count())))
+    }
+
     pub fn gain_of(&self, id: u32) -> Option<f32> {
         self.nodes
             .iter()

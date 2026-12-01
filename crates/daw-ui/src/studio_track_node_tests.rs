@@ -97,3 +97,86 @@ mod track_node_tests {
         const { assert!(MAX_TRACKS > 48) };
     }
 }
+
+// Session tracks compile to one lane node each (marathon 08).
+#[cfg(test)]
+mod session_lane_tests {
+    use super::*;
+    use daw_core::time::PPQ;
+
+    fn midi_clip(id: u64, pitch: u8) -> Clip {
+        Clip {
+            id,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(4 * PPQ),
+            kind: ClipKind::Midi(daw_core::MidiClip::new(vec![daw_core::MidiNote {
+                pitch,
+                start: MusicalTime::ZERO,
+                duration: MusicalTime::from_ticks(PPQ),
+                velocity: 100,
+                muted: false,
+            }])),
+            scale_override: None,
+            groove: None,
+        }
+    }
+
+    #[test]
+    fn sixty_four_tracks_by_a_hundred_scenes_compile_to_one_node_per_track() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Session;
+        studio.project = daw_core::Project::new("Big set", daw_core::time::Tempo::default());
+        studio.project.session = Some(daw_core::session::Session {
+            scenes: (1..=100).collect(),
+            ..Default::default()
+        });
+        let mut next = 1_000;
+        for track_id in 1..=64_u64 {
+            let mut track = Track::new(track_id, "Keys", TrackKind::Midi);
+            for scene in 1..=100_u64 {
+                track
+                    .session_slots
+                    .insert(scene, midi_clip(next, 36 + (scene % 48) as u8));
+                next += 1;
+            }
+            studio.project.tracks.push(track);
+        }
+        studio.next_id = next;
+        studio.project.prepare_session().unwrap();
+        studio.session_active.insert(5, 1_000 + 4 * 100 + 7);
+        let graph = studio.compiled_graph_with_live(false).unwrap();
+        let lanes: Vec<_> = graph.session_lanes().collect();
+        assert_eq!(lanes.len(), 64, "one Session node per track, not 6,400");
+        assert!(lanes.iter().all(|&(_, clips)| clips == 100));
+        for track_id in 1..=64 {
+            let lane = Studio::session_midi_node(track_id).unwrap();
+            assert!(lanes.iter().any(|&(id, _)| id == lane));
+            // The live-MIDI monitor node stays as it was.
+            assert!(graph.gain_of(Studio::track_midi_node(track_id).unwrap()).is_some());
+        }
+        // 64 monitors + 64 lanes + master (+ metronome when compiled).
+        assert!(graph.node_count() <= 64 * 2 + 2, "{}", graph.node_count());
+        assert_eq!(studio.session_meters.len(), 6_400, "every slot keeps its meter");
+        assert!(studio.session_meters[&(1_000 + 407)].state().0, "resumed clip plays");
+    }
+
+    #[test]
+    fn session_limits_are_scenes_and_a_sanity_bound_not_48() {
+        use daw_core::session::{MAX_SCENES, MAX_SESSION_SLOTS};
+        let mut project = daw_core::Project::new("Caps", daw_core::time::Tempo::default());
+        project.session = Some(daw_core::session::Session {
+            scenes: (1..=MAX_SCENES as u64).collect(),
+            ..Default::default()
+        });
+        let mut track = Track::new(1, "Keys", TrackKind::Midi);
+        for scene in 1..=MAX_SCENES as u64 {
+            track.session_slots.insert(scene, midi_clip(10_000 + scene, 60));
+        }
+        project.tracks.push(track);
+        assert!(project.prepare_session().is_ok(), "{MAX_SCENES} scenes load");
+        project.session.as_mut().unwrap().scenes.push(MAX_SCENES as u64 + 1);
+        assert!(project.prepare_session().is_err(), "one scene more is refused");
+        project.session.as_mut().unwrap().scenes.pop();
+        const { assert!(MAX_SCENES == 1_024 && MAX_SESSION_SLOTS == 8_192) };
+    }
+}
