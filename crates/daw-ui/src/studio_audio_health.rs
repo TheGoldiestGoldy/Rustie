@@ -73,10 +73,16 @@ impl Studio {
         }
     }
 
-    /// The server rate for the next stream. Uses the background probe's
-    /// latest reading; only falls back to asking the server directly when
-    /// nothing has been probed yet.
+    /// The rate for the next stream: the rate chosen in Settings > AUDIO, or
+    /// (AUTO) the sound server's rate. Uses the background probe's latest
+    /// reading; only falls back to asking the server directly when nothing
+    /// has been probed yet. JACK always runs at the server's rate.
     fn play_sample_rate(&mut self) -> u32 {
+        if self.backend != Backend::Jack
+            && let Some(rate) = self.settings.preferred_sample_rate
+        {
+            return rate;
+        }
         match self.audio_health.server_rate {
             Some(rate) => rate,
             None => {
@@ -84,6 +90,17 @@ impl Studio {
                 self.audio_health.server_rate = Some(rate);
                 rate
             }
+        }
+    }
+
+    /// True when each new stream picks its rate through `play_sample_rate`:
+    /// PulseAudio follows the server, and ALSA follows a fixed rate chosen in
+    /// Settings. JACK and ALSA on AUTO keep the current rate.
+    fn follows_stream_rate(&self) -> bool {
+        match self.backend {
+            Backend::PulseAudio => true,
+            Backend::Jack => false,
+            _ => self.settings.preferred_sample_rate.is_some(),
         }
     }
 
@@ -288,7 +305,7 @@ impl Studio {
         let color = if xruns == 0 { STUDIO_DIM } else { Color32::from_rgb(255, 149, 141) };
         if ui.add(egui::Label::new(egui::RichText::new(format!("XRUN {xruns}")).small().color(color))
             .sense(Sense::click()))
-            .help("XRUNS", "Dropouts since the stream started: the device ran out of audio. Click to reset. If it keeps climbing, choose a larger buffer in Audio / MIDI devices (F3).")
+            .help("XRUNS", "Dropouts since the stream started: the device ran out of audio. Click to reset. If it keeps climbing, choose a larger buffer in Settings > AUDIO (Ctrl+,).")
             .clicked()
         {
             telemetry.health.reset_xruns();

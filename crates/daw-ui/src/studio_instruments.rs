@@ -246,7 +246,7 @@ impl Studio {
             return;
         }
         self.midi_reset_routing();
-        if self.backend == Backend::PulseAudio {
+        if self.follows_stream_rate() {
             let rate = self.play_sample_rate();
             if rate != self.sample_rate {
                 self.switch_sample_rate(rate);

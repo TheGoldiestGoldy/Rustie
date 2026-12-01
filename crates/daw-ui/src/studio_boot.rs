@@ -517,7 +517,8 @@ impl Boot {
         if self.seq.is_pending(stage) {
             self.seq.start(stage, now);
             self.detail(stage, "CLAP · VST3 · LV2 FOLDERS");
-            match spawn_boot_worker("plugins", scan_plugin_bundles) {
+            let roots = plugin_scan_roots(&self.studio.settings.plugin_folders);
+            match spawn_boot_worker("plugins", move || scan_plugin_roots(&roots)) {
                 Ok(receiver) => self.plugin_rx = Some(receiver),
                 Err(error) => self.seq.fail(stage, error),
             }

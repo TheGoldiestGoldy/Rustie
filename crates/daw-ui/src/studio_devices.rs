@@ -86,6 +86,12 @@ impl Studio {
     fn draw_hardware_controls(&mut self, ui: &mut egui::Ui) {
         self.audio_output_controls(ui);
         ui.add_space(8.0);
+        self.draw_hardware_inputs(ui);
+    }
+
+    /// Recording input of the armed or selected Audio track and the MIDI
+    /// input device. Also shown in Settings > DEVICES.
+    fn draw_hardware_inputs(&mut self, ui: &mut egui::Ui) {
         let recording_active = self.recorder.is_some();
         ui.label(
             egui::RichText::new("AUDIO RECORDING")
