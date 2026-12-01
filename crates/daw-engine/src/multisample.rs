@@ -1,0 +1,1305 @@
+//! MULTI-SAMPLER: plays an SFZ multisample instrument.
+//!
+//! [`load_multisample`] runs on a worker thread. It parses the SFZ with
+//! `daw_core::sfz`, decodes every referenced sample once (in parallel) into
+//! 16-bit interleaved memory at the file's own rate, and builds a key index.
+//! [`MultiSamplerInstrument`] then plays it on the audio thread without
+//! allocating, locking or touching the file system: zones are chosen from
+//! the prebuilt per-key lists, voices live in a fixed array, and pitch and
+//! sample-rate conversion happen together through a playback step.
+//!
+//! Supported: key and velocity ranges, velocity crossfades, round robins
+//! (`seq_*` and `lorand`/`hirand`), release triggers with `rt_decay`, the
+//! sustain pedal (CC64, including `locc64`/`hicc64` pedal-noise regions),
+//! keyswitches (`sw_last`), choke groups (`group`/`off_by`), loops (from the
+//! SFZ or the WAV `smpl` chunk), offsets, the DAHDSR amplitude envelope,
+//! tuning, volume, pan and velocity tracking. Everything else an SFZ asks for
+//! is listed in [`MultiSampleSet::unsupported`].
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+use daw_core::sfz::{LoopMode, SfzRegion, Trigger, parse_sfz};
+use symphonia::core::{
+    audio::SampleBuffer, codecs::DecoderOptions, errors::Error as SymphoniaError,
+    formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions, probe::Hint,
+};
+use symphonia::default::{get_codecs, get_probe};
+
+use crate::Instrument;
+use crate::drum_rack::{pan_gains, smoothing};
+
+/// Voice slots. The audible limit is `MultiSampleSet::polyphony`; the extra
+/// slots let stolen voices fade out instead of clicking.
+const SLOTS: usize = 160;
+const DEFAULT_POLYPHONY: usize = 96;
+/// Fade used when a voice is stolen or choked with `off_mode=fast`.
+const FAST_FADE_S: f32 = 0.004;
+const SILENT: f32 = 1.0e-4;
+/// Largest sample accepted: 10 minutes at 96 kHz.
+const MAX_SAMPLE_FRAMES: usize = 10 * 60 * 96_000;
+
+/// One decoded sample file.
+#[derive(Debug)]
+pub struct ZoneSample {
+    pub path: PathBuf,
+    /// Interleaved 16-bit audio, `channels` per frame.
+    pub data: Arc<[i16]>,
+    pub channels: usize,
+    pub rate: u32,
+    pub frames: usize,
+    /// Loop points from the WAV `smpl` chunk, in frames.
+    pub file_loop: Option<(u64, u64)>,
+}
+
+/// A region ready for playback.
+#[derive(Debug, Clone)]
+pub struct Zone {
+    pub region: SfzRegion,
+    pub sample: usize,
+    gain_db_lin: f32,
+    pan: (f32, f32),
+}
+
+/// A loaded instrument, shared read-only with the audio thread.
+#[derive(Debug, Default)]
+pub struct MultiSampleSet {
+    pub name: String,
+    pub zones: Vec<Zone>,
+    pub samples: Vec<ZoneSample>,
+    /// Attack-trigger zone indices per MIDI key.
+    attack_by_key: Vec<Vec<u32>>,
+    /// Release-trigger zone indices per MIDI key.
+    release_by_key: Vec<Vec<u32>>,
+    /// Zones triggered by the sustain pedal (`on_locc64`/`on_hicc64`).
+    pedal_zones: Vec<u32>,
+    pub sw_range: Option<(u8, u8)>,
+    pub sw_default: Option<u8>,
+    pub polyphony: usize,
+    /// Bytes of decoded audio held in memory.
+    pub memory_bytes: usize,
+    /// SFZ opcodes this engine ignores, with how often they appear.
+    pub unsupported: BTreeMap<String, usize>,
+    pub approximations: Vec<String>,
+    /// Samples the SFZ names that could not be read; their zones are dropped.
+    pub missing: Vec<String>,
+}
+
+impl MultiSampleSet {
+    pub fn region_count(&self) -> usize {
+        self.zones.len()
+    }
+
+    fn index(&mut self) {
+        self.attack_by_key = vec![Vec::new(); 128];
+        self.release_by_key = vec![Vec::new(); 128];
+        self.pedal_zones.clear();
+        for (index, zone) in self.zones.iter().enumerate() {
+            let r = &zone.region;
+            if r.on_cc64.is_some() {
+                self.pedal_zones.push(index as u32);
+                continue;
+            }
+            for key in r.lokey..=r.hikey.min(127) {
+                let list = if r.trigger == Trigger::Release {
+                    &mut self.release_by_key
+                } else {
+                    &mut self.attack_by_key
+                };
+                list[usize::from(key)].push(index as u32);
+            }
+        }
+    }
+
+    /// Build a set from already-decoded samples (used by tests).
+    pub fn from_parts(
+        name: &str,
+        regions: Vec<(SfzRegion, usize)>,
+        samples: Vec<ZoneSample>,
+    ) -> Self {
+        let mut set = Self {
+            name: name.into(),
+            polyphony: DEFAULT_POLYPHONY,
+            samples,
+            ..Self::default()
+        };
+        set.zones = regions
+            .into_iter()
+            .map(|(region, sample)| Zone::new(region, sample))
+            .collect();
+        set.memory_bytes = set.samples.iter().map(|s| s.data.len() * 2).sum();
+        set.index();
+        set
+    }
+}
+
+impl Zone {
+    fn new(region: SfzRegion, sample: usize) -> Self {
+        let gain_db_lin = 10.0_f32.powf(region.volume / 20.0);
+        let pan = pan_gains(region.pan / 100.0);
+        Self {
+            region,
+            sample,
+            gain_db_lin,
+            pan,
+        }
+    }
+}
+
+/// Read loop points from a WAV file's `smpl` chunk without decoding it.
+fn wav_loop_points(path: &Path) -> Option<(u64, u64)> {
+    let mut file = File::open(path).ok()?;
+    let mut head = [0_u8; 12];
+    file.read_exact(&mut head).ok()?;
+    if &head[0..4] != b"RIFF" || &head[8..12] != b"WAVE" {
+        return None;
+    }
+    loop {
+        let mut chunk = [0_u8; 8];
+        file.read_exact(&mut chunk).ok()?;
+        let size = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as u64;
+        if &chunk[0..4] == b"smpl" {
+            let mut body = vec![0_u8; size.min(4096) as usize];
+            file.read_exact(&mut body).ok()?;
+            let word = |at: usize| {
+                body.get(at..at + 4)
+                    .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64)
+            };
+            let loops = word(28)?;
+            if loops == 0 {
+                return None;
+            }
+            let (start, end) = (word(36 + 8)?, word(36 + 12)?);
+            return (end > start).then_some((start, end));
+        }
+        file.seek(SeekFrom::Current((size + (size & 1)) as i64))
+            .ok()?;
+    }
+}
+
+/// Decode a sample file to interleaved i16 at its own rate.
+pub fn decode_zone_sample(path: &Path) -> Result<ZoneSample, String> {
+    decode_with_symphonia(path).or_else(|error| {
+        let is_wav = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+        if is_wav {
+            decode_plain_wav(path).map_err(|_| error)
+        } else {
+            Err(error)
+        }
+    })
+}
+
+/// Fallback for WAV files with a non-standard header that symphonia rejects
+/// (for example a 20-byte PCM `fmt ` chunk, common in VCSL). Reads PCM
+/// 8/16/24/32-bit and 32/64-bit float, mono or more channels (first two kept).
+fn decode_plain_wav(path: &Path) -> Result<ZoneSample, String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("not a RIFF WAVE file".into());
+    }
+    let u16_at = |i: usize| u16::from_le_bytes([bytes[i], bytes[i + 1]]);
+    let u32_at =
+        |i: usize| u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+    let mut fmt: Option<(u16, usize, u32, usize)> = None;
+    let mut data: Option<&[u8]> = None;
+    let mut i = 12;
+    while i + 8 <= bytes.len() {
+        let id = &bytes[i..i + 4];
+        let size = u32_at(i + 4) as usize;
+        let body = &bytes[i + 8..(i + 8 + size).min(bytes.len())];
+        if id == b"fmt " && body.len() >= 16 {
+            let mut tag = u16_at(i + 8);
+            if tag == 0xFFFE && body.len() >= 26 {
+                tag = u16_at(i + 8 + 24);
+            }
+            fmt = Some((
+                tag,
+                u16_at(i + 10) as usize,
+                u32_at(i + 12),
+                u16_at(i + 22) as usize,
+            ));
+        } else if id == b"data" {
+            data = Some(body);
+        }
+        i += 8 + size + (size & 1);
+    }
+    let (tag, file_channels, rate, bits) = fmt.ok_or("no fmt chunk")?;
+    let data = data.ok_or("no data chunk")?;
+    if file_channels == 0 || rate == 0 || bits == 0 || bits % 8 != 0 {
+        return Err("unsupported WAV format".into());
+    }
+    let width = bits / 8;
+    let channels = file_channels.min(2);
+    let to_f32 = |s: &[u8]| -> Option<f32> {
+        Some(match (tag, width) {
+            (1, 1) => (f32::from(s[0]) - 128.0) / 128.0,
+            (1, 2) => f32::from(i16::from_le_bytes([s[0], s[1]])) / 32768.0,
+            (1, 3) => (i32::from_le_bytes([0, s[0], s[1], s[2]]) >> 8) as f32 / 8_388_608.0,
+            (1, 4) => i32::from_le_bytes([s[0], s[1], s[2], s[3]]) as f32 / 2_147_483_648.0,
+            (3, 4) => f32::from_le_bytes([s[0], s[1], s[2], s[3]]),
+            (3, 8) => f64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]) as f32,
+            _ => return None,
+        })
+    };
+    let frame_bytes = width * file_channels;
+    let frames = data.len() / frame_bytes;
+    if frames == 0 || frames > MAX_SAMPLE_FRAMES {
+        return Err("no audio or sample too long".into());
+    }
+    let mut out = Vec::with_capacity(frames * channels);
+    for frame in data.chunks_exact(frame_bytes) {
+        for ch in 0..channels {
+            let v = to_f32(&frame[ch * width..(ch + 1) * width])
+                .ok_or("unsupported WAV sample format")?;
+            out.push((v.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+        }
+    }
+    Ok(ZoneSample {
+        path: path.to_path_buf(),
+        data: out.into(),
+        channels,
+        rate,
+        frames,
+        file_loop: wav_loop_points(path),
+    })
+}
+
+fn decode_with_symphonia(path: &Path) -> Result<ZoneSample, String> {
+    let file = File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+    let mut format = get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .format;
+    let track = format.default_track().ok_or("no audio track")?;
+    let track_id = track.id;
+    let rate = track
+        .codec_params
+        .sample_rate
+        .ok_or("unknown sample rate")?;
+    let mut decoder = get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|e| e.to_string())?;
+    let mut data: Vec<i16> = Vec::new();
+    let mut channels = 0_usize;
+    loop {
+        let packet = match format.next_packet() {
+            Ok(packet) => packet,
+            Err(SymphoniaError::IoError(err))
+                if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(error) => return Err(format!("{}: {error}", path.display())),
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        let decoded = match decoder.decode(&packet) {
+            Ok(decoded) => decoded,
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(error) => return Err(error.to_string()),
+        };
+        let count = decoded.spec().channels.count();
+        if channels == 0 {
+            channels = count.clamp(1, 2);
+        }
+        let mut buffer = SampleBuffer::<f32>::new(decoded.capacity() as u64, *decoded.spec());
+        buffer.copy_interleaved_ref(decoded);
+        for frame in buffer.samples().chunks_exact(count.max(1)) {
+            for ch in 0..channels {
+                let v = frame.get(ch).copied().unwrap_or(frame[0]);
+                data.push((v.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+            }
+        }
+        if data.len() / channels.max(1) > MAX_SAMPLE_FRAMES {
+            return Err(format!("{}: sample too long", path.display()));
+        }
+    }
+    if channels == 0 || data.is_empty() {
+        return Err(format!("{}: no audio", path.display()));
+    }
+    let frames = data.len() / channels;
+    let file_loop = if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+    {
+        wav_loop_points(path)
+    } else {
+        None
+    };
+    Ok(ZoneSample {
+        path: path.to_path_buf(),
+        data: data.into(),
+        channels,
+        rate,
+        frames,
+        file_loop,
+    })
+}
+
+/// Progress of a load: samples done and total.
+#[derive(Debug, Default)]
+pub struct LoadProgress {
+    pub done: AtomicUsize,
+    pub total: AtomicUsize,
+}
+
+/// Parse `sfz_path` and decode everything it plays. `boundary`, when given,
+/// is a folder every sample must stay inside (the content pack).
+pub fn load_multisample(
+    sfz_path: &Path,
+    boundary: Option<&Path>,
+    progress: &LoadProgress,
+) -> Result<MultiSampleSet, String> {
+    let dir = sfz_path.parent().unwrap_or(Path::new("."));
+    let text = std::fs::read_to_string(sfz_path)
+        .map_err(|error| format!("{}: {error}", sfz_path.display()))?;
+    let mut include = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
+    let mut parsed = parse_sfz(&text, &mut include).map_err(|e| e.to_string())?;
+    // A Rusty track is one MIDI channel, so regions that only answer other
+    // channels (per-string layers of a guitar, say) can never play. Leave them
+    // out rather than decode audio nobody hears, and say so.
+    let before = parsed.regions.len();
+    parsed.regions.retain(|r| r.lochan <= 1 && r.hichan >= 1);
+    let skipped = before - parsed.regions.len();
+    if skipped > 0 {
+        parsed.approximations.push(format!(
+            "{skipped} regions answer only MIDI channels 2-16; tracks play channel 1, so they are not loaded"
+        ));
+    }
+    let canonical_boundary = boundary.and_then(|b| b.canonicalize().ok());
+    let mut paths: Vec<String> = parsed.regions.iter().map(|r| r.sample.clone()).collect();
+    paths.sort();
+    paths.dedup();
+    progress.total.store(paths.len(), Ordering::Relaxed);
+    let threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(1, 8);
+    let next = AtomicUsize::new(0);
+    let results: Vec<std::sync::Mutex<Option<Result<ZoneSample, String>>>> =
+        paths.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(rel) = paths.get(i) else { break };
+                    let full = dir.join(rel);
+                    let inside = match (&canonical_boundary, full.canonicalize()) {
+                        (Some(b), Ok(c)) => c.starts_with(b),
+                        (None, _) => true,
+                        (Some(_), Err(_)) => true, // missing file: reported by decode
+                    };
+                    let result = if inside {
+                        decode_zone_sample(&full)
+                    } else {
+                        Err(format!("{rel}: outside the content pack"))
+                    };
+                    if let Ok(mut slot) = results[i].lock() {
+                        *slot = Some(result);
+                    }
+                    progress.done.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    let mut set = MultiSampleSet {
+        name: sfz_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        polyphony: parsed
+            .polyphony
+            .map_or(DEFAULT_POLYPHONY, |p| (p as usize).clamp(8, SLOTS - 16)),
+        unsupported: parsed.unsupported,
+        approximations: parsed.approximations,
+        ..MultiSampleSet::default()
+    };
+    let mut slot_of: HashMap<String, usize> = HashMap::new();
+    for (rel, result) in paths.iter().zip(results) {
+        match result.into_inner().ok().flatten() {
+            Some(Ok(sample)) => {
+                slot_of.insert(rel.clone(), set.samples.len());
+                set.samples.push(sample);
+            }
+            Some(Err(error)) => set.missing.push(error),
+            None => set.missing.push(format!("{rel}: not loaded")),
+        }
+    }
+    for region in parsed.regions {
+        if let Some(&sample) = slot_of.get(&region.sample) {
+            set.zones.push(Zone::new(region, sample));
+        }
+    }
+    if set.zones.is_empty() {
+        return Err(format!(
+            "{}: no playable regions ({} samples missing{})",
+            sfz_path.display(),
+            set.missing.len(),
+            set.missing
+                .first()
+                .map_or(String::new(), |first| format!(", first: {first}"))
+        ));
+    }
+    set.sw_range = parsed.sw_lokey.zip(parsed.sw_hikey);
+    set.sw_default = parsed.sw_default;
+    set.memory_bytes = set.samples.iter().map(|s| s.data.len() * 2).sum();
+    set.index();
+    Ok(set)
+}
+
+// ------------------------------------------------------------------ realtime
+
+/// Parameters the UI can change while the instrument plays.
+#[derive(Debug)]
+pub struct MultiSamplerShared {
+    gain: AtomicU32,
+    tune_st: AtomicU32,
+    release_scale: AtomicU32,
+    velocity_sens: AtomicU32,
+    /// Voices sounding, for the UI.
+    pub active_voices: AtomicUsize,
+}
+
+pub type MultiSamplerHandle = Arc<MultiSamplerShared>;
+
+impl MultiSamplerShared {
+    pub fn new(state: &daw_core::MultiSamplerState) -> MultiSamplerHandle {
+        let shared = Arc::new(Self {
+            gain: AtomicU32::new(0),
+            tune_st: AtomicU32::new(0),
+            release_scale: AtomicU32::new(0),
+            velocity_sens: AtomicU32::new(0),
+            active_voices: AtomicUsize::new(0),
+        });
+        shared.set(state);
+        shared
+    }
+
+    pub fn set(&self, state: &daw_core::MultiSamplerState) {
+        let put = |cell: &AtomicU32, v: f32| cell.store(v.to_bits(), Ordering::Relaxed);
+        put(&self.gain, state.gain.clamp(0.0, 2.0));
+        put(&self.tune_st, state.tune_st.clamp(-24.0, 24.0));
+        put(&self.release_scale, state.release_scale.clamp(0.1, 4.0));
+        put(&self.velocity_sens, state.velocity_sens.clamp(0.0, 1.0));
+    }
+
+    fn get(cell: &AtomicU32) -> f32 {
+        f32::from_bits(cell.load(Ordering::Relaxed))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Stage {
+    #[default]
+    Delay,
+    Attack,
+    Hold,
+    Decay,
+    Sustain,
+    Release,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Voice {
+    active: bool,
+    zone: u32,
+    note: u8,
+    /// Key is down.
+    held: bool,
+    /// Key released while the pedal is down.
+    pedal: bool,
+    pos: f64,
+    base_step: f64,
+    end: f64,
+    loop_start: f64,
+    loop_end: f64,
+    looping: bool,
+    /// Loop only while the key is held (`loop_sustain`).
+    loop_sustain: bool,
+    one_shot: bool,
+    gain: f32,
+    pan: (f32, f32),
+    env: f32,
+    stage: Stage,
+    stage_left: f32,
+    attack_step: f32,
+    decay_coef: f32,
+    sustain: f32,
+    release_coef: f32,
+    fade: f32,
+    fade_step: f32,
+    age: u64,
+    group: i64,
+    off_by: Option<i64>,
+    off_fast: bool,
+}
+
+/// The realtime instrument.
+pub struct MultiSamplerInstrument {
+    rate: f32,
+    set: Arc<MultiSampleSet>,
+    shared: MultiSamplerHandle,
+    voices: Box<[Voice; SLOTS]>,
+    clock: u64,
+    /// Per-key round-robin counters.
+    seq: [u32; 128],
+    /// Velocity and start time of each held key, for release triggers.
+    key_vel: [u8; 128],
+    key_on_at: [u64; 128],
+    keys_down: u32,
+    switch: Option<u8>,
+    pedal: bool,
+    cc64: u8,
+    bend: f32,
+    volume: f32,
+    expression: f32,
+    rng: u32,
+    smooth: f32,
+    level: f32,
+    frames_rendered: u64,
+}
+
+impl std::fmt::Debug for MultiSamplerInstrument {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MultiSamplerInstrument")
+            .field("name", &self.set.name)
+            .field("zones", &self.set.zones.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl MultiSamplerInstrument {
+    pub fn new(sample_rate: u32, set: Arc<MultiSampleSet>, shared: MultiSamplerHandle) -> Self {
+        let rate = sample_rate.max(1) as f32;
+        let switch = set.sw_default;
+        Self {
+            rate,
+            set,
+            shared,
+            voices: Box::new([Voice::default(); SLOTS]),
+            clock: 0,
+            seq: [0; 128],
+            key_vel: [0; 128],
+            key_on_at: [0; 128],
+            keys_down: 0,
+            switch,
+            pedal: false,
+            cc64: 0,
+            bend: 0.0,
+            volume: 1.0,
+            expression: 1.0,
+            rng: 0x1234_5678,
+            smooth: smoothing(rate, 0.005),
+            level: 1.0,
+            frames_rendered: 0,
+        }
+    }
+
+    pub fn active_voices(&self) -> usize {
+        self.voices.iter().filter(|v| v.active).count()
+    }
+
+    fn random(&mut self) -> f32 {
+        // xorshift32: deterministic, allocation-free.
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 17;
+        self.rng ^= self.rng << 5;
+        (self.rng >> 8) as f32 / (1u32 << 24) as f32
+    }
+
+    fn fade_out(voice: &mut Voice, rate: f32) {
+        if voice.fade_step <= 0.0 {
+            voice.fade_step = 1.0 / (FAST_FADE_S * rate).max(1.0);
+        }
+    }
+
+    fn release_voice(voice: &mut Voice) {
+        if voice.one_shot {
+            return;
+        }
+        voice.stage = Stage::Release;
+        if voice.loop_sustain {
+            voice.looping = false;
+        }
+    }
+
+    /// Start one zone. `amp` multiplies the zone gain (velocity, rt_decay).
+    fn start_zone(&mut self, zone_index: u32, note: u8, amp: f32) {
+        let set = Arc::clone(&self.set);
+        let zone = &set.zones[zone_index as usize];
+        let r = &zone.region;
+        let sample = &set.samples[zone.sample];
+        let tune_st = MultiSamplerShared::get(&self.shared.tune_st);
+        let release_scale = MultiSamplerShared::get(&self.shared.release_scale);
+
+        // Choke: this zone's group silences voices that are `off_by` it.
+        if r.group != 0 {
+            let rate = self.rate;
+            for voice in self.voices.iter_mut().filter(|v| v.active) {
+                if voice.off_by == Some(r.group) && voice.group != r.group {
+                    if voice.off_fast {
+                        Self::fade_out(voice, rate);
+                    } else {
+                        voice.stage = Stage::Release;
+                    }
+                }
+            }
+        }
+        // Polyphony: fade the oldest voice (releasing ones first) when full.
+        let sounding = self
+            .voices
+            .iter()
+            .filter(|v| v.active && v.fade_step <= 0.0)
+            .count();
+        if sounding >= set.polyphony {
+            let rate = self.rate;
+            if let Some(victim) = self
+                .voices
+                .iter_mut()
+                .filter(|v| v.active && v.fade_step <= 0.0)
+                .min_by_key(|v| (v.stage != Stage::Release, v.age))
+            {
+                Self::fade_out(victim, rate);
+            }
+        }
+        let slot = match self.voices.iter().position(|v| !v.active) {
+            Some(slot) => slot,
+            None => self
+                .voices
+                .iter()
+                .enumerate()
+                .min_by(|a, b| a.1.fade.total_cmp(&b.1.fade))
+                .map_or(0, |(i, _)| i),
+        };
+
+        let pitch_random = if r.pitch_random > 0.0 {
+            (self.random() * 2.0 - 1.0) * r.pitch_random
+        } else {
+            0.0
+        };
+        let amp_random_db = if r.amp_random > 0.0 {
+            self.random() * r.amp_random
+        } else {
+            0.0
+        };
+        let cents = (f32::from(note) - f32::from(r.pitch_keycenter)) * r.pitch_keytrack
+            + (r.transpose as f32 + tune_st) * 100.0
+            + r.tune
+            + pitch_random;
+        let base_step =
+            2.0_f64.powf(f64::from(cents) / 1200.0) * f64::from(sample.rate) / f64::from(self.rate);
+        let frames = sample.frames as f64;
+        let end = r.end.map_or(frames, |e| (e as f64 + 1.0).min(frames));
+        let (loop_start, loop_end, looping) = match r.loop_mode {
+            LoopMode::NoLoop | LoopMode::OneShot => (0.0, 0.0, false),
+            mode => {
+                let file = sample.file_loop;
+                let start = r.loop_start.or(file.map(|l| l.0));
+                let end_point = r.loop_end.or(file.map(|l| l.1));
+                match (start, end_point) {
+                    (Some(s), Some(e)) if e > s && (e as f64) < frames => (
+                        s as f64,
+                        e as f64 + 1.0,
+                        mode != LoopMode::Default || file.is_some(),
+                    ),
+                    _ => (0.0, 0.0, false),
+                }
+            }
+        };
+        let rate = self.rate;
+        let secs = |s: f32| (s * rate).max(1.0);
+        let release = (r.release * release_scale).max(0.002);
+        self.clock += 1;
+        let voice = Voice {
+            active: true,
+            zone: zone_index,
+            note,
+            held: r.trigger != Trigger::Release,
+            pedal: false,
+            pos: (r.offset as f64).min(end - 1.0).max(0.0),
+            base_step,
+            end,
+            loop_start,
+            loop_end,
+            looping,
+            loop_sustain: r.loop_mode == LoopMode::Sustain,
+            one_shot: r.loop_mode == LoopMode::OneShot || r.trigger == Trigger::Release,
+            gain: zone.gain_db_lin * amp * 10.0_f32.powf(-amp_random_db / 20.0),
+            pan: zone.pan,
+            env: 0.0,
+            stage: if r.delay > 0.0 {
+                Stage::Delay
+            } else {
+                Stage::Attack
+            },
+            stage_left: secs(r.delay),
+            attack_step: 1.0 / secs(r.attack),
+            decay_coef: (-(1000.0_f32.ln()) / secs(r.decay)).exp(),
+            sustain: r.sustain / 100.0,
+            release_coef: (-(1000.0_f32.ln()) / secs(release)).exp(),
+            fade: 1.0,
+            fade_step: 0.0,
+            age: self.clock,
+            group: r.group,
+            off_by: r.off_by,
+            off_fast: r.off_fast,
+        };
+        self.voices[slot] = voice;
+    }
+
+    fn velocity_amp(&self, r: &SfzRegion, velocity: u8) -> f32 {
+        let sens = MultiSamplerShared::get(&self.shared.velocity_sens);
+        if let Some(curve) = r.velcurve_gain(velocity) {
+            return 1.0 + (curve - 1.0) * sens;
+        }
+        let track = (r.amp_veltrack / 100.0) * sens;
+        let v = f32::from(velocity.max(1)) / 127.0;
+        if track >= 0.0 {
+            v.powf(2.0 * track)
+        } else {
+            (1.0 - v).max(1.0 / 127.0).powf(-2.0 * track)
+        }
+    }
+
+    fn region_matches(&mut self, r: &SfzRegion, note: u8, velocity: u8, rand: f32) -> Option<f32> {
+        let gain = r.velocity_gain(velocity)?;
+        if r.seq_length > 1 && (self.seq[usize::from(note)] % r.seq_length) + 1 != r.seq_position {
+            return None;
+        }
+        if rand < r.lorand || (r.hirand < 1.0 && rand >= r.hirand) {
+            return None;
+        }
+        if r.sw_last.is_some() && r.sw_last != self.switch {
+            return None;
+        }
+        if self.cc64 < r.locc64 || self.cc64 > r.hicc64 {
+            return None;
+        }
+        match r.trigger {
+            Trigger::First if self.keys_down > 1 => return None,
+            Trigger::Legato if self.keys_down <= 1 => return None,
+            _ => {}
+        }
+        Some(gain)
+    }
+}
+
+#[inline]
+fn read(sample: &ZoneSample, pos: f64) -> (f32, f32) {
+    let i = pos as usize;
+    let t = (pos - i as f64) as f32;
+    let ch = sample.channels;
+    let data = &sample.data;
+    let at = |frame: usize, c: usize| -> f32 {
+        data.get(frame * ch + c)
+            .map_or(0.0, |v| f32::from(*v) / 32768.0)
+    };
+    if ch == 1 {
+        let a = at(i, 0);
+        let b = at(i + 1, 0);
+        let v = a + (b - a) * t;
+        (v, v)
+    } else {
+        let (al, ar) = (at(i, 0), at(i, 1));
+        let (bl, br) = (at(i + 1, 0), at(i + 1, 1));
+        (al + (bl - al) * t, ar + (br - ar) * t)
+    }
+}
+
+impl Instrument for MultiSamplerInstrument {
+    fn render(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let set = Arc::clone(&self.set);
+        let gain_target =
+            MultiSamplerShared::get(&self.shared.gain) * self.volume * self.expression;
+        let bend = f64::from(self.bend);
+        let smooth = self.smooth;
+        left.fill(0.0);
+        right.fill(0.0);
+        for voice in self.voices.iter_mut().filter(|v| v.active) {
+            let zone = &set.zones[voice.zone as usize];
+            let sample = &set.samples[zone.sample];
+            let range = if bend >= 0.0 {
+                zone.region.bend_up
+            } else {
+                -zone.region.bend_down
+            };
+            let step = voice.base_step * 2.0_f64.powf(bend * f64::from(range) / 1200.0);
+            for (out_l, out_r) in left.iter_mut().zip(right.iter_mut()) {
+                match voice.stage {
+                    Stage::Delay => {
+                        voice.stage_left -= 1.0;
+                        if voice.stage_left <= 0.0 {
+                            voice.stage = Stage::Attack;
+                        }
+                        continue;
+                    }
+                    Stage::Attack => {
+                        voice.env += voice.attack_step;
+                        if voice.env >= 1.0 {
+                            voice.env = 1.0;
+                            voice.stage = Stage::Hold;
+                            voice.stage_left = (zone.region.hold * self.rate).max(0.0);
+                        }
+                    }
+                    Stage::Hold => {
+                        voice.stage_left -= 1.0;
+                        if voice.stage_left <= 0.0 {
+                            voice.stage = if zone.region.decay > 0.0 {
+                                Stage::Decay
+                            } else {
+                                Stage::Sustain
+                            };
+                            if voice.stage == Stage::Sustain {
+                                voice.env = voice.sustain;
+                            }
+                        }
+                    }
+                    Stage::Decay => {
+                        voice.env = voice.sustain + (voice.env - voice.sustain) * voice.decay_coef;
+                        if (voice.env - voice.sustain).abs() < 1.0e-4 {
+                            voice.env = voice.sustain;
+                            voice.stage = Stage::Sustain;
+                        }
+                    }
+                    Stage::Sustain => {}
+                    Stage::Release => voice.env *= voice.release_coef,
+                }
+                let (l, r) = read(sample, voice.pos);
+                let level = voice.env * voice.gain * voice.fade;
+                *out_l += l * level * voice.pan.0;
+                *out_r += r * level * voice.pan.1;
+                voice.pos += step;
+                if voice.looping && voice.pos >= voice.loop_end {
+                    voice.pos -= voice.loop_end - voice.loop_start;
+                }
+                if voice.fade_step > 0.0 {
+                    voice.fade -= voice.fade_step;
+                }
+                let ended = voice.pos >= voice.end - 1.0;
+                let silent = voice.fade <= 0.0
+                    || (voice.env < SILENT
+                        && matches!(voice.stage, Stage::Release | Stage::Sustain));
+                if ended || silent {
+                    voice.active = false;
+                    break;
+                }
+            }
+        }
+        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+            self.level += (gain_target - self.level) * smooth;
+            *l *= self.level;
+            *r *= self.level;
+        }
+        self.frames_rendered += left.len() as u64;
+        self.shared.active_voices.store(
+            self.voices.iter().filter(|v| v.active).count(),
+            Ordering::Relaxed,
+        );
+    }
+
+    fn note_on(&mut self, note: u8, velocity: u8) {
+        if velocity == 0 {
+            self.note_off(note);
+            return;
+        }
+        let note = note.min(127);
+        if let Some((lo, hi)) = self.set.sw_range
+            && (lo..=hi).contains(&note)
+        {
+            self.switch = Some(note);
+        }
+        let key = usize::from(note);
+        self.key_vel[key] = velocity;
+        self.key_on_at[key] = self.clock_frames();
+        self.keys_down += 1;
+        // Self-masking: a key restruck while its previous note still rings
+        // (pedal) releases the old note like a real damper would not, but it
+        // keeps voice counts bounded.
+        let rate = self.rate;
+        for voice in self.voices.iter_mut() {
+            if voice.active && voice.note == note && voice.pedal {
+                voice.stage = Stage::Release;
+                let _ = rate;
+            }
+        }
+        let rand = self.random();
+        let set = Arc::clone(&self.set);
+        for &zone in &set.attack_by_key[key] {
+            let region = &set.zones[zone as usize].region;
+            if let Some(xfade) = self.region_matches(region, note, velocity, rand) {
+                let amp = xfade * self.velocity_amp(region, velocity);
+                self.start_zone(zone, note, amp);
+            }
+        }
+        self.seq[key] = self.seq[key].wrapping_add(1);
+    }
+
+    fn note_off(&mut self, note: u8) {
+        let note = note.min(127);
+        let key = usize::from(note);
+        if self.key_vel[key] == 0 {
+            return;
+        }
+        self.keys_down = self.keys_down.saturating_sub(1);
+        let pedal = self.pedal;
+        for voice in self.voices.iter_mut() {
+            if voice.active && voice.held && voice.note == note {
+                voice.held = false;
+                if pedal {
+                    voice.pedal = true;
+                } else {
+                    Self::release_voice(voice);
+                }
+            }
+        }
+        // Release triggers fire when the key goes up.
+        let velocity = self.key_vel[key];
+        let held_s = (self.clock_frames().saturating_sub(self.key_on_at[key])) as f32 / self.rate;
+        self.key_vel[key] = 0;
+        let rand = self.random();
+        let set = Arc::clone(&self.set);
+        for &zone in &set.release_by_key[key] {
+            let region = &set.zones[zone as usize].region;
+            if let Some(xfade) = self.region_matches(region, note, velocity, rand) {
+                let decay_db = region.rt_decay * held_s;
+                let amp =
+                    xfade * self.velocity_amp(region, velocity) * 10.0_f32.powf(-decay_db / 20.0);
+                if amp > SILENT {
+                    self.start_zone(zone, note, amp);
+                }
+            }
+        }
+    }
+
+    fn pitch_bend(&mut self, value: u16) {
+        // -1..=1; each region scales it by its own bend_up / bend_down.
+        self.bend = (f32::from(value.min(16_383)) - 8192.0) / 8192.0;
+    }
+
+    fn control_change(&mut self, controller: u8, value: u8) {
+        let normal = f32::from(value.min(127)) / 127.0;
+        match controller {
+            7 => self.volume = normal * normal,
+            11 => self.expression = normal * normal,
+            64 => {
+                let previous = self.cc64;
+                self.cc64 = value;
+                self.pedal_noise(previous, value);
+                let down = value >= 64;
+                if self.pedal && !down {
+                    for voice in self.voices.iter_mut().filter(|v| v.active && v.pedal) {
+                        voice.pedal = false;
+                        Self::release_voice(voice);
+                    }
+                }
+                self.pedal = down;
+            }
+            120 => {
+                for voice in self.voices.iter_mut() {
+                    voice.active = false;
+                }
+            }
+            123 => self.all_notes_off(),
+            _ => {}
+        }
+    }
+
+    fn program_change(&mut self, _program: u8) {}
+
+    fn all_notes_off(&mut self) {
+        for voice in self.voices.iter_mut().filter(|v| v.active) {
+            voice.held = false;
+            voice.pedal = false;
+            voice.one_shot = false;
+            Self::release_voice(voice);
+        }
+        self.pedal = false;
+        self.keys_down = 0;
+        self.key_vel = [0; 128];
+    }
+
+    fn reset(&mut self) {
+        for voice in self.voices.iter_mut() {
+            voice.active = false;
+        }
+        self.pedal = false;
+        self.cc64 = 0;
+        self.keys_down = 0;
+        self.key_vel = [0; 128];
+        self.bend = 0.0;
+        self.volume = 1.0;
+        self.expression = 1.0;
+        self.switch = self.set.sw_default;
+    }
+}
+
+impl MultiSamplerInstrument {
+    /// Start the pedal-noise regions whose `on_locc64..=on_hicc64` range the
+    /// pedal has just moved into.
+    fn pedal_noise(&mut self, previous: u8, value: u8) {
+        let set = Arc::clone(&self.set);
+        let rand = self.random();
+        for &zone in &set.pedal_zones {
+            let r = &set.zones[zone as usize].region;
+            let Some((lo, hi)) = r.on_cc64 else { continue };
+            let inside = |v: u8| (lo..=hi).contains(&v);
+            if !inside(value) || inside(previous) {
+                continue;
+            }
+            if rand < r.lorand || (r.hirand < 1.0 && rand >= r.hirand) {
+                continue;
+            }
+            let note = r.pitch_keycenter.min(127);
+            let velocity = 100;
+            let Some(xfade) = r.velocity_gain(velocity) else {
+                continue;
+            };
+            let amp = xfade * self.velocity_amp(r, velocity);
+            self.start_zone(zone, note, amp);
+            if let Some(voice) = self
+                .voices
+                .iter_mut()
+                .filter(|v| v.active && v.zone == zone)
+                .max_by_key(|v| v.age)
+            {
+                voice.held = false;
+                voice.one_shot = true;
+            }
+        }
+    }
+
+    /// Frames rendered so far; release triggers use it for `rt_decay`.
+    fn clock_frames(&self) -> u64 {
+        self.frames_rendered
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tone(frames: usize, rate: u32, value: i16) -> ZoneSample {
+        ZoneSample {
+            path: PathBuf::from("t.wav"),
+            data: vec![value; frames].into(),
+            channels: 1,
+            rate,
+            frames,
+            file_loop: None,
+        }
+    }
+
+    fn region(text: &str) -> SfzRegion {
+        daw_core::sfz::parse_sfz(&format!("<region> sample=t.wav {text}"), &mut |_| None)
+            .unwrap()
+            .regions
+            .remove(0)
+    }
+
+    fn render(inst: &mut MultiSamplerInstrument, frames: usize) -> f32 {
+        let mut l = vec![0.0; frames];
+        let mut r = vec![0.0; frames];
+        inst.render(&mut l, &mut r);
+        l.iter().fold(0.0_f32, |m, v| m.max(v.abs()))
+    }
+
+    fn instrument(
+        regions: Vec<(SfzRegion, usize)>,
+        samples: Vec<ZoneSample>,
+    ) -> MultiSamplerInstrument {
+        let set = Arc::new(MultiSampleSet::from_parts("t", regions, samples));
+        // Unity gain, so levels in the tests read as sample values.
+        let shared = MultiSamplerShared::new(&daw_core::MultiSamplerState {
+            gain: 1.0,
+            ..Default::default()
+        });
+        MultiSamplerInstrument::new(48_000, set, shared)
+    }
+
+    #[test]
+    fn key_and_velocity_ranges_pick_zones() {
+        let mut inst = instrument(
+            vec![
+                (region("lokey=60 hikey=60 hivel=63 amp_veltrack=0"), 0),
+                (region("lokey=60 hikey=60 lovel=64 amp_veltrack=0"), 1),
+            ],
+            vec![tone(48_000, 48_000, 8_000), tone(48_000, 48_000, 16_000)],
+        );
+        inst.note_on(61, 100);
+        assert_eq!(render(&mut inst, 256), 0.0, "no zone on key 61");
+        inst.note_on(60, 30);
+        render(&mut inst, 64);
+        let soft = render(&mut inst, 256);
+        inst.all_notes_off();
+        inst.reset();
+        inst.note_on(60, 120);
+        render(&mut inst, 64);
+        let loud = render(&mut inst, 256);
+        assert!((soft - 8_000.0 / 32768.0).abs() < 0.01, "{soft}");
+        assert!((loud - 16_000.0 / 32768.0).abs() < 0.01, "{loud}");
+    }
+
+    #[test]
+    fn round_robin_alternates() {
+        let mut inst = instrument(
+            vec![
+                (
+                    region("key=60 seq_length=2 seq_position=1 amp_veltrack=0"),
+                    0,
+                ),
+                (
+                    region("key=60 seq_length=2 seq_position=2 amp_veltrack=0"),
+                    1,
+                ),
+            ],
+            vec![tone(4_800, 48_000, 8_000), tone(4_800, 48_000, 16_000)],
+        );
+        let mut peaks = Vec::new();
+        for _ in 0..4 {
+            inst.reset();
+            inst.note_on(60, 100);
+            render(&mut inst, 64);
+            peaks.push((render(&mut inst, 128) * 32768.0).round() as i32);
+            inst.note_off(60);
+        }
+        assert_eq!(peaks, vec![8_000, 16_000, 8_000, 16_000]);
+    }
+
+    #[test]
+    fn wav_with_long_pcm_fmt_chunk_decodes() {
+        // 20-byte fmt chunk (cbSize = 2), which symphonia rejects.
+        let mut wav = Vec::new();
+        let samples: [i16; 4] = [0, 16_384, -16_384, 32_767];
+        let data: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(4 + 28 + 8 + data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&20_u32.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1_u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&44_100_u32.to_le_bytes());
+        wav.extend_from_slice(&88_200_u32.to_le_bytes());
+        wav.extend_from_slice(&2_u16.to_le_bytes());
+        wav.extend_from_slice(&16_u16.to_le_bytes());
+        wav.extend_from_slice(&[0, 0, 0, 0]);
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&data);
+        let path = std::env::temp_dir().join(format!("rusty-fmt20-{}.wav", std::process::id()));
+        std::fs::write(&path, &wav).unwrap();
+        let sample = decode_zone_sample(&path);
+        std::fs::remove_file(&path).unwrap();
+        let sample = sample.unwrap();
+        assert_eq!(
+            (sample.channels, sample.rate, sample.frames),
+            (1, 44_100, 4)
+        );
+        assert_eq!(sample.data[1], 16_384);
+    }
+
+    #[test]
+    fn pedal_noise_and_velocity_curve() {
+        let mut inst = instrument(
+            vec![
+                (region("key=60 amp_velcurve_1=0.5 amp_velcurve_127=0.5"), 0),
+                (region("on_locc64=64 on_hicc64=127 amp_veltrack=0"), 1),
+            ],
+            vec![tone(48_000, 48_000, 16_000), tone(4_800, 48_000, 16_000)],
+        );
+        inst.note_on(60, 127);
+        let peak = render(&mut inst, 2_048);
+        assert!(
+            (peak - 0.5 * 16_000.0 / 32_768.0).abs() < 0.03,
+            "curve sets level, got {peak}"
+        );
+        assert_eq!(
+            inst.active_voices(),
+            1,
+            "pedal regions do not play from keys"
+        );
+        inst.control_change(64, 127);
+        assert_eq!(inst.active_voices(), 2, "pedal down plays the pedal noise");
+        inst.control_change(64, 100);
+        assert_eq!(
+            inst.active_voices(),
+            2,
+            "moving within the range does not retrigger"
+        );
+    }
+
+    #[test]
+    fn sustain_pedal_holds_and_release_triggers_fire() {
+        let mut inst = instrument(
+            vec![
+                (region("key=60 amp_veltrack=0 ampeg_release=0.01"), 0),
+                (region("key=60 trigger=release amp_veltrack=0"), 1),
+            ],
+            vec![tone(96_000, 48_000, 8_000), tone(4_800, 48_000, 4_000)],
+        );
+        inst.control_change(64, 127);
+        inst.note_on(60, 100);
+        render(&mut inst, 256);
+        inst.note_off(60);
+        assert_eq!(
+            inst.active_voices(),
+            2,
+            "pedal holds the note and the release sample starts"
+        );
+        render(&mut inst, 9_600);
+        assert!(
+            render(&mut inst, 256) > 0.2,
+            "still sounding under the pedal"
+        );
+        inst.control_change(64, 0);
+        render(&mut inst, 4_800);
+        assert_eq!(inst.active_voices(), 0);
+    }
+
+    #[test]
+    fn choke_groups_cut_open_hats() {
+        let mut inst = instrument(
+            vec![
+                (region("key=46 group=1 off_by=2 amp_veltrack=0"), 0),
+                (region("key=42 group=2 amp_veltrack=0"), 0),
+            ],
+            vec![tone(96_000, 48_000, 8_000)],
+        );
+        inst.note_on(46, 100);
+        render(&mut inst, 256);
+        inst.note_on(42, 100);
+        render(&mut inst, 1_000);
+        assert_eq!(inst.active_voices(), 1, "closed hat chokes the open hat");
+    }
+
+    #[test]
+    fn pitch_follows_key_and_sample_rate() {
+        let mut inst = instrument(
+            vec![(region("lokey=0 hikey=127 pitch_keycenter=60"), 0)],
+            vec![tone(1_000, 24_000, 1)],
+        );
+        inst.note_on(72, 100);
+        let voice = inst.voices.iter().find(|v| v.active).unwrap();
+        assert!(
+            (voice.base_step - 1.0).abs() < 1.0e-9,
+            "octave up at half the rate = 1.0, got {}",
+            voice.base_step
+        );
+    }
+}

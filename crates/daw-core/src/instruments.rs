@@ -296,6 +296,12 @@ pub const NATIVE_DEVICES: &[NativeDeviceInfo] = &[
         category: InstrumentCategory::ClassicSynths,
         summary: "Plays one sample across the keyboard with envelope, loop and filter.",
     },
+    NativeDeviceInfo {
+        bank: crate::multisampler::MULTISAMPLER_BANK,
+        name: "MULTI-SAMPLER",
+        category: InstrumentCategory::PianosKeys,
+        summary: "Plays a multisampled SFZ instrument from the factory library: key and velocity zones, round robins, release samples and the sustain pedal.",
+    },
 ];
 
 /// Look up a native device by its sentinel bank id.
@@ -325,6 +331,9 @@ pub struct BuiltinInstrument {
     /// SAMPLER settings. Only set when `bank` is `SAMPLER_BANK`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampler: Option<crate::sampler::SamplerState>,
+    /// MULTI-SAMPLER settings. Only set when `bank` is `MULTISAMPLER_BANK`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multisampler: Option<crate::multisampler::MultiSamplerState>,
 }
 
 impl BuiltinInstrument {
@@ -336,6 +345,7 @@ impl BuiltinInstrument {
             drum_rack: None,
             native_params: None,
             sampler: None,
+            multisampler: None,
         }
     }
 
@@ -373,6 +383,17 @@ impl BuiltinInstrument {
             ..Self::new(
                 crate::drum_rack::SAMPLER_BANK,
                 crate::drum_rack::SAMPLER_BANK,
+            )
+        }
+    }
+
+    /// A native MULTI-SAMPLER assignment.
+    pub fn multisampler(state: crate::multisampler::MultiSamplerState) -> Self {
+        Self {
+            multisampler: Some(state),
+            ..Self::new(
+                crate::multisampler::MULTISAMPLER_BANK,
+                crate::multisampler::MULTISAMPLER_BANK,
             )
         }
     }
