@@ -1074,6 +1074,32 @@ impl RenderEngine {
         }
     }
 
+    /// Advance every running ramp over the next `len` frames exactly as
+    /// [`Self::advance_gain_ramps`] would once per frame, writing each
+    /// frame's value into the node's ramp curve for the block. A ramp that
+    /// ends inside the block holds its target. Realtime-safe.
+    fn fill_ramp_curves(&mut self, len: usize) {
+        for index in 0..self.gain_ramps.len() {
+            let Some(mut ramp) = self.gain_ramps[index] else {
+                continue;
+            };
+            let mut done = false;
+            let found =
+                self.graph
+                    .fill_ramp_curve(ramp.node, ramp.param == RampParam::Pan, len, || {
+                        if done || ramp.remaining <= 1 {
+                            done = true;
+                            ramp.target
+                        } else {
+                            ramp.next_gain += ramp.step;
+                            ramp.remaining -= 1;
+                            ramp.next_gain
+                        }
+                    });
+            self.gain_ramps[index] = (found && !done).then_some(ramp);
+        }
+    }
+
     fn next_stereo_frame(&mut self) -> StereoFrame {
         self.dispatch_due();
         self.advance_gain_ramps();
@@ -1152,10 +1178,11 @@ impl RenderEngine {
     }
 
     /// Frames that can render as one block from here: up to `limit`, cut at
-    /// the next queued command and at the loop end. Returns 1 while a ramp or
-    /// a live-swap crossfade runs, so those stay per-frame.
+    /// the next queued command and at the loop end. Returns 1 while a
+    /// live-swap crossfade runs, so that stays per-frame. Gain and pan ramps
+    /// render inside blocks (see [`Self::fill_ramp_curves`]).
     fn block_len(&self, limit: usize) -> usize {
-        if self.fading.is_some() || self.gain_ramps.iter().any(Option::is_some) {
+        if self.fading.is_some() {
             return 1;
         }
         let mut len = limit.min(crate::graph::MAX_BLOCK) as u64;
@@ -1237,6 +1264,7 @@ impl RenderEngine {
             self.block[0] = self.next_stereo_frame();
             return 1;
         }
+        self.fill_ramp_curves(len);
         if self.playing {
             self.render_graph_block(len, true);
             let frames = len as u64;
@@ -1254,6 +1282,7 @@ impl RenderEngine {
         } else {
             self.block[..len].fill(StereoFrame::ZERO);
         }
+        self.graph.clear_ramp_curves();
         self.engine_frame = self.engine_frame.saturating_add(len as u64);
         len
     }
