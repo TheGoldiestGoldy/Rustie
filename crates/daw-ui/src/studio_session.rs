@@ -42,9 +42,9 @@ impl Studio {
             .iter()
             .map(|t| t.session_slots.len())
             .sum::<usize>()
-            >= MAX_CLIPS
+            >= MAX_SESSION_CLIPS
         {
-            self.error = Some("Session clip limit reached (48)".into());
+            self.error = Some(format!("Session clip limit reached ({MAX_SESSION_CLIPS})"));
             return;
         }
         let Some(track) = self.project.track_mut(track_id) else {
@@ -94,8 +94,8 @@ impl Studio {
     }
 
     fn import_audio_cell(&mut self, track_id: u64, scene: Option<u64>, path: PathBuf) {
-        if self.visible_clip_count() >= MAX_CLIPS {
-            self.error = Some("Clip limit reached (48)".into());
+        if self.visible_clip_count() >= self.visible_clip_limit() {
+            self.error = Some(format!("Clip limit reached ({})", self.visible_clip_limit()));
             return;
         }
         let decoded = self.decode_cached(&path);

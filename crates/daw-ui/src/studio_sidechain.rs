@@ -420,8 +420,8 @@ mod sidechain_tests {
         let self_keyed = bass_energy(&mut studio);
         studio.project.tracks[1].effects[0].sidechain = Some(daw_core::SidechainConfig::new(1));
         let graph = studio.compiled_graph_with_live(false).unwrap();
-        let kick_node = Studio::clip_audio_node(11).unwrap();
-        assert!(graph.has_sidechain(kick_node, Studio::clip_audio_node(21).unwrap()));
+        let kick_node = Studio::track_audio_node(1).unwrap();
+        assert!(graph.has_sidechain(kick_node, Studio::track_audio_node(2).unwrap()));
         assert!(graph.has_sidechain(kick_node, Studio::track_midi_node(3).unwrap()));
         let ducked = bass_energy(&mut studio);
         let reduction_db = 10.0 * (self_keyed / ducked).log10();

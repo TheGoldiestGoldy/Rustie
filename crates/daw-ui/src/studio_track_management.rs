@@ -131,8 +131,8 @@ impl Studio {
                 }
             }
             TrackAction::NewGroup(member) => {
-                if self.project.tracks.len() >= 48 {
-                    self.error = Some("Maximum 48 tracks and groups".into());
+                if self.project.tracks.len() >= MAX_TRACKS {
+                    self.error = Some(format!("Maximum {MAX_TRACKS} tracks and groups"));
                     return;
                 }
                 let id = self.next_id;
