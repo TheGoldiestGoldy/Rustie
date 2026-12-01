@@ -24,3 +24,4 @@
 - There is no native PipeWire backend yet; on PipeWire systems Rusty uses PulseAudio or JACK through PipeWire's compatibility layers.
 - The xrun counter cannot see dropouts that the backend hides (some PulseAudio setups absorb them in a large server buffer).
 - Device return is detected by name; a device that comes back under a different name needs a manual choice.
+- Arrangement notes and automation now play from the audio engine (maturity 2, first stage). Still to come in brief 2: WAV export does not yet use this engine path (it skips volume and pan automation), the loop wrap has no crossfade, sidechain keys get no latency compensation, and live MIDI input is still applied once per audio buffer rather than at its exact time. Controller lanes are still pre-expanded into steps every 1/128 note. Editing automation or swing while playing re-applies controller and automation values at the playhead; a note that the edit makes held at the playhead starts there.

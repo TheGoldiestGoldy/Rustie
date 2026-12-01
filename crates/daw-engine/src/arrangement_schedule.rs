@@ -47,8 +47,19 @@ impl AutomationCurve {
         self.points.last().map(|p| p.1)
     }
 
-    fn next_point_after(&self, frame: u64) -> Option<(u64, f32)> {
+    /// First point strictly after `frame`.
+    pub fn next_point_after(&self, frame: u64) -> Option<(u64, f32)> {
         self.points.iter().copied().find(|(at, _)| *at > frame)
+    }
+
+    /// Command that sets this curve's parameter to `value` now.
+    pub fn set_command(&self, value: f32) -> EngineCommand {
+        self.set(value)
+    }
+
+    /// Command that ramps this curve's parameter to `value` over `frames`.
+    pub fn ramp_command(&self, value: f32, frames: u64) -> EngineCommand {
+        self.ramp(value, frames)
     }
 
     fn set(&self, value: f32) -> EngineCommand {
@@ -83,7 +94,7 @@ impl AutomationCurve {
 
 /// Sorted arrangement events plus the automation curves that produced the
 /// ramp events among them, so playback can start or wrap anywhere.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ArrangementSchedule {
     events: Vec<TimedCommand>,
     curves: Vec<AutomationCurve>,
@@ -192,6 +203,16 @@ impl ArrangementSchedule {
             }
         }
         state.into_iter().map(|(_, command)| command).collect()
+    }
+
+    /// Setup commands repeated at every chase (see [`Self::with_setup`]).
+    pub fn setup(&self) -> &[EngineCommand] {
+        &self.setup
+    }
+
+    /// Every moved controller's `(node, key)` and rest command.
+    pub fn rest_commands(&self) -> &[((u32, u16), EngineCommand)] {
+        &self.controllers
     }
 
     pub fn curves(&self) -> &[AutomationCurve] {

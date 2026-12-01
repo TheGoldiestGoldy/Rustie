@@ -16,12 +16,13 @@ use daw_core::{
     load_project_bytes, resolve_preset,
 };
 use daw_engine::{
-    ArrangementSchedule, AudioDriver, DriverConfig, DrumRackHandle, DrumRackInstrument,
-    DrumRackShared, EngineCommand, GraphBuilder, LNF1_INSTRUMENT_BANK, Lnf1Instrument, Lnf1Page,
-    Lnf1ParamHandle, Lnf1ParamStore, NodeSpec, SamplerHandle, SamplerInstrument, SamplerShared,
-    ScheduleCursor, SoundFontBank, SoundFontHandle, SoundFontInstrument, SoundFontTone, Source,
-    StereoFrame, build_synth_with_tone, decode_to_source, driver::Backend, effects::EffectRack,
-    live_plugin::LivePluginControl, load_sound_font, monitor::RecordingMonitor,
+    ArrangementSchedule, ArrangementSequencer, AudioDriver, DriverConfig, DrumRackHandle,
+    DrumRackInstrument, DrumRackShared, EngineCommand, GraphBuilder, LNF1_INSTRUMENT_BANK,
+    Lnf1Instrument, Lnf1Page, Lnf1ParamHandle, Lnf1ParamStore, NodeSpec, SamplerHandle,
+    SamplerInstrument, SamplerShared, SoundFontBank, SoundFontHandle, SoundFontInstrument,
+    SoundFontTone, Source, StereoFrame, build_synth_with_tone, decode_to_source, driver::Backend,
+    effects::EffectRack, live_plugin::LivePluginControl, load_sound_font,
+    monitor::RecordingMonitor,
 };
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 
@@ -220,8 +221,8 @@ pub struct Studio {
     seek_preview_frame: Option<u64>,
     arrangement_seek_revision: u64,
     pending_arrangement_seek: Option<u64>,
-    /// A live graph swap was sent and not yet adopted; MIDI scheduling
-    /// waits for its rebase point.
+    /// A live graph swap was sent and not yet adopted; the playhead display
+    /// rebases at its swap point once it is.
     live_swap_pending: bool,
     arrangement_plain_press: bool,
     playing: bool,
@@ -309,11 +310,15 @@ pub struct Studio {
     clip_resize_drag: Option<ClipTrimEdge>,
     clip_resize_preview: Option<(u64, f32)>,
     clip_clipboard: Vec<(u64, Clip)>,
-    /// Arrangement notes and automation for the current playback.
+    /// Arrangement notes and automation the engine's sequencer plays now.
     schedule: ArrangementSchedule,
-    /// Walks `schedule` from the play position, unrolling the loop bracket.
-    schedule_cursor: Option<ScheduleCursor>,
+    /// Build counter for sequencers sent to the engine (newest wins there).
+    sequencer_revision: u64,
+    /// Where the engine's unwrapped timeline was last rebased (play, seek,
+    /// live swap) and the loop bracket in force then, to fold the timeline
+    /// back into project frames for the playhead.
     play_project_start: u64,
+    display_loop: Option<(u64, u64)>,
     /// Loop bracket drag on the ruler: (anchor beat, current beat).
     loop_drag: Option<LoopDrag>,
     /// Automation breakpoint being dragged: (track, lane, point index).
@@ -430,8 +435,8 @@ impl Studio {
             self.arrangement_seek_revision = revision;
             self.pending_arrangement_seek = Some(frame);
             self.playhead_frame = frame;
-            self.prepare_arrangement_midi(frame);
-            self.schedule_midi_ahead();
+            // The engine's sequencer chases at the seek point by itself.
+            self.rebase_display(frame);
         } else {
             self.playhead_frame = frame;
             self.restart_for_edit();
@@ -439,16 +444,28 @@ impl Studio {
         self.status = format!("Seek: {}", self.time_display());
     }
 
-    /// Restart the arrangement schedule at `frame`. The cursor first emits
-    /// the chase (held notes, automation values) at `frame`, then the
-    /// events after it, repeating the loop bracket when one applies.
-    fn prepare_arrangement_midi(&mut self, frame: u64) {
+    /// The engine rebased its timeline at `frame` (play, seek, live swap).
+    fn rebase_display(&mut self, frame: u64) {
         self.play_project_start = frame;
-        self.schedule_cursor = Some(ScheduleCursor::new(
-            &self.schedule,
-            frame,
-            self.playback_loop_frames(),
-        ));
+        self.display_loop = self.playback_loop_frames();
+    }
+
+    /// Project frame of the engine's unwrapped timeline frame, repeating the
+    /// loop bracket the way the engine wraps: only when playback started
+    /// before the loop's end.
+    fn fold_timeline(timeline: u64, play_start: u64, loop_range: Option<(u64, u64)>) -> u64 {
+        match loop_range {
+            Some((start, end)) if end > start && play_start < end && timeline >= end => {
+                start + (timeline - end) % (end - start)
+            }
+            _ => timeline,
+        }
+    }
+
+    /// Wrap `schedule` in a sequencer for the engine, newer than any sent.
+    fn arrangement_sequencer(&mut self, schedule: &ArrangementSchedule) -> ArrangementSequencer {
+        self.sequencer_revision += 1;
+        ArrangementSequencer::new(schedule).with_revision(self.sequencer_revision)
     }
 
     /// Synchronous construction for tests. The app itself starts through
@@ -723,7 +740,8 @@ impl Studio {
             clip_resize_preview: None,
             clip_clipboard: Vec::new(),
             schedule: ArrangementSchedule::default(),
-            schedule_cursor: None,
+            sequencer_revision: 0,
+            display_loop: None,
             play_project_start: 0,
             loop_drag: None,
             automation_drag: None,
@@ -1559,19 +1577,24 @@ impl Studio {
             }
         }
         let compiled = self.compiled_graph();
-        let Some(graph) = self.apply_error(compiled) else {
+        let Some(mut graph) = self.apply_error(compiled) else {
             self.playing = false;
             return;
         };
+        // Arrangement notes and automation play from inside the graph.
+        self.schedule = self.compiled_arrangement_schedule();
+        if self.view == View::Arrangement {
+            let schedule = std::mem::take(&mut self.schedule);
+            graph.set_sequencer(self.arrangement_sequencer(&schedule));
+            self.schedule = schedule;
+        }
         let config = self.driver_config();
         let acquired = self.acquire_driver(graph, &config);
         let Some(mut driver) = self.apply_error(acquired) else {
             self.playing = false;
             return;
         };
-        self.schedule = self.compiled_arrangement_schedule();
-        self.schedule_cursor = None;
-        self.play_project_start = self.playhead_frame;
+        self.rebase_display(self.playhead_frame);
         self.pending_arrangement_seek = None;
         let _ = driver
             .controller()
@@ -1592,10 +1615,7 @@ impl Studio {
         self.watchdog_last_change = Instant::now();
         self.driver = Some(driver);
         self.playing = true;
-        if self.playback_view == View::Arrangement {
-            self.prepare_arrangement_midi(self.playhead_frame);
-        }
-        self.schedule_midi_ahead();
+        self.playback_upkeep();
         self.status = "Playing through the native audio engine".into();
     }
 
@@ -1613,7 +1633,6 @@ impl Studio {
         self.midi_reset_routing();
         self.playing = false;
         self.schedule = ArrangementSchedule::default();
-        self.schedule_cursor = None;
         self.status = if finishing_audio_take {
             format!("Paused • {}", self.status)
         } else {
@@ -1635,7 +1654,6 @@ impl Studio {
         self.session_meters.clear();
         self.playhead_frame = 0;
         self.schedule = ArrangementSchedule::default();
-        self.schedule_cursor = None;
         self.status = if finishing_audio_take {
             format!("Stopped • {}", self.status)
         } else {
@@ -1677,35 +1695,12 @@ impl Studio {
         }
     }
 
-    fn schedule_midi_ahead(&mut self) {
-        if !self.playing {
-            return;
-        }
-        if self.playback_view == View::Session {
+    /// UI-side playback upkeep each frame. Arrangement events play from the
+    /// engine's sequencer, so only Session launches need the UI thread.
+    fn playback_upkeep(&mut self) {
+        if self.playing && self.playback_view == View::Session {
             self.sync_session_active();
-            return;
         }
-        if self.live_swap_pending {
-            return;
-        }
-        let Some(driver) = self.driver.as_mut() else {
-            return;
-        };
-        let now = self.pending_arrangement_seek.unwrap_or_else(|| {
-            driver
-                .controller()
-                .telemetry()
-                .timeline_frame
-                .load(Ordering::Relaxed)
-        });
-        let horizon = now.saturating_add(self.sample_rate as u64 * 2);
-        let Some(cursor) = self.schedule_cursor.as_mut() else {
-            return;
-        };
-        let controller = driver.controller();
-        cursor.drain_until(&self.schedule, horizon, |frame, command| {
-            controller.schedule_arrangement(frame, command).is_ok()
-        });
     }
 
     fn volume_changed(&mut self, _track_id: u64) {
@@ -2494,14 +2489,12 @@ impl eframe::App for Studio {
                 let seek_rendered = telemetry.arrangement_seek_revision.load(Ordering::Acquire)
                     == self.arrangement_seek_revision;
                 if seek_rendered && self.live_swap_pending {
-                    // The live swap was adopted: reschedule MIDI from the
-                    // rebase point with the edited schedule.
+                    // The live swap was adopted: the engine rebased its
+                    // timeline at the swap point (and chased there).
                     self.live_swap_pending = false;
                     let frame = telemetry.live_swap_frame.load(Ordering::Relaxed);
-                    let cursor =
-                        ScheduleCursor::new(&self.schedule, frame, self.playback_loop_frames());
                     self.play_project_start = frame;
-                    self.schedule_cursor = Some(cursor);
+                    self.display_loop = self.playback_loop_frames();
                 }
                 if self.playback_view != View::Arrangement || seek_rendered {
                     self.pending_arrangement_seek = None;
@@ -2515,10 +2508,11 @@ impl eframe::App for Studio {
                             self.sample_rate,
                         )
                         .max(self.play_project_start);
-                        self.playhead_frame = self
-                            .schedule_cursor
-                            .as_ref()
-                            .map_or(timeline, |cursor| cursor.project_frame_of(timeline));
+                        self.playhead_frame = Self::fold_timeline(
+                            timeline,
+                            self.play_project_start,
+                            self.display_loop,
+                        );
                     } else {
                         self.playhead_frame = Self::displayed_playhead_frame(
                             telemetry.project_frame.load(Ordering::Relaxed),
@@ -2560,7 +2554,7 @@ impl eframe::App for Studio {
                     self.status = "Audio device stopped delivering buffers".into();
                 }
             } else {
-                self.schedule_midi_ahead();
+                self.playback_upkeep();
             }
             ctx.request_repaint_after(Duration::from_millis(32));
         }

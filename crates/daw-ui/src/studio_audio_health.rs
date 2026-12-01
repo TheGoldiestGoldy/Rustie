@@ -49,6 +49,8 @@ struct DeviceProbe {
 struct AudioHealthState {
     /// Xruns already logged for the current stream.
     logged_xruns: u64,
+    /// Commands the engine's queues dropped, already reported.
+    logged_dropped: u64,
     /// Telemetry identity, so a new stream restarts the log count.
     stream: usize,
     /// Set after a caught render panic until the user restarts audio.
@@ -158,6 +160,14 @@ impl Studio {
         if stream != self.audio_health.stream {
             self.audio_health.stream = stream;
             self.audio_health.logged_xruns = 0;
+            self.audio_health.logged_dropped = 0;
+        }
+        let dropped = dropped_commands(&telemetry);
+        if dropped > self.audio_health.logged_dropped {
+            eprintln!("[{}] audio command queue full: {} dropped, {dropped} total",
+                unix_now(), dropped - self.audio_health.logged_dropped);
+            self.status = format!("Audio engine queue full: {dropped} commands dropped");
+            self.audio_health.logged_dropped = dropped;
         }
         let xruns = health.xruns.load(Ordering::Relaxed);
         if xruns > self.audio_health.logged_xruns {
@@ -284,12 +294,33 @@ impl Studio {
             telemetry.health.reset_xruns();
             self.audio_health.logged_xruns = 0;
         }
+        let dropped = dropped_commands(&telemetry);
+        if dropped > 0 {
+            ui.add(egui::Label::new(egui::RichText::new(format!("DROPPED {dropped}")).small()
+                .color(Color32::from_rgb(255, 149, 141))))
+                .help("DROPPED", "Commands the audio engine could not take because its queue was full, such as a flood of live MIDI or fader moves. Arrangement notes and automation never use this queue. It should stay hidden; if it shows up, note what you were doing.");
+        }
     }
+}
+
+/// Commands lost to a full UI→engine queue or a full scheduled-event store.
+fn dropped_commands(telemetry: &daw_engine::EngineTelemetry) -> u64 {
+    telemetry.queue_overflows.load(Ordering::Relaxed)
+        + telemetry.pending_overflows.load(Ordering::Relaxed)
 }
 
 #[cfg(test)]
 mod audio_health_tests {
     use super::*;
+
+    #[test]
+    fn dropped_commands_add_both_engine_queues() {
+        let telemetry = daw_engine::EngineTelemetry::default();
+        assert_eq!(dropped_commands(&telemetry), 0);
+        telemetry.queue_overflows.store(3, Ordering::Relaxed);
+        telemetry.pending_overflows.store(2, Ordering::Relaxed);
+        assert_eq!(dropped_commands(&telemetry), 5);
+    }
 
     #[test]
     fn buffer_sizes_include_32_save_and_reload_and_show_latency() {

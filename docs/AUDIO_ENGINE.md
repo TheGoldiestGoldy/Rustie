@@ -28,7 +28,7 @@ UI / control thread
 ## Implemented foundations
 
 - Lock-free `rtrb` single producer/single consumer command queue capacity **1,024**.
-- Fixed pending staging capacity **1,024** commands, **64** simultaneous linear gain ramps.
+- Fixed pending staging capacity **1,024** commands (UI actions, live MIDI and Session events; Arrangement events use the sequencer instead), **64** simultaneous linear gain ramps. Overflow of either queue shows as DROPPED in the status bar.
 - Node routing graph with up to **64** nodes and declared latency delay buffers; calculated PDC does **not** prove correct external plugin latency handling.
 - Simple built-in 16-voice sine synth; not a production sample/synthesis engine.
 - PCM output through CPAL 0.18.2; enumerates native **ALSA**, **PulseAudio**, **JACK** hosts where present.
@@ -58,9 +58,17 @@ Limits: 128 tracks and 4,096 Arrangement clips per project (`daw_core::session::
 
 ## Live edits (maturity 1, first stage)
 
-While the Arrangement plays, an edit no longer stops the transport. The UI compiles a new graph and sends it with `Controller::replace_graph_live(graph, revision)`. The callback adopts it without stopping, crossfades from the old graph over `LIVE_SWAP_FADE_FRAMES` (256 frames, about 5 ms), keeps play state, position, loop and queued commands (same epoch, node ids keep their meaning), drops queued arrangement events, and rebases the arrangement clock at the swap frame (`EngineTelemetry::live_swap_frame`, revision published as the arrangement seek revision). The UI then reschedules MIDI from that frame, chasing held notes and automation. The old graph returns through the `retired` ring after the fade. No allocation on the audio thread (`rt_no_alloc.rs`).
+While the Arrangement plays, an edit no longer stops the transport. The UI compiles a new graph and sends it with `Controller::replace_graph_live(graph, revision)`. The callback adopts it without stopping, crossfades from the old graph over `LIVE_SWAP_FADE_FRAMES` (256 frames, about 5 ms), keeps play state, position, loop and queued commands (same epoch, node ids keep their meaning), drops queued arrangement events, and rebases the arrangement clock at the swap frame (`EngineTelemetry::live_swap_frame`, revision published as the arrangement seek revision). The new graph carries its own arrangement sequencer (below), which chases held notes and automation at that frame. The old graph returns through the `retired` ring after the fade. No allocation on the audio thread (`rt_no_alloc.rs`).
 
 Not yet incremental: all nodes are rebuilt, so instrument voices and effect tails restart at the swap, and live plug-in workers are respawned. Session playback, recording, and backend changes keep the full restart (`Studio::restart_stream`).
+
+## Arrangement sequencer (maturity 2)
+
+Arrangement notes, controller lanes and automation play from inside the engine. The UI compiles an `ArrangementSchedule` (every event at its project frame, plus the automation curves and setup commands) and wraps it in an `ArrangementSequencer` (`crates/daw-engine/src/sequencer.rs`), which travels inside the `AudioGraph` it plays (`AudioGraph::set_sequencer`). The callback dispatches each event at its exact frame: before every block it dispatches what is due, and it cuts the block at the next event. There is no lookahead window, the UI thread's frame rate no longer affects timing, and arrangement events never pass through the 1,024-slot pending store.
+
+Chase (seek, play from stop, loop wrap, graph adoption) restores controller and note state from the nearest checkpoint (one every 1,024 events, built on the control thread) and replays at most 1,024 events, then sends setup commands, each moved controller's value, each automation curve's value plus a ramp to its next point, and NoteOn for held notes. At a loop wrap the sequencer first releases the notes it started. Everything on the audio thread is allocation-free (`rt_no_alloc.rs`).
+
+An edit that changes only the schedule (automation, groove) sends a new sequencer with `Controller::replace_sequencer` instead of a new graph. The callback hands over note by note (`ArrangementSequencer::take_over`): notes held in both keep sounding, others are released or struck. Sequencers carry a revision, and the engine never trades one for an older one, so a live graph swap compiled before an automation edit cannot bring back the old schedule. Old sequencers come back to the control thread through their own retire ring.
 
 ## Stream health (maturity 4)
 

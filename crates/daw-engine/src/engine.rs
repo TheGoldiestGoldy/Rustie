@@ -13,11 +13,14 @@ use std::sync::{
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::graph::{AudioGraph, StereoFrame};
+use crate::sequencer::ArrangementSequencer;
 
 pub const COMMAND_RING_CAPACITY: usize = 1024;
 pub const MAX_PENDING_COMMANDS: usize = 1024;
 const MAX_GAIN_RAMPS: usize = 64;
 const GRAPH_SWAP_CAPACITY: usize = 2;
+/// Sequencer-only replacements in flight (automation and groove edits).
+const SEQUENCER_SWAP_CAPACITY: usize = 4;
 /// Crossfade length for live graph swaps (about 5 ms at 48 kHz).
 pub const LIVE_SWAP_FADE_FRAMES: u32 = 256;
 
@@ -194,6 +197,8 @@ pub struct Controller {
     graphs: Producer<Box<AudioGraph>>,
     /// Graphs the callback swapped out. Dropped here, never on the audio thread.
     retired: Consumer<Box<AudioGraph>>,
+    sequencers: Producer<Box<ArrangementSequencer>>,
+    retired_sequencers: Consumer<Box<ArrangementSequencer>>,
     telemetry: Arc<EngineTelemetry>,
 }
 
@@ -314,9 +319,28 @@ impl Controller {
             })
     }
 
+    /// Replace the playing graph's arrangement sequencer after an edit that
+    /// changes only the schedule (automation, groove), without rebuilding
+    /// the graph. The callback releases the old sequencer's notes and chases
+    /// the new one at the current position. A sequencer older (by
+    /// [`ArrangementSequencer::revision`]) than the graph's is discarded, so
+    /// a later live graph swap always wins.
+    pub fn replace_sequencer(
+        &mut self,
+        sequencer: ArrangementSequencer,
+    ) -> Result<(), Box<ArrangementSequencer>> {
+        self.collect_retired();
+        self.sequencers
+            .push(Box::new(sequencer))
+            .map_err(|rtrb::PushError::Full(sequencer)| sequencer)
+    }
+
     /// Drop graphs the callback has released. Cheap; call from the UI loop.
     pub fn collect_retired(&mut self) -> usize {
         let mut dropped = 0;
+        while let Ok(sequencer) = self.retired_sequencers.pop() {
+            drop(sequencer);
+        }
         while let Ok(graph) = self.retired.pop() {
             drop(graph);
             dropped += 1;
@@ -369,6 +393,8 @@ pub struct RenderEngine {
     sessions: Consumer<crate::session::SessionLaunch>,
     graphs: Consumer<Box<AudioGraph>>,
     retired: Producer<Box<AudioGraph>>,
+    sequencers: Consumer<Box<ArrangementSequencer>>,
+    retired_sequencers: Producer<Box<ArrangementSequencer>>,
     telemetry: Arc<EngineTelemetry>,
     pending: [Option<PendingCommand>; MAX_PENDING_COMMANDS],
     pending_len: usize,
@@ -389,6 +415,11 @@ pub struct RenderEngine {
     block: Box<[StereoFrame; crate::graph::MAX_BLOCK]>,
     /// Worker threads for multi-core block rendering, if enabled.
     pool: Option<crate::parallel::RenderPool>,
+    /// The graph's sequencer must chase before its next event (after a
+    /// seek, a start from stop, a loop wrap or a graph adoption).
+    chase_pending: bool,
+    /// The loop just wrapped: release the sequencer's notes, then chase.
+    wrap_pending: bool,
 }
 
 pub fn create_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
@@ -398,12 +429,18 @@ pub fn create_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
     // Room for every in-flight replacement plus the current graph, so the
     // callback can always retire without dropping.
     let (retired_queue, retired) = RingBuffer::new(GRAPH_SWAP_CAPACITY + 1);
+    let (sequencer_queue, sequencers) = RingBuffer::new(SEQUENCER_SWAP_CAPACITY);
+    // Each adoption retires exactly one box (the old or a stale incoming one).
+    let (retired_sequencer_queue, retired_sequencers) =
+        RingBuffer::new(SEQUENCER_SWAP_CAPACITY + 1);
     let telemetry = Arc::new(EngineTelemetry::default());
     let controller = Controller {
         queue,
         sessions: session_queue,
         graphs: graph_queue,
         retired,
+        sequencers: sequencer_queue,
+        retired_sequencers,
         epoch: 0,
         telemetry: Arc::clone(&telemetry),
     };
@@ -413,6 +450,8 @@ pub fn create_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
         sessions,
         graphs,
         retired: retired_queue,
+        sequencers,
+        retired_sequencers: retired_sequencer_queue,
         epoch: 0,
         telemetry,
         pending: [None; MAX_PENDING_COMMANDS],
@@ -428,6 +467,8 @@ pub fn create_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
         fade_left: 0,
         block: Box::new([StereoFrame::ZERO; crate::graph::MAX_BLOCK]),
         pool: None,
+        chase_pending: true,
+        wrap_pending: false,
         loop_range: None,
         timeline_frame: 0,
     };
@@ -460,6 +501,7 @@ impl RenderEngine {
             let Ok(mut next) = self.graphs.pop() else {
                 break;
             };
+            self.keep_newest_sequencer(&mut next);
             if let Some(revision) = next.live_swap.take() {
                 let old = std::mem::replace(&mut self.graph, next);
                 self.fading = Some(old);
@@ -474,6 +516,7 @@ impl RenderEngine {
                 self.telemetry
                     .live_swap_frame
                     .store(self.project_frame, Ordering::Relaxed);
+                self.chase_pending = true;
                 self.telemetry.graph_swaps.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
@@ -488,7 +531,64 @@ impl RenderEngine {
             self.epoch += 1;
             self.playing = false;
             self.monitoring = false;
+            self.chase_pending = true;
             self.telemetry.graph_swaps.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// A graph compiled before a sequencer-only update must not bring back
+    /// the older schedule: trade sequencers so the newest stays. Moves boxes.
+    fn keep_newest_sequencer(&mut self, next: &mut AudioGraph) {
+        if let (Some(current), Some(incoming)) =
+            (self.graph.sequencer_revision(), next.sequencer_revision())
+            && current > incoming
+            && let (Some(newer), Some(older)) = (self.graph.take_sequencer(), next.take_sequencer())
+        {
+            next.put_sequencer(newer);
+            self.graph.put_sequencer(older);
+        }
+    }
+
+    /// Adopt sequencer-only replacements. Never allocates or drops: every
+    /// box leaves through `retired_sequencers`.
+    fn adopt_replacement_sequencer(&mut self) {
+        while self.retired_sequencers.slots() > 0 {
+            let Ok(incoming) = self.sequencers.pop() else {
+                break;
+            };
+            let newer = self
+                .graph
+                .sequencer_revision()
+                .is_some_and(|current| incoming.revision() > current);
+            let retire = if newer {
+                let mut incoming = incoming;
+                let mut old = self.graph.take_sequencer();
+                if self.playing {
+                    match old.as_mut() {
+                        // Same voices still playing: hand over note by note.
+                        Some(old) if !self.chase_pending && !self.wrap_pending => {
+                            incoming.take_over(self.project_frame, old, |command| {
+                                self.apply_command(command)
+                            });
+                        }
+                        Some(old) => {
+                            old.release_all(|command| self.apply_command(command));
+                            self.chase_pending = true;
+                        }
+                        None => self.chase_pending = true,
+                    }
+                }
+                self.graph.put_sequencer(incoming);
+                old
+            } else {
+                Some(incoming)
+            };
+            if let Some(old) = retire
+                && let Err(rtrb::PushError::Full(old)) = self.retired_sequencers.push(old)
+            {
+                // Unreachable: the loop checked for a free slot.
+                std::mem::forget(old);
+            }
         }
     }
 
@@ -532,6 +632,7 @@ impl RenderEngine {
 
     fn drain_inbox(&mut self) {
         self.adopt_replacement_graph();
+        self.adopt_replacement_sequencer();
         // SPSC queue is bounded. Every command is Copy, so popped payloads cannot free memory.
         while let Ok((epoch, queued)) = self.commands.pop() {
             if epoch < self.epoch {
@@ -573,6 +674,7 @@ impl RenderEngine {
                     self.timeline_frame = project_frame;
                     self.arrangement_origin = (self.engine_frame, project_frame);
                     self.arrangement_seek_revision = revision;
+                    self.chase_pending = true;
                     continue;
                 }
             };
@@ -608,83 +710,89 @@ impl RenderEngine {
             }
             self.pending_len -= 1;
             self.pending[self.pending_len] = None;
-            match front.event.command {
-                EngineCommand::Play => self.playing = true,
-                EngineCommand::SetMonitoring(enabled) => self.monitoring = enabled,
-                EngineCommand::Stop => {
-                    self.playing = false;
-                    self.graph.reset();
-                }
-                EngineCommand::Seek { project_frame } => {
-                    self.project_frame = project_frame;
-                    self.timeline_frame = project_frame;
-                    self.graph.reset();
-                }
-                EngineCommand::SetGain { node, gain } => {
-                    self.cancel_ramp(node, RampParam::Gain);
-                    self.graph.set_gain(node, gain);
-                }
-                EngineCommand::RampGain {
-                    node,
-                    target_gain,
-                    duration_frames,
-                } => {
-                    self.begin_ramp(node, RampParam::Gain, target_gain, duration_frames);
-                }
-                EngineCommand::SetPan { node, pan } => {
-                    self.cancel_ramp(node, RampParam::Pan);
-                    self.graph.set_pan(node, pan);
-                }
-                EngineCommand::RampPan {
-                    node,
-                    target_pan,
-                    duration_frames,
-                } => {
-                    self.begin_ramp(node, RampParam::Pan, target_pan, duration_frames);
-                }
-                EngineCommand::SetArrangementLoop {
-                    start,
-                    end,
-                    enabled,
-                } => {
-                    self.loop_range = (enabled && end > start).then_some((start, end));
-                }
-                EngineCommand::SetRouteGain { from, to, gain } => {
-                    self.graph.set_route_gain(from, to, gain);
-                }
-                EngineCommand::NoteOn {
-                    node,
-                    note,
-                    velocity,
-                } => {
-                    self.graph.note_on(node, note, velocity);
-                }
-                EngineCommand::NoteOff { node, note } => self.graph.note_off(node, note),
-                EngineCommand::LiveMidi {
-                    node,
-                    channel,
-                    message,
-                } => self.graph.live_midi(node, channel, message),
-                EngineCommand::ControlChange {
-                    node,
-                    channel,
-                    controller,
-                    value,
-                } => self.graph.control_change(node, channel, controller, value),
-                EngineCommand::ProgramChange {
-                    node,
-                    channel,
-                    program,
-                } => {
-                    self.graph.program_change(node, channel, program);
-                }
-                EngineCommand::AllNotesOff { node } => self.graph.all_notes_off(node),
-                EngineCommand::SetLoopStart {
-                    node,
-                    project_frame,
-                } => {
-                    self.graph.set_loop_start(node, project_frame);
-                }
+            self.apply_command(front.event.command);
+        }
+    }
+
+    /// Apply one engine command now (queued, scheduled or from the sequencer).
+    fn apply_command(&mut self, command: EngineCommand) {
+        match command {
+            EngineCommand::Play => self.playing = true,
+            EngineCommand::SetMonitoring(enabled) => self.monitoring = enabled,
+            EngineCommand::Stop => {
+                self.playing = false;
+                self.graph.reset();
+            }
+            EngineCommand::Seek { project_frame } => {
+                self.project_frame = project_frame;
+                self.timeline_frame = project_frame;
+                self.graph.reset();
+                self.chase_pending = true;
+            }
+            EngineCommand::SetGain { node, gain } => {
+                self.cancel_ramp(node, RampParam::Gain);
+                self.graph.set_gain(node, gain);
+            }
+            EngineCommand::RampGain {
+                node,
+                target_gain,
+                duration_frames,
+            } => {
+                self.begin_ramp(node, RampParam::Gain, target_gain, duration_frames);
+            }
+            EngineCommand::SetPan { node, pan } => {
+                self.cancel_ramp(node, RampParam::Pan);
+                self.graph.set_pan(node, pan);
+            }
+            EngineCommand::RampPan {
+                node,
+                target_pan,
+                duration_frames,
+            } => {
+                self.begin_ramp(node, RampParam::Pan, target_pan, duration_frames);
+            }
+            EngineCommand::SetArrangementLoop {
+                start,
+                end,
+                enabled,
+            } => {
+                self.loop_range = (enabled && end > start).then_some((start, end));
+            }
+            EngineCommand::SetRouteGain { from, to, gain } => {
+                self.graph.set_route_gain(from, to, gain);
+            }
+            EngineCommand::NoteOn {
+                node,
+                note,
+                velocity,
+            } => {
+                self.graph.note_on(node, note, velocity);
+            }
+            EngineCommand::NoteOff { node, note } => self.graph.note_off(node, note),
+            EngineCommand::LiveMidi {
+                node,
+                channel,
+                message,
+            } => self.graph.live_midi(node, channel, message),
+            EngineCommand::ControlChange {
+                node,
+                channel,
+                controller,
+                value,
+            } => self.graph.control_change(node, channel, controller, value),
+            EngineCommand::ProgramChange {
+                node,
+                channel,
+                program,
+            } => {
+                self.graph.program_change(node, channel, program);
+            }
+            EngineCommand::AllNotesOff { node } => self.graph.all_notes_off(node),
+            EngineCommand::SetLoopStart {
+                node,
+                project_frame,
+            } => {
+                self.graph.set_loop_start(node, project_frame);
             }
         }
     }
@@ -772,6 +880,7 @@ impl RenderEngine {
                 && self.project_frame == end
             {
                 self.project_frame = start;
+                self.wrap_pending = true;
                 self.telemetry.loop_wraps.fetch_add(1, Ordering::Relaxed);
             }
             result
@@ -850,13 +959,43 @@ impl RenderEngine {
         {
             len = len.min(end - self.project_frame);
         }
+        if self.playing
+            && let Some(next) = self.graph.sequencer_next_frame()
+        {
+            len = len.min(next.saturating_sub(self.project_frame));
+        }
         len.max(1) as usize
+    }
+
+    /// Dispatch the graph's arrangement events due at the current project
+    /// frame, chasing first when needed. Realtime-safe (no allocation).
+    fn run_sequencer(&mut self) {
+        if !self.playing {
+            return;
+        }
+        let Some(mut sequencer) = self.graph.take_sequencer() else {
+            self.chase_pending = false;
+            self.wrap_pending = false;
+            return;
+        };
+        if self.wrap_pending {
+            sequencer.release_all(|command| self.apply_command(command));
+            self.wrap_pending = false;
+            self.chase_pending = true;
+        }
+        if self.chase_pending {
+            self.chase_pending = false;
+            sequencer.chase(self.project_frame, |command| self.apply_command(command));
+        }
+        sequencer.dispatch_until(self.project_frame, |command| self.apply_command(command));
+        self.graph.put_sequencer(sequencer);
     }
 
     /// Render up to `limit` frames into `self.block` and return how many.
     /// Commands due now are applied first; the block ends before the next.
     fn next_block(&mut self, limit: usize) -> usize {
         self.dispatch_due();
+        self.run_sequencer();
         let len = self.block_len(limit);
         if len == 1 {
             self.block[0] = self.next_stereo_frame();
@@ -871,6 +1010,7 @@ impl RenderEngine {
                 && self.project_frame == end
             {
                 self.project_frame = start;
+                self.wrap_pending = true;
                 self.telemetry.loop_wraps.fetch_add(1, Ordering::Relaxed);
             }
         } else if self.monitoring {

@@ -483,8 +483,12 @@ impl Studio {
             .and_then(|lane| lane.value_at(MusicalTime::from_ticks(tick)))
     }
 
-    /// Re-chase the running Arrangement from the playhead after the loop or
-    /// automation changed. Stopped playback picks the change up on Play.
+    /// Bring the running Arrangement up to date after the loop, automation
+    /// or groove changed. A changed schedule goes to the engine's sequencer
+    /// without rebuilding the graph (held notes it keeps keep sounding); a
+    /// changed loop bracket also re-seeks at the playhead so the playhead
+    /// display stays on the engine's clock. Stopped playback picks the
+    /// change up on Play.
     fn refresh_arrangement_schedule(&mut self) {
         if !self.playing || self.playback_view != View::Arrangement {
             return;
@@ -492,13 +496,30 @@ impl Studio {
         if self.recorder.is_some() || self.midi_take.is_some() {
             return;
         }
-        self.schedule = self.compiled_arrangement_schedule();
+        let visible = self.view;
+        self.view = self.playback_view;
+        let schedule = self.compiled_arrangement_schedule();
+        self.view = visible;
+        if schedule != self.schedule {
+            let sequencer = self.arrangement_sequencer(&schedule);
+            let sent = self.driver.as_mut().is_some_and(|driver| {
+                driver.controller().replace_sequencer(sequencer).is_ok()
+            });
+            if !sent {
+                // Replacement queue full: a live graph swap carries it.
+                self.restart_for_edit();
+                return;
+            }
+            self.schedule = schedule;
+        }
         let command = self.arrangement_loop_command();
         if let Some(driver) = self.driver.as_mut() {
             let _ = driver.controller().immediate(command);
         }
-        let frame = self.playhead_frame;
-        self.seek_to_frame(frame);
+        if self.playback_loop_frames() != self.display_loop {
+            let frame = self.playhead_frame;
+            self.seek_to_frame(frame);
+        }
     }
 
     fn set_arrangement_loop(&mut self, range: Option<ArrangementLoop>, refresh: bool) {

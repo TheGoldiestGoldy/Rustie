@@ -409,21 +409,27 @@ mod groove_ui_tests {
         studio.project.groove.swing_percent = 66.0;
         let schedule = studio.compiled_arrangement_schedule();
         let bar = studio.tick_to_frame(4 * PPQ);
-        let mut cursor = ScheduleCursor::new(&schedule, 0, Some((0, bar)));
+        // Walk three laps the way the engine drives the sequencer: at each
+        // wrap release what is held, chase the loop start, then dispatch.
+        let mut sequencer = ArrangementSequencer::new(&schedule);
         let mut held = false;
         let mut ons = 0;
-        cursor.drain_until(&schedule, 3 * bar - 1, |_, command| {
-            match command {
-                EngineCommand::NoteOn { .. } => {
-                    assert!(!held, "double trigger");
-                    held = true;
-                    ons += 1;
-                }
-                EngineCommand::NoteOff { .. } => held = false,
-                _ => {}
+        let mut apply = |command: EngineCommand| match command {
+            EngineCommand::NoteOn { .. } => {
+                assert!(!held, "double trigger");
+                held = true;
+                ons += 1;
             }
-            true
-        });
+            EngineCommand::NoteOff { .. } => held = false,
+            _ => {}
+        };
+        for _lap in 0..3 {
+            sequencer.release_all(&mut apply);
+            sequencer.chase(0, &mut apply);
+            for frame in 0..bar {
+                sequencer.dispatch_until(frame, &mut apply);
+            }
+        }
         assert_eq!(ons, 48, "16 hats in each of three laps");
     }
 

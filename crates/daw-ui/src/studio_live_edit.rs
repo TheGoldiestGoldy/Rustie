@@ -3,8 +3,9 @@
 // compiles a new graph and hands it to the running stream with
 // `replace_graph_live`. The engine crossfades from the old graph over about
 // 5 ms, keeps playing, keeps the loop, and rebases its arrangement clock at
-// the swap point; the UI then reschedules MIDI from there (chasing held
-// notes and automation). Nothing stops or restarts.
+// the swap point. The new graph carries its own arrangement sequencer
+// (maturity 2), which chases held notes and automation at the swap point.
+// Nothing stops or restarts.
 //
 // Not yet incremental: every node is rebuilt, so instrument voices and
 // effect tails restart at the swap (held notes are chased, not continued),
@@ -26,10 +27,12 @@ impl Studio {
         let visible = self.view;
         self.view = self.playback_view;
         let compiled = self.compiled_graph();
+        let schedule = self.compiled_arrangement_schedule();
         self.view = visible;
-        let Ok(graph) = compiled else {
+        let Ok(mut graph) = compiled else {
             return false;
         };
+        graph.set_sequencer(self.arrangement_sequencer(&schedule));
         let revision = self.arrangement_seek_revision.wrapping_add(1);
         let loop_command = self.arrangement_loop_command();
         let Some(driver) = self.driver.as_mut() else {
@@ -42,7 +45,7 @@ impl Studio {
         let _ = driver.controller().immediate(loop_command);
         self.arrangement_seek_revision = revision;
         self.pending_arrangement_seek = None;
-        self.schedule = self.compiled_arrangement_schedule();
+        self.schedule = schedule;
         self.live_swap_pending = true;
         true
     }
@@ -89,5 +92,41 @@ mod live_edit_tests {
         assert!(!studio.live_rebuild(), "no stream: fall back to a restart");
         studio.playing = false;
         assert!(!studio.live_swap_pending);
+    }
+
+    #[test]
+    fn automation_edits_while_playing_replace_only_the_sequencer() {
+        let Some(mut studio) = playing_studio() else { return };
+        assert!(studio.playback_view == View::Arrangement);
+        assert_eq!(studio.sequencer_revision, 1, "playback attached a sequencer");
+        let telemetry = std::sync::Arc::clone(studio.driver.as_ref().unwrap().telemetry());
+        std::thread::sleep(Duration::from_millis(50));
+        let swaps = telemetry.graph_swaps.load(Ordering::Relaxed);
+        let track = studio
+            .project
+            .tracks
+            .iter()
+            .find(|t| matches!(t.kind, TrackKind::Midi | TrackKind::Audio) && studio.project.track_audible(t))
+            .expect("demo project has an audible track")
+            .id;
+        studio.add_automation_lane(track, AutomationTarget::Volume);
+        assert_eq!(studio.sequencer_revision, 2, "the new schedule went to the engine");
+        assert!(!studio.live_swap_pending, "no graph rebuild");
+        assert!(studio.playing);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(telemetry.graph_swaps.load(Ordering::Relaxed), swaps, "the graph stayed");
+        // Re-applying the same schedule sends nothing.
+        studio.refresh_arrangement_schedule();
+        assert_eq!(studio.sequencer_revision, 2);
+    }
+
+    #[test]
+    fn the_playhead_folds_the_engine_timeline_into_the_loop() {
+        let fold = Studio::fold_timeline;
+        assert_eq!(fold(500, 0, None), 500);
+        assert_eq!(fold(150, 0, Some((100, 200))), 150);
+        assert_eq!(fold(200, 0, Some((100, 200))), 100);
+        assert_eq!(fold(450, 0, Some((100, 200))), 150);
+        assert_eq!(fold(450, 250, Some((100, 200))), 450, "started past the loop");
     }
 }
