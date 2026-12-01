@@ -11,15 +11,19 @@
 // cursors through the swap (`AudioGraph::adopt_state_from`); effect knobs
 // never get here (studio_live_params.rs). Live plug-in workers are still
 // respawned. Anything during a recording still takes the full restart path.
-// Session (marathon 08): each Session track is one lane node, so an edit
-// swaps live too and every unchanged lane keeps its playing clip, loop
-// position and voices; the edited lane resumes its clip at the playhead.
+// Session (marathon 08): each Session track is one lane node and lanes can
+// carry their state, but Session edits still take the full restart until a
+// rebuilt lane can resume in phase with queued launches kept.
 
 impl Studio {
     /// Try a live swap for the current edit. Returns false when the caller
     /// must fall back to a full restart.
     fn live_rebuild(&mut self) -> bool {
+        // Session playback keeps the full restart for now (marathon 08 QA):
+        // a lane that cannot carry its state would resume off the grid and
+        // drop queued launches while the other lanes keep their phase.
         if !self.playing
+            || self.playback_view != View::Arrangement
             || self.recorder.is_some()
             || self.midi_take.is_some()
             || self.driver.is_none()
