@@ -118,6 +118,7 @@ mod durability_tests {
     #[test]
     fn a_knob_drag_and_a_fader_move_are_one_undo_step_each() {
         let mut project = large_project();
+        let original = project.clone();
         let mut history = ProjectHistory::new(&project);
         let none = EditorSelection::default();
         for step in 0..40 {
@@ -135,7 +136,7 @@ mod durability_tests {
         assert_eq!(project.tracks[5].volume, 1.0);
         assert_eq!(project.tracks[3].effects[0].wet, 0.975, "knob untouched by fader undo");
         history.undo(&mut project, none);
-        assert_eq!(project, large_project());
+        assert_eq!(project, original);
     }
 
     #[test]

@@ -7,10 +7,11 @@
 // (maturity 2), which chases held notes and automation at the swap point.
 // Nothing stops or restarts.
 //
-// Not yet incremental: every node is rebuilt, so instrument voices and
-// effect tails restart at the swap (held notes are chased, not continued),
-// and live plug-in workers are respawned as before. Session playback and
-// anything during a recording still take the full restart path.
+// State-preserving (marathon 05): unchanged nodes keep voices, tails and
+// cursors through the swap (`AudioGraph::adopt_state_from`); effect knobs
+// never get here (studio_live_params.rs). Live plug-in workers are still
+// respawned. Session playback and anything during a recording still take
+// the full restart path.
 
 impl Studio {
     /// Try a live swap for the current edit. Returns false when the caller
