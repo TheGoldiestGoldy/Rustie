@@ -59,10 +59,10 @@ impl TopBarMetrics {
             }
         } else {
             Self {
-                mode_key: 34.0, transport_key: 31.0, play_key: 38.0, click_key: 42.0,
+                mode_key: 30.0, transport_key: 28.0, play_key: 38.0, click_key: 42.0,
                 position_lcd: 200.0, position_pitch: 2.4, clock_x: 116.0, clock_pitch: 1.7,
                 tempo_lcd: 84.0, tempo_pitch: 2.4, signature_pitch: 1.4, signature_block: 124.0,
-                scope: 72.0, meter: 84.0, spacing: 3.0, group_gap: 4.0,
+                scope: 56.0, meter: 80.0, spacing: 3.0, group_gap: 4.0,
             }
         }
     }
@@ -406,6 +406,15 @@ impl Studio {
                         }
                     }
                     if tempo_response.drag_stopped() { action = Some("refresh"); }
+                    // TAP: tap tempo next to the tempo LCD.
+                    let tap_now = Instant::now();
+                    let tapping = self.tap.burst_active(tap_now);
+                    let tap_key = ui.add_enabled_ui(!recording, |ui| {
+                        eg_key(ui, "tap_tempo", Vec2::new(metrics.transport_key, 40.0), "TAP", tapping, EgKeyStyle::Toggle)
+                    }).inner.help("TAP TEMPO", "Tap on the beat: the tempo follows your last four taps.");
+                    if tap_key.clicked() && !recording && self.tap_tempo(tap_now) {
+                        action = Some("refresh");
+                    }
                     // Time signature: BEATS/BAR over BEAT VALUE.
                     if self.time_signature_block(ui, &metrics, recording) {
                         action = Some("refresh");
