@@ -245,6 +245,21 @@ fn eg_lcd_backdrop(painter: &egui::Painter, rect: Rect) {
     painter.add(egui::Shape::mesh(mesh));
 }
 
+/// Selected channel header: an ember tint fading from left to right
+/// (`rgba(255,90,31,.08)` to transparent). Paint it over the header's fill.
+fn eg_selected_header(painter: &egui::Painter, rect: Rect) {
+    let warm = EG_EMBER.gamma_multiply(0.08);
+    let clear = Color32::TRANSPARENT;
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), warm);
+    mesh.colored_vertex(rect.right_top(), clear);
+    mesh.colored_vertex(rect.right_bottom(), clear);
+    mesh.colored_vertex(rect.left_bottom(), warm);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
 /// Draw after the LCD content so the lines sit on top of the dots.
 fn eg_scanlines(painter: &egui::Painter, rect: Rect) {
     let shade = Color32::from_black_alpha(90);
@@ -498,7 +513,8 @@ fn eg_key(
         EgKeyStyle::Record => EG_REC,
         _ => EG_EMBER,
     };
-    if style != EgKeyStyle::Primary {
+    // Small step keys (under 24 pt) have no room for an LED.
+    if style != EgKeyStyle::Primary && size.x >= 24.0 {
         eg_led(&painter, Pos2::new(body.right() - 7.0, body.top() + 7.0), on, led_color);
     }
     let text_color = if style == EgKeyStyle::Record { EG_REC } else if on && style == EgKeyStyle::Toggle { EG_EMBER } else { text };

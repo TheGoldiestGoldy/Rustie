@@ -13,6 +13,10 @@ enum TrackAction {
     Ungroup(u64),
     AddAutomation(u64, daw_core::AutomationTarget),
     Remove(u64),
+    CopyChannel(u64),
+    DuplicateChannel(u64),
+    /// Paste the channel clipboard as a new channel below this track.
+    PasteChannel(u64),
 }
 
 fn track_context_menu(
@@ -21,8 +25,11 @@ fn track_context_menu(
     kind: TrackKind,
     current_group: Option<u64>,
     groups: &[(u64, String)],
+    can_paste: bool,
     action: &mut Option<TrackAction>,
 ) {
+    channel_clipboard_menu(ui, track_id, kind, can_paste, action);
+    ui.separator();
     if ui.button("Rename track…").clicked() {
         *action = Some(TrackAction::BeginRename(track_id));
         ui.close();
@@ -109,7 +116,12 @@ fn empty_track_context_menu(ui: &mut egui::Ui, action: &mut Option<TrackAction>)
 
 impl Studio {
     fn apply_track_action(&mut self, action: TrackAction) {
+        // Using a channel's menu puts the channel in focus for Ctrl+C/V/D.
+        self.edit_focus = EditFocus::Channel;
         match action {
+            TrackAction::CopyChannel(id) => self.copy_channel(id),
+            TrackAction::DuplicateChannel(id) => self.duplicate_channel(id),
+            TrackAction::PasteChannel(id) => self.paste_channel(Some(id)),
             TrackAction::AddMidi => self.add_midi_track(),
             TrackAction::AddAutomation(id, target) => self.add_automation_lane(id, target),
             TrackAction::AddAudio => self.add_audio_track(),
@@ -290,6 +302,8 @@ impl Studio {
             .filter(|t| t.kind == TrackKind::Group)
             .map(|t| (t.id, t.name.clone())).collect::<Vec<_>>();
         let selected = self.selected_track;
+        let can_paste = self.channel_clipboard.is_some();
+        let mut open_channel = None;
         let input_meter = self.visible_input_meter();
         let recording = self.recorder.as_ref().map(|take| {
             (take.track_id, recording_elapsed(take.progress_frames, self.sample_rate))
@@ -353,11 +367,15 @@ impl Studio {
                                     } else { label.clone() };
                                     let name = ui.add_sized([115.0, 28.0],
                                         egui::Button::new(egui::RichText::new(short)
-                                            .font(eg_ui(11.5)).color(EG_BONE))
-                                            .fill(EG_GRAPHITE)).help("CHANNEL", format!("{label}. Right-click for track actions."));
+                                            .font(eg_ui(11.5)).color(if selected == Some(id) {
+                                                EG_EMBER
+                                            } else { EG_BONE }))
+                                            .fill(EG_GRAPHITE)).help("CHANNEL", format!(
+                                                "{label}. Double-click opens its channel. Right-click for track actions."));
                                     if name.clicked() { select = Some(id); }
+                                    if name.double_clicked() { open_channel = Some(id); }
                                     name.context_menu(|ui| track_context_menu(
-                                        ui, id, kind, group_id, &groups, &mut action));
+                                        ui, id, kind, group_id, &groups, can_paste, &mut action));
                                     ui.label(egui::RichText::new(if is_group { "GROUP BUS" }
                                         else if kind == TrackKind::Midi { "INSTRUMENT" }
                                         else { "AUDIO" }).font(eg_mono(8.5)).color(EG_ASH));
@@ -467,7 +485,11 @@ impl Studio {
                         });
                 });
             });
-        if let Some(id) = select { self.selected_track = Some(id); }
+        if let Some(id) = select {
+            self.selected_track = Some(id);
+            self.edit_focus = EditFocus::Channel;
+        }
+        if let Some(id) = open_channel { self.open_channel(id); }
         if changed { self.volume_changed(self.selected_track.unwrap_or(0)); }
         if let Some(action) = action { self.apply_track_action(action); }
         if let Some((id, item)) = strip_drop { self.apply_library_drop(Some(id), item); }

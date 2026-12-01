@@ -83,7 +83,7 @@ impl Studio {
         if self.driver.is_some() || self.parked_driver.is_some() || self.recorder.is_some() {
             return;
         }
-        if self.backend == Backend::PulseAudio {
+        if self.follows_stream_rate() {
             let rate = self.play_sample_rate();
             if rate != self.sample_rate {
                 self.switch_sample_rate(rate);

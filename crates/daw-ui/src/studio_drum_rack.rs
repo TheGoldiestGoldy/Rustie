@@ -282,6 +282,8 @@ fn chassis_title(ui: &mut egui::Ui, name: &str, subtitle: &str, lit: bool) {
     ui.label(egui::RichText::new(subtitle).font(eg_mono(9.0)).color(CHASSIS_DIM));
 }
 
+const PAD_SWING_HELP: &str = "Swing for this pad only: 50% is straight, 66% a triplet feel. Other pads keep their own timing. Above 50% it replaces the clip or project groove for this pad; at 50% the pad follows it. Grid: which notes get delayed.";
+
 /// Small flat key on the light chassis with an ember LED when `on`.
 fn chassis_key(ui: &mut egui::Ui, label: &str, on: bool, width: f32) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click());
@@ -420,6 +422,9 @@ struct DrumRackUi {
     lit_until: [f64; DRUM_PADS],
     /// Pad note held by a pointer press, as (graph node, note).
     pressed: Option<(u32, u8)>,
+    /// A pad swing edit waits for the pointer to lift before the note
+    /// schedule is rebuilt, so a knob drag refreshes playback once.
+    swing_refresh: bool,
 }
 
 /// Which native device the selected MIDI track carries.
@@ -784,6 +789,9 @@ impl Studio {
                     if info.muted {
                         tags.push_str(" M");
                     }
+                    if info.swing_percent > daw_core::groove::SWING_STRAIGHT {
+                        tags.push_str(" S");
+                    }
                     match status {
                         Some(NativeSampleStatus::Failed(_)) => {
                             painter.text(body.right_bottom() + Vec2::new(-6.0, -5.0),
@@ -849,6 +857,32 @@ impl Studio {
                         knob_changed |= chassis_knob(ui, ("pad-pan", selected), "PAN", &mut edited.pan,
                             -1.0..=1.0, 0.0, |v| if v.abs() < 0.01 { "C".into() } else if v < 0.0 { format!("L{:.0}", -v * 100.0) } else { format!("R{:.0}", v * 100.0) },
                             "Stereo position of this pad.");
+                        let swing = ui.scope(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                let changed = chassis_knob(ui, ("pad-swing", selected), "SWING",
+                                    &mut edited.swing_percent, daw_core::groove::SWING_STRAIGHT..=daw_core::groove::SWING_MAX,
+                                    daw_core::groove::SWING_STRAIGHT,
+                                    |v| if v <= daw_core::groove::SWING_STRAIGHT + 0.05 { "STRAIGHT".into() } else { format!("{v:.0}%") },
+                                    PAD_SWING_HELP);
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                    ui.add_space(6.0);
+                                    for grid in [daw_core::GrooveGrid::Sixteenth, daw_core::GrooveGrid::Eighth] {
+                                        if chassis_key(ui, grid.label(), edited.swing_grid == grid, 40.0)
+                                            .help("PAD SWING GRID", format!("Swing this pad on the {} grid: every second {} note is delayed.", grid.label(), grid.label()))
+                                            .clicked()
+                                        {
+                                            edited.swing_grid = grid;
+                                            knob_changed = true;
+                                        }
+                                    }
+                                });
+                                changed
+                            }).inner
+                        });
+                        knob_changed |= swing.inner;
+                        help_at(ui, swing.response.rect, "PAD SWING", PAD_SWING_HELP);
                     });
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new("CHOKE").font(eg_mono(8.5)).color(CHASSIS_DIM));
@@ -906,6 +940,12 @@ impl Studio {
         {
             self.stop_audition_note(held);
         }
+        let old_pad = &rack.pads[selected];
+        if knob_changed
+            && (edited.swing_percent != old_pad.swing_percent || edited.swing_grid != old_pad.swing_grid)
+        {
+            self.drum_ui.swing_refresh = true;
+        }
         if knob_changed {
             let pad = selected;
             self.edit_drum_rack(track_id, false, |rack| {
@@ -914,7 +954,12 @@ impl Studio {
                 }
             });
         }
-        if let Some(pad) = toggle_mute {
+        if self.drum_ui.swing_refresh && !ui.input(|input| input.pointer.any_down()) {
+            // Pad swing moves notes: rebuild the schedule like a groove edit.
+            self.drum_ui.swing_refresh = false;
+            self.groove_changed();
+        }
+                if let Some(pad) = toggle_mute {
             self.edit_drum_rack(track_id, false, |rack| {
                 if let Some(slot) = rack.pads.get_mut(pad) {
                     slot.muted = !slot.muted;

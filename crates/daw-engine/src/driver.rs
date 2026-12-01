@@ -97,9 +97,9 @@ pub struct AudioDriver {
 
 impl AudioDriver {
     pub fn start(graph: AudioGraph, desired: &DriverConfig) -> Result<Self, DriverError> {
-        if ![44_100, 48_000, 96_000].contains(&desired.sample_rate) {
+        if ![44_100, 48_000, 88_200, 96_000].contains(&desired.sample_rate) {
             return Err(DriverError::InvalidConfig(
-                "sample rate must be 44100, 48000, or 96000".into(),
+                "sample rate must be 44100, 48000, 88200 or 96000".into(),
             ));
         }
         if !(32..=2048).contains(&desired.buffer_frames) {

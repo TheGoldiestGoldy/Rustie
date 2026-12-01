@@ -1,21 +1,13 @@
-// Groove and swing controls: the SWING block in the top bar, the per-clip
-// GROOVE section of the piano roll and COMMIT GROOVE. The timing itself lives
+// Groove and swing controls: the per-clip GROOVE section of the piano roll
+// (with the project swing of older songs) and COMMIT GROOVE. The timing itself lives
 // in daw_core::groove and is applied when playback, Session voices and export
 // are compiled, so stored notes stay where the user drew them.
-use daw_core::{ClipGroove, GrooveGrid, GroovePlan, GrooveTemplate};
+use daw_core::{ClipGroove, GroovePlan, GrooveSettings, GrooveTemplate, PitchGrooves};
 
-/// Knob position (0..1) for a swing percentage (50..75).
-fn swing_to_knob(percent: f32) -> f32 {
-    ((percent - daw_core::groove::SWING_STRAIGHT)
-        / (daw_core::groove::SWING_MAX - daw_core::groove::SWING_STRAIGHT))
-        .clamp(0.0, 1.0)
-}
-
-/// Swing percentage for a knob position, in steps of 0.5%.
-fn knob_to_swing(value: f32) -> f32 {
-    let raw = daw_core::groove::SWING_STRAIGHT
-        + value.clamp(0.0, 1.0) * (daw_core::groove::SWING_MAX - daw_core::groove::SWING_STRAIGHT);
-    (raw * 2.0).round() / 2.0
+/// Swing of a drum rack track's swung pads, or None when the track has no
+/// drum rack or every pad is straight.
+fn track_pad_grooves(track: &Track) -> Option<PitchGrooves> {
+    track.instrument.as_ref()?.drum_rack.as_ref().and_then(PitchGrooves::from_drum_rack)
 }
 
 /// Starting amount when a template is first picked for a clip.
@@ -26,10 +18,23 @@ fn default_template_amount(template: GrooveTemplate) -> f32 {
     }
 }
 
+/// Name of the PROJECT groove choice: "PROJECT · STRAIGHT" while the song
+/// has no project swing.
+fn project_groove_label(groove: &GrooveSettings) -> &'static str {
+    if groove.is_straight() { "PROJECT · STRAIGHT" } else { "PROJECT" }
+}
+
 impl Studio {
     /// The groove a clip plays with, or None for exactly-as-stored timing.
     fn clip_groove_plan(&self, clip: &Clip) -> Option<GroovePlan> {
         GroovePlan::resolve(&self.project.groove, clip.groove.as_ref())
+    }
+
+    /// Drum-pad swing of the track that holds `clip_id`.
+    fn clip_pad_grooves(&self, clip_id: u64) -> Option<PitchGrooves> {
+        self.project.tracks.iter()
+            .find(|track| track.all_clips().any(|clip| clip.id == clip_id))
+            .and_then(track_pad_grooves)
     }
 
     /// Song-grid position the clip's groove is measured from: Session clips
@@ -49,14 +54,17 @@ impl Studio {
             return Vec::new();
         };
         let mut ghosts = vec![None; midi.notes.len()];
-        let Some(plan) = self.clip_groove_plan(clip) else {
+        let plan = self.clip_groove_plan(clip);
+        let pads = self.clip_pad_grooves(clip.id);
+        if plan.is_none() && pads.is_none() {
             return ghosts;
-        };
+        }
         for played in daw_core::groove_clip_notes(
             &midi.notes,
             clip.duration.ticks(),
             self.groove_origin(clip.id),
-            Some(&plan),
+            plan.as_ref(),
+            pads.as_ref(),
             &self.project.tempo_map,
         ) {
             if played.start != midi.notes[played.index].start.ticks() {
@@ -80,66 +88,19 @@ impl Studio {
         }
     }
 
-    /// SWING knob, readout and grid key for the top bar's second row.
-    fn groove_transport(&mut self, ui: &mut egui::Ui) {
-        ui.separator();
-        let swing = self.project.groove.swing();
-        let straight = self.project.groove.is_straight();
-        ui.label(egui::RichText::new("SWING").font(eg_mono(9.5)).color(EG_ASH))
-            .on_hover_text("Project swing for every MIDI clip that follows PROJECT groove.");
-        let mut knob = swing_to_knob(swing);
-        let response = eg_knob(ui, &mut knob, 28.0, false)
-            .on_hover_cursor(egui::CursorIcon::ResizeVertical)
-            .on_hover_text("SWING: drag up to delay every second 1/16 or 1/8 note. 50% is straight, 66% is a triplet feel. Double-click resets.");
-        if response.changed() {
-            self.project.groove.swing_percent = knob_to_swing(knob);
-            self.dirty = true;
-        }
-        if response.double_clicked() {
-            self.project.groove.swing_percent = daw_core::groove::SWING_STRAIGHT;
-            self.groove_changed();
-        } else if response.drag_stopped() {
-            self.groove_changed();
-        }
-        let (rect, readout) = ui.allocate_exact_size(Vec2::new(54.0, 22.0), Sense::hover());
-        let painter = ui.painter_at(rect);
-        eg_lcd_backdrop(&painter, rect);
-        let color = if straight { EG_EMBER.gamma_multiply(0.5) } else { EG_EMBER };
-        let shown = self.project.groove.swing();
-        let digits = eg_dot_matrix(&painter, rect.left_top() + Vec2::new(7.0, 4.0),
-            &format!("{:02}", shown.round() as i32), 2.0, color, !straight);
-        painter.text(Pos2::new(digits.right() + 3.0, digits.bottom() + 1.0), egui::Align2::LEFT_BOTTOM,
-            "%", eg_mono(10.0), color);
-        eg_scanlines(&painter, rect);
-        readout.on_hover_text(if straight {
-            "Swing is off: 50% is straight timing."
-        } else {
-            "Project swing: every second grid note is delayed. 66% is a triplet feel."
-        });
-        let grid = self.project.groove.grid;
-        if eg_key(ui, "swing_grid", Vec2::new(44.0, 22.0), grid.label(), grid == GrooveGrid::Eighth,
-            EgKeyStyle::Toggle)
-            .on_hover_text("Swing grid: switch between swinging 1/16 notes and 1/8 notes.").clicked() {
-            self.project.groove.grid = match grid {
-                GrooveGrid::Eighth => GrooveGrid::Sixteenth,
-                GrooveGrid::Sixteenth => GrooveGrid::Eighth,
-            };
-            self.groove_changed();
-        }
-    }
-
     /// Per-clip GROOVE section in the piano roll toolbar.
     fn clip_groove_section(&mut self, ui: &mut egui::Ui, clip: &Clip) {
         let current = clip.groove;
         ui.label(egui::RichText::new("GROOVE").font(eg_mono(9.0)).color(EG_ASH));
-        let selected = current.map_or("PROJECT", |g| g.template.label());
+        let project_label = project_groove_label(&self.project.groove);
+        let selected = current.map_or(project_label, |g| g.template.label());
         let mut pick: Option<Option<GrooveTemplate>> = None;
         egui::ComboBox::from_id_salt(("clip_groove", clip.id))
             .selected_text(egui::RichText::new(selected).font(eg_mono(11.0)))
-            .width(92.0)
+            .width(if current.is_none() { 132.0 } else { 92.0 })
             .show_ui(ui, |ui| {
-                if ui.selectable_label(current.is_none(), "PROJECT")
-                    .on_hover_text("Follow the project SWING knob in the top bar.").clicked() {
+                if ui.selectable_label(current.is_none(), project_label)
+                    .on_hover_text("Follow the project swing saved with this song.").clicked() {
                     pick = Some(None);
                 }
                 for template in GrooveTemplate::ALL {
@@ -151,7 +112,7 @@ impl Studio {
                 }
             })
             .response
-            .on_hover_text("Groove template for this clip. PROJECT follows the top-bar swing; any other choice overrides it.");
+            .on_hover_text("Groove template for this clip. PROJECT follows the song's project swing; any other choice overrides it.");
         let mut changed = None;
         let mut commit_now = false;
         if let Some(choice) = pick && choice != current.map(|g| g.template) {
@@ -194,21 +155,23 @@ impl Studio {
                     .clicked() {
                 changed = Some(Some(ClipGroove { seed: groove.seed.wrapping_add(1), ..groove }));
             }
-        } else if current.is_none() {
+        } else if current.is_none() && !self.project.groove.is_straight() {
             let swing = self.project.groove.swing();
-            ui.label(egui::RichText::new(if self.project.groove.is_straight() {
-                "STRAIGHT".to_owned()
-            } else {
-                format!("SWING {swing:.0}% {}", self.project.groove.grid.label())
-            }).font(eg_mono(10.5)).color(EG_ASH))
-                .on_hover_text("This clip follows the project swing from the top bar.");
+            ui.label(egui::RichText::new(format!("SWING {swing:.0}% {}", self.project.groove.grid.label()))
+                .font(eg_mono(10.5)).color(EG_ASH))
+                .on_hover_text("This song has a project swing, saved with it. Clips set to PROJECT play with it.");
+            if eg_key(ui, "project_swing_reset", Vec2::new(58.0, 24.0), "RESET", false, EgKeyStyle::Toggle)
+                .help("RESET SWING", "Set the project swing back to straight. Ctrl+Z undoes it.")
+                .clicked() {
+                self.reset_project_swing();
+            }
         }
         let can_commit = self.clip_groove_plan(clip).is_some()
             && matches!(&clip.kind, ClipKind::Midi(midi) if !midi.notes.is_empty());
         ui.add_enabled_ui(can_commit, |ui| {
             if eg_key(ui, "groove_commit", Vec2::new(112.0, 24.0), "COMMIT GROOVE", false,
                 EgKeyStyle::Toggle)
-                .on_hover_text("Write the groove into the notes and set this clip to STRAIGHT so it is not applied twice. Ctrl+Z undoes it.")
+                .on_hover_text("Write the groove into the notes and set this clip to STRAIGHT so it is not applied twice. Swung drum pads keep their own swing. Ctrl+Z undoes it.")
                 .clicked() {
                 commit_now = true;
             }
@@ -218,6 +181,14 @@ impl Studio {
         }
         if commit_now {
             self.commit_clip_groove(clip.id);
+        }
+    }
+
+    /// RESET next to the project swing readout: straight timing again.
+    fn reset_project_swing(&mut self) {
+        if self.project.groove != GrooveSettings::default() {
+            self.project.groove = GrooveSettings::default();
+            self.groove_changed();
         }
     }
 
@@ -239,6 +210,7 @@ impl Studio {
     /// clip to STRAIGHT. One undo step through the project history.
     fn commit_clip_groove(&mut self, clip_id: u64) -> bool {
         let origin = self.groove_origin(clip_id);
+        let pads = self.clip_pad_grooves(clip_id);
         let tempo = self.project.tempo_map.clone();
         let project_groove = self.project.groove;
         let Some(clip) = self.project.tracks.iter_mut()
@@ -249,7 +221,7 @@ impl Studio {
         };
         let duration = clip.duration.ticks();
         let ClipKind::Midi(midi) = &mut clip.kind else { return false };
-        midi.notes = daw_core::commit_groove(&midi.notes, duration, origin, &plan, &tempo);
+        midi.notes = daw_core::commit_groove(&midi.notes, duration, origin, &plan, pads.as_ref(), &tempo);
         clip.groove = Some(ClipGroove::new(GrooveTemplate::Straight, 100.0, 0));
         self.dirty = true;
         self.groove_changed();
@@ -297,14 +269,6 @@ mod groove_ui_tests {
     }
 
     #[test]
-    fn swing_knob_scale_round_trips() {
-        assert_eq!(knob_to_swing(0.0), 50.0);
-        assert_eq!(knob_to_swing(1.0), 75.0);
-        assert_eq!(knob_to_swing(swing_to_knob(60.0)), 60.0);
-        assert_eq!(knob_to_swing(swing_to_knob(66.0)), 66.0);
-    }
-
-    #[test]
     fn arrangement_swing_moves_off_beats_and_keeps_pairs() {
         let mut studio = studio_with_hats();
         let straight = studio.compiled_midi_events();
@@ -320,6 +284,26 @@ mod groove_ui_tests {
                 assert!(w > s && w - s <= step / 5 + 1, "{i}: {s} -> {w}");
             }
         }
+    }
+
+    #[test]
+    fn old_project_with_project_swing_still_swings() {
+        let mut studio = studio_with_hats();
+        let straight = note_on_frames(&studio.compiled_midi_events());
+        // A song saved with the old top-bar SWING at 60%.
+        let mut saved = serde_json::to_value(&studio.project).unwrap();
+        saved["groove"] = serde_json::json!({ "swing_percent": 60.0, "grid": "Sixteenth" });
+        studio.project = serde_json::from_value(saved).unwrap();
+        assert_eq!(studio.project.groove.swing(), 60.0);
+        let swung = note_on_frames(&studio.compiled_midi_events());
+        assert_eq!(straight[0], swung[0], "on-beats stay");
+        assert!(swung[1] > straight[1], "the off-beat is still late");
+        assert_eq!(project_groove_label(&studio.project.groove), "PROJECT");
+        // RESET makes it straight again.
+        studio.reset_project_swing();
+        assert!(studio.project.groove.is_straight());
+        assert_eq!(project_groove_label(&studio.project.groove), "PROJECT · STRAIGHT");
+        assert_eq!(note_on_frames(&studio.compiled_midi_events()), straight);
     }
 
     #[test]
@@ -391,6 +375,96 @@ mod groove_ui_tests {
         // 120 BPM at 48 kHz: a 1/16 is 6000 frames; 60% swing moves it 1/5.
         assert!(straight.abs_diff(6000) <= 2, "{straight}");
         assert!(swung.abs_diff(7200) <= 2, "{swung}");
+    }
+
+    /// First audible frame of an offline export of one drum hit at the
+    /// second 1/16, with `hat_swing` on the closed-hat pad (note 42).
+    fn exported_pad_hit(pitch: u8, hat_swing: f32) -> Option<u64> {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        studio.load_native_device(None, DRUM_RACK_BANK);
+        studio.project.tempo_map = daw_core::TempoMap::new(Tempo::from_bpm(120.0).unwrap());
+        let track_id = studio.selected_track.unwrap();
+        studio.edit_drum_rack(track_id, false, |rack| {
+            let hat = rack.pad_for_note(42).unwrap();
+            rack.pads[hat].swing_percent = hat_swing;
+        });
+        let track = studio.project.track_mut(track_id).unwrap();
+        track.solo = true;
+        track.clips[0].start = MusicalTime::ZERO;
+        let ClipKind::Midi(midi) = &mut track.clips[0].kind else { panic!("midi clip") };
+        midi.notes.clear();
+        midi.notes.push(MidiNote {
+            pitch,
+            velocity: 120,
+            muted: false,
+            start: MusicalTime::from_ticks(PPQ / 4),
+            duration: MusicalTime::from_ticks(PPQ / 8),
+        });
+        let graph = studio.compiled_graph_with_live(false).unwrap();
+        let schedule = studio.compiled_arrangement_schedule();
+        let file = std::env::temp_dir()
+            .join(format!("rusty-pad-swing-{}-{pitch}-{hat_swing}.wav", std::process::id()));
+        render_mix_to_wav(graph, &schedule, 24_000, &file, 48_000).unwrap();
+        let samples: Vec<f32> = hound::WavReader::open(&file).unwrap()
+            .into_samples::<f32>().map(Result::unwrap).collect();
+        let _ = fs::remove_file(file);
+        samples.iter().position(|x| x.abs() > 1e-4).map(|i| (i / 2) as u64)
+    }
+
+    #[test]
+    fn exported_swung_hat_pad_lands_late_and_the_kick_stays() {
+        // 120 BPM at 48 kHz: a 1/16 is 6000 frames; 60% swing moves it 1/5.
+        let hat = exported_pad_hit(42, 60.0).expect("hat is audible");
+        assert!(hat.abs_diff(7200) <= 2, "{hat}");
+        let kick = exported_pad_hit(36, 60.0).expect("kick is audible");
+        assert!(kick.abs_diff(6000) <= 2, "{kick}");
+    }
+
+    #[test]
+    fn pad_swing_shows_in_ghosts_and_survives_commit() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        studio.load_native_device(None, DRUM_RACK_BANK);
+        let track_id = studio.selected_track.unwrap();
+        studio.edit_drum_rack(track_id, false, |rack| {
+            let hat = rack.pad_for_note(42).unwrap();
+            rack.pads[hat].swing_percent = 66.0;
+        });
+        let mut clip = hat_clip(91, 0);
+        clip.groove = Some(ClipGroove::new(GrooveTemplate::Swing16, 40.0, 0));
+        studio.project.track_mut(track_id).unwrap().clips = vec![clip.clone()];
+        let ghosts = studio.groove_ghosts(&clip);
+        assert!(ghosts.iter().skip(1).step_by(2).all(Option::is_some));
+        let before = note_on_frames(&studio.compiled_midi_events());
+        assert!(studio.commit_clip_groove(91));
+        assert_eq!(note_on_frames(&studio.compiled_midi_events()), before,
+            "the pad keeps swinging its notes after the commit");
+    }
+
+    #[test]
+    fn pad_swing_change_is_one_undo_step() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.load_native_device(None, DRUM_RACK_BANK);
+        let track_id = studio.selected_track.unwrap();
+        let selection = studio.editor_selection();
+        studio.history.observe(&mut studio.project, selection.clone(), false);
+        let undo_before = studio.history.undo_len();
+        // One knob drag: many frames while the pointer is down.
+        for swing in [52.0, 56.0, 61.0, 66.0] {
+            studio.edit_drum_rack(track_id, false, |rack| rack.pads[6].swing_percent = swing);
+            studio.history.observe(&mut studio.project, selection.clone(), true);
+        }
+        studio.history.observe(&mut studio.project, selection, false);
+        assert_eq!(studio.history.undo_len(), undo_before + 1);
+        studio.history_step(false);
+        let pad = |studio: &Studio| {
+            studio.project.tracks.iter().find(|t| t.id == track_id).unwrap().instrument.as_ref().unwrap()
+                .drum_rack.as_ref().unwrap().pads[6].swing_percent
+        };
+        assert_eq!(pad(&studio), 50.0);
+        studio.history_step(true);
+        assert_eq!(pad(&studio), 66.0);
     }
 
     #[test]
