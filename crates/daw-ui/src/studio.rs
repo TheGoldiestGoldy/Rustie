@@ -1522,7 +1522,8 @@ impl Studio {
                             start_frame: self.playhead_frame,
                             loop_frames,
                         };
-                        voices.push(daw_engine::session::SessionVoice::new(clip).with_audio(source));
+                        voices
+                            .push(daw_engine::session::SessionVoice::new(clip).with_audio(source));
                     }
                     let id = Self::track_audio_node(track.id)?;
                     let mut spec = NodeSpec::audio(id, Source::Silence);

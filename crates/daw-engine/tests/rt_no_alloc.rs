@@ -444,7 +444,7 @@ fn session_scene_queue_saturation_replacement_cancel_and_midi_without_ui_callbac
     let mut lanes: [Vec<SessionVoice>; 2] = Default::default();
     for (id, track) in [(1u64, 0usize), (2, 0), (3, 1), (4, 1)] {
         let clip = Clip {
-            id: id.into(),
+            id,
             start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(PPQ / 4),
             scale_override: None,
@@ -618,20 +618,20 @@ fn session_audio_loop_reanchors_at_absolute_ticks_across_tempo_change() {
         groove: None,
     };
     let looped = Source::LoopedSamples {
-            frames: vec![
-                StereoFrame {
-                    left: 0.5,
-                    right: 0.5
-                };
-                201
-            ]
-            .into(),
-            start_frame: 0,
-            loop_frames: 1,
-            source_offset_frames: 1,
-            gain: 1.0,
-            fade_in_frames: 32,
-            fade_out_frames: 32,
+        frames: vec![
+            StereoFrame {
+                left: 0.5,
+                right: 0.5
+            };
+            201
+        ]
+        .into(),
+        start_frame: 0,
+        loop_frames: 1,
+        source_offset_frames: 1,
+        gain: 1.0,
+        fade_in_frames: 32,
+        fade_out_frames: 32,
     };
     let mut node = NodeSpec::audio(10, Source::Silence);
     node.session = Some(SessionLane::new(

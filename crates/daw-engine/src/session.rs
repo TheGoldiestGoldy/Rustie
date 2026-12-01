@@ -283,7 +283,8 @@ impl SessionLane {
         active: Option<(u64, u64)>,
     ) -> Self {
         voices.sort_by_key(|v| v.clip);
-        let index = active.and_then(|(clip, _)| voices.binary_search_by_key(&clip, |v| v.clip).ok());
+        let index =
+            active.and_then(|(clip, _)| voices.binary_search_by_key(&clip, |v| v.clip).ok());
         let origin = active.map_or(0, |(_, origin)| origin);
         for (i, voice) in voices.iter().enumerate() {
             let on = Some(i) == index;
@@ -788,7 +789,10 @@ mod tests {
             let expected = 0.25 * (127 - k) as f32 / 128.0 + 0.5 * (k + 1) as f32 / 128.0;
             assert!((out[6_000 + k] - expected).abs() < 1e-6, "frame {k}");
         }
-        assert!(out[6_127..].iter().all(|&v| v == 0.5), "no overlap past the fade");
+        assert!(
+            out[6_127..].iter().all(|&v| v == 0.5),
+            "no overlap past the fade"
+        );
         assert_eq!(meters[0].state(), (false, false, 0));
         assert_eq!(meters[1].state(), (true, false, 6_000));
         assert_eq!(meters[1].progress(6_000), 0.0);
@@ -797,7 +801,9 @@ mod tests {
         let mut stop = SessionLaunch::new(PPQ / 4);
         stop.tracks[0] = TrackLaunch::Stop;
         graph.queue_session(&stop, 6_999);
-        let tail: Vec<f32> = (7_000..12_200).map(|f| graph.render_frame(f).left).collect();
+        let tail: Vec<f32> = (7_000..12_200)
+            .map(|f| graph.render_frame(f).left)
+            .collect();
         assert_eq!(tail[11_999 - 7_000], 0.5);
         assert_eq!(tail[12_000 - 7_000], 0.5 * 127.0 / 128.0);
         assert!(tail[12_127 - 7_000..].iter().all(|&v| v == 0.0));
@@ -831,7 +837,11 @@ mod tests {
         for frame in 1..24_001 {
             graph.render_frame(frame);
         }
-        assert!(meters.iter().all(|(a, b)| a.state() == (true, false, 24_000) && !b.state().0));
+        assert!(
+            meters
+                .iter()
+                .all(|(a, b)| a.state() == (true, false, 24_000) && !b.state().0)
+        );
         for (track, action) in scene.tracks.iter_mut().enumerate() {
             *action = TrackLaunch::Clip(track as u64 * 10 + 2);
         }
@@ -840,7 +850,10 @@ mod tests {
         for frame in 24_001..48_001 {
             graph.render_frame(frame);
         }
-        assert!(meters.iter().all(|(a, b)| !a.state().0 && b.state() == (true, false, 48_000)));
+        assert!(
+            meters
+                .iter()
+                .all(|(a, b)| !a.state().0 && b.state() == (true, false, 48_000))
+        );
     }
-
 }

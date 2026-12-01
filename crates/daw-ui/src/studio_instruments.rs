@@ -166,14 +166,13 @@ impl Studio {
         if let Ok(id) = Self::track_midi_node(track.id) {
             ids.push(id);
         }
-        if (self.playing && self.playback_view == View::Session)
-            || (!self.playing && self.view == View::Session)
+        let session = (self.playing && self.playback_view == View::Session)
+            || (!self.playing && self.view == View::Session);
+        if session
+            && !track.session_slots.is_empty()
+            && let Ok(id) = Self::session_midi_node(track.id)
         {
-            if !track.session_slots.is_empty()
-                && let Ok(id) = Self::session_midi_node(track.id)
-            {
-                ids.push(id);
-            }
+            ids.push(id);
         }
         ids
     }
