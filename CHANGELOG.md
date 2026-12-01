@@ -1,5 +1,12 @@
 # Changelog
 
+## 1 December 2026: Export through plug-ins (maturity 3, stage 03c)
+
+- Arrangement WAV export now processes every enabled CLAP/VST3 instrument and effect in the same track, group, sidechain and automation graph used by playback. Export asks running workers for their current opaque state, then restores that state into fresh isolated instances; it does not borrow or disturb the playback instances.
+- Non-realtime workers wait for each fixed block off the audio callback. The WAV head is trimmed by the longest summed bridge plus plug-in latency path, parallel paths retain graph delay compensation, and each track-to-group path adds its reported plug-in tails. CLAP tail reporting is now read from `clap.tail`; an infinite tail or a missed/hung worker fails and removes the export instead of silently writing a dry fallback.
+- The realtime bridge remains lock-free and unchanged in behavior. Real headless checks passed with the installed LSP Limiter Stereo CLAP and an official checksum-verified Surge XT 1.3.4 user-local test fixture as both CLAP and VST3 instruments. These checks prove rendered PCM and tail length, not speaker or perceptual audio parity.
+- Plug-in parameters/automation, editor windows, richer host transport extensions and deep-clean profiling remain later gates.
+
 ## 1 December 2026: Several plug-ins on one track (maturity 3, first stage)
 
 - Audio tracks and groups can now hold several CLAP or VST3 plug-ins in a row. Each plug-in you add goes after the last, and the CHANNEL tab shows one card per plug-in with its own power and Remove buttons. A MIDI track still has one plug-in instrument; a new one replaces it.

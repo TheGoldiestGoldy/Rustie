@@ -99,6 +99,10 @@ pub enum LiveMidiMessage {
 
 pub const LIVE_DELAY: usize = LIVE_BLOCK * 4;
 const LIVE_QUEUE_BLOCKS: usize = 64;
+/// A non-realtime bounce may wait for its fresh isolated worker instead of
+/// taking the realtime dry fallback. The deadline is deliberately finite: a
+/// hung third-party process fails the export rather than hanging Rusty.
+const OFFLINE_BLOCK_DEADLINE: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug)]
 pub struct LiveAudioBlock {
@@ -199,12 +203,17 @@ pub struct LivePluginEffect {
     stop: Arc<AtomicBool>,
     missed_blocks: Arc<AtomicU64>,
     control: LivePluginControl,
+    /// False in every playback graph. True only for a graph rendered on the
+    /// export thread, where waiting cannot block an audio callback.
+    offline_wait: bool,
+    offline_failed: bool,
 }
 impl std::fmt::Debug for LivePluginEffect {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LivePluginEffect")
             .field("position", &self.position)
             .field("missed_blocks", &self.missed_blocks.load(Ordering::Relaxed))
+            .field("offline_wait", &self.offline_wait)
             .finish()
     }
 }
@@ -215,6 +224,13 @@ impl Drop for LivePluginEffect {
 }
 
 impl LivePluginEffect {
+    /// Make this bridge wait for each matching worker block. This must only be
+    /// used by non-realtime rendering; normal playback remains lock-free and
+    /// bounded exactly as before.
+    pub fn enable_offline_wait(&mut self) {
+        self.offline_wait = true;
+    }
+
     /// Called on the audio callback before the frame's render. Events are
     /// sample-aligned inside the next 128-frame plug-in block, without allocation.
     pub fn midi(&mut self, channel: u8, message: LiveMidiMessage) {
@@ -306,25 +322,38 @@ impl LivePluginEffect {
             if index == 0 {
                 let expected = self.sequence_base + output_frame / LIVE_BLOCK as u64;
                 self.selected_output = None;
-                // Max 64 blocks in queue; no unbounded work in callback.
-                for _ in 0..LIVE_QUEUE_BLOCKS {
+                // Playback performs at most 64 lock-free reads. An export may
+                // wait for its fresh worker, but only to a fixed deadline.
+                let deadline = self
+                    .offline_wait
+                    .then(|| std::time::Instant::now() + OFFLINE_BLOCK_DEADLINE);
+                loop {
                     let next = self
                         .next_output
                         .take()
                         .or_else(|| self.from_worker.pop().ok());
-                    let Some(block) = next else { break };
-                    if block.sequence < expected {
-                        continue;
+                    if let Some(block) = next {
+                        if block.sequence < expected {
+                            continue;
+                        }
+                        if block.sequence == expected {
+                            self.selected_output = Some(block);
+                        } else {
+                            self.next_output = Some(block);
+                        }
+                        break;
                     }
-                    if block.sequence == expected {
-                        self.selected_output = Some(block);
-                    } else {
-                        self.next_output = Some(block);
+                    if self.offline_failed
+                        || deadline.is_none_or(|limit| std::time::Instant::now() >= limit)
+                    {
+                        break;
                     }
-                    break;
+                    // This branch is unreachable in a realtime graph.
+                    std::thread::sleep(Duration::from_micros(100));
                 }
                 if self.selected_output.is_none() {
                     self.missed_blocks.fetch_add(1, Ordering::Relaxed);
+                    self.offline_failed |= self.offline_wait;
                 }
             }
             self.selected_output
@@ -361,6 +390,7 @@ impl LivePluginEffect {
         self.dry.fill(StereoFrame::ZERO);
         self.selected_output = None;
         self.next_output = None;
+        self.offline_failed = false;
         // Avoid playing old effect tails after transport seek. The worker's
         // queued blocks carry old sequence numbers and will be discarded.
     }
@@ -416,6 +446,8 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         stop: Arc::clone(&stop),
         missed_blocks: Arc::clone(&missed_blocks),
         control: control.clone(),
+        offline_wait: false,
+        offline_failed: false,
     };
     let worker = LivePluginWorker {
         input: input_rx,
@@ -673,5 +705,47 @@ mod live_instrument_event_tests {
         let block = worker.recv().unwrap();
         assert_eq!(block.midi_count as usize, LIVE_MIDI_CAPACITY);
         assert_eq!(block.midi[LIVE_MIDI_CAPACITY - 1].kind, 2);
+    }
+}
+
+#[cfg(test)]
+mod offline_wait_tests {
+    use super::*;
+
+    #[test]
+    fn non_realtime_bridge_waits_for_fresh_processed_blocks_without_fallback() {
+        let (mut effect, mut worker) = live_plugin_pair();
+        effect.enable_offline_wait();
+        let missed = effect.missed_counter();
+        let bridge = std::thread::spawn(move || {
+            while !worker.stopped() {
+                if let Some(mut block) = worker.recv() {
+                    for frame in &mut block.frames {
+                        frame.left *= 2.0;
+                        frame.right *= -3.0;
+                    }
+                    assert!(worker.send(block));
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+        });
+
+        let mut output = Vec::new();
+        for frame in 0..(LIVE_DELAY + LIVE_BLOCK) {
+            let value = frame as f32 / 1_024.0;
+            output.push(effect.process(StereoFrame {
+                left: value,
+                right: value,
+            }));
+        }
+        for (index, frame) in output[LIVE_DELAY..].iter().enumerate() {
+            let input = index as f32 / 1_024.0;
+            assert_eq!(frame.left, input * 2.0);
+            assert_eq!(frame.right, input * -3.0);
+        }
+        assert_eq!(missed.load(Ordering::Relaxed), 0);
+        drop(effect);
+        bridge.join().unwrap();
     }
 }
