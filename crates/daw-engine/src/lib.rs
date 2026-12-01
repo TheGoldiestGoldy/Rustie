@@ -18,6 +18,7 @@ pub mod multisample;
 pub mod native;
 pub mod offline;
 pub mod parallel;
+pub mod params;
 pub mod realtime;
 pub mod sampler;
 pub mod sequencer;
@@ -62,5 +63,6 @@ pub use native::{
     NativeParamStore, NativePreset, build_native_instrument,
 };
 pub use offline::{OFFLINE_BLOCK, render_offline};
+pub use params::EffectParams;
 pub use sampler::{SamplerHandle, SamplerInstrument, SamplerParams, SamplerShared};
 pub use sequencer::ArrangementSequencer;

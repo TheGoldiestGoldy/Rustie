@@ -12,6 +12,7 @@ pub mod midi_file;
 pub mod migrate;
 pub mod model;
 pub mod multisampler;
+pub mod params;
 pub mod plugin_state;
 pub mod sampler;
 pub mod scales;
@@ -47,6 +48,10 @@ pub use model::{
     RecordInputChannels, SidechainConfig, Track, TrackKind,
 };
 pub use multisampler::{MULTISAMPLER_BANK, MultiSamplerState};
+pub use params::{
+    EFFECT_PARAM_COUNT, EffectParam, INSTRUMENT_DEVICE, MIXER_DEVICE, ParamId, ParamInfo,
+    effect_params, track_params,
+};
 pub use plugin_state::{
     FORMAT_CLAP, FORMAT_VST3, MAX_PLUGIN_STATE_BYTES, PLUGIN_STATE_VERSION, PluginStateBlob,
 };

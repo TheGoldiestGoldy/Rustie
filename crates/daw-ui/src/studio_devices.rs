@@ -350,6 +350,7 @@ impl Studio {
         if !editing {
             ui.weak("Finish the take to edit this chain.");
         }
+        let structure_before = effect_chain_structure(&track.effects);
         if let Some(track) = self.project.track_mut(id) {
             // The chain reads left to right like the signal: one device card
             // per insert, side by side, scrolling sideways when it overflows.
@@ -527,12 +528,13 @@ impl Studio {
             }
         }
         if changed {
-            self.fx_rebuild_pending = true;
-            self.dirty = true;
+            // Knobs go to the live parameter banks; only structural edits
+            // rebuild (studio_live_params.rs).
+            self.effect_chain_edited(id, &structure_before);
         }
         ui.add_space(3.0);
         ui.label(egui::RichText::new(
-            "Device settings are saved with the project. Playback rebuilds after you release a control.")
+            "Device settings are saved with the project. Knobs act at once; adding, moving or bypassing an effect rebuilds after you release.")
             .color(STUDIO_DIM).size(10.0));
     }
 }

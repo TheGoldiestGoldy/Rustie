@@ -179,6 +179,12 @@ pub struct Studio {
     /// for its input meter. Each feeds that track's monitor ring.
     input_probes: HashMap<u64, InputProbe>,
     fx_rebuild_pending: bool,
+    /// Live knob values of every built-in effect, keyed by track and effect
+    /// uid, shared with the DSP units of the playing graph
+    /// (studio_live_params.rs). A knob writes here; it never recompiles.
+    effect_params: HashMap<(u64, u64), Arc<daw_engine::EffectParams>>,
+    /// Audio graphs compiled so far (live-edit tests and measurements).
+    graph_compiles: u64,
     live_plugin_errors: HashMap<u64, String>,
     live_plugin_runtimes: HashMap<u64, Vec<LivePluginRuntime>>,
     /// UI-side handles to live worker instances, used only for native-state
@@ -641,6 +647,8 @@ impl Studio {
             capture_refresh: None,
             input_probes: HashMap::new(),
             fx_rebuild_pending: false,
+            effect_params: HashMap::new(),
+            graph_compiles: 0,
             live_plugin_errors: HashMap::new(),
             live_plugin_runtimes: HashMap::new(),
             live_clap_controls: HashMap::new(),
@@ -1129,6 +1137,13 @@ impl Studio {
         &mut self,
         enable_live: bool,
     ) -> Result<daw_engine::AudioGraph, String> {
+        self.graph_compiles += 1;
+        // Pasted or hand-built inserts may lack a unique id; live parameters
+        // are addressed by it.
+        self.project.ensure_effect_uids();
+        if enable_live {
+            self.prune_effect_params();
+        }
         if enable_live {
             // Graph rebuild replaces every worker; old control handles would
             // address dead children and must not be reused for state capture.
@@ -1199,7 +1214,13 @@ impl Studio {
             let mut bus = NodeSpec::returns(node_id);
             bus.gain = if group.muted { 0.0 } else { group.volume };
             bus.pan = group.pan;
-            bus.effects = EffectRack::prepare(&group.effects, self.sample_rate);
+            bus.effects = effect_rack(
+                &mut self.effect_params,
+                enable_live,
+                group.id,
+                &group.effects,
+                self.sample_rate,
+            );
             if enable_live {
                 let mut latency = 0;
                 for (index, insert) in group.live_inserts.iter().enumerate() {
@@ -1277,7 +1298,13 @@ impl Studio {
                             spec.session = Some(voice);
                         }
                         spec.pan = track.pan;
-                        spec.effects = EffectRack::prepare(&track.effects, self.sample_rate);
+                        spec.effects = effect_rack(
+                            &mut self.effect_params,
+                            enable_live,
+                            track.id,
+                            &track.effects,
+                            self.sample_rate,
+                        );
                         let mut uses_live_instrument = false;
                         if enable_live
                             && let Some(insert) = track.live_clap()
@@ -1371,6 +1398,11 @@ impl Studio {
                         if track.pitch_bend_range != daw_core::DEFAULT_PITCH_BEND_RANGE {
                             spec.apply_pitch_bend_range(track.pitch_bend_range);
                         }
+                        spec.state_key = if uses_live_instrument || spec.session.is_some() {
+                            daw_engine::graph::STATE_KEY_NEVER
+                        } else {
+                            midi_source_state_key(track, &mut self.native_samples, enable_live)
+                        };
                         builder.add_node(spec);
                         key_nodes.entry(track.id).or_default().push(id);
                         routes.push((id, destination));
@@ -1435,7 +1467,13 @@ impl Studio {
                     );
                     node.gain = self.monitor_gain(track);
                     node.pan = track.pan;
-                    node.effects = EffectRack::prepare(&track.effects, self.sample_rate);
+                    node.effects = effect_rack(
+                        &mut self.effect_params,
+                        enable_live,
+                        track.id,
+                        &track.effects,
+                        self.sample_rate,
+                    );
                     builder.add_node(node);
                     key_nodes.entry(track.id).or_default().push(monitor_id);
                     routes.push((monitor_id, audio_destination));
@@ -1479,7 +1517,13 @@ impl Studio {
                         let mut spec = NodeSpec::audio(id, Source::clip_lane(lane));
                         spec.gain = self.project.source_gain(track);
                         spec.pan = track.pan;
-                        spec.effects = EffectRack::prepare(&track.effects, self.sample_rate);
+                        spec.effects = effect_rack(
+                            &mut self.effect_params,
+                            enable_live,
+                            track.id,
+                            &track.effects,
+                            self.sample_rate,
+                        );
                         builder.add_node(spec);
                         key_nodes.entry(track.id).or_default().push(id);
                         routes.push((id, audio_destination));
@@ -1522,7 +1566,13 @@ impl Studio {
                             spec.session = Some(voice);
                         }
                         spec.pan = track.pan;
-                        spec.effects = EffectRack::prepare(&track.effects, self.sample_rate);
+                        spec.effects = effect_rack(
+                            &mut self.effect_params,
+                            enable_live,
+                            track.id,
+                            &track.effects,
+                            self.sample_rate,
+                        );
                         builder.add_node(spec);
                         key_nodes.entry(track.id).or_default().push(id);
                         routes.push((id, audio_destination));
@@ -2824,6 +2874,7 @@ include!("studio_track_management.rs");
 include!("studio_clip_management.rs");
 include!("studio_history.rs");
 include!("studio_live_edit.rs");
+include!("studio_live_params.rs");
 include!("studio_durability_tests.rs");
 include!("studio_audio_health.rs");
 include!("studio_persistence.rs");
