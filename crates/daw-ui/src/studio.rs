@@ -32,7 +32,10 @@ const AUDIO_OFFSET: u32 = 10_000;
 const MIDI_OFFSET: u32 = 500_000;
 const GROUP_OFFSET: u32 = 930_000;
 const LIVE_BUS_OFFSET: u32 = 850_000;
-const MAX_CLIPS: usize = 48;
+/// Arrangement clips per project; Session clips have their own, smaller limit.
+const MAX_CLIPS: usize = daw_core::session::MAX_ARRANGEMENT_CLIPS;
+const MAX_TRACKS: usize = daw_core::session::MAX_TRACKS;
+const MAX_SESSION_CLIPS: usize = daw_core::session::MAX_SESSION_CLIPS;
 type PluginScanResult = Result<Vec<PluginClass>, String>;
 
 #[derive(Clone)]
@@ -203,6 +206,9 @@ pub struct Studio {
     seek_preview_frame: Option<u64>,
     arrangement_seek_revision: u64,
     pending_arrangement_seek: Option<u64>,
+    /// A live graph swap was sent and not yet adopted; MIDI scheduling
+    /// waits for its rebase point.
+    live_swap_pending: bool,
     arrangement_plain_press: bool,
     playing: bool,
     watchdog_last_callbacks: u64,
@@ -614,6 +620,7 @@ impl Studio {
             seek_preview_frame: None,
             arrangement_seek_revision: 0,
             pending_arrangement_seek: None,
+            live_swap_pending: false,
             arrangement_plain_press: false,
             playing: false,
             watchdog_last_callbacks: 0,
@@ -811,8 +818,13 @@ impl Studio {
     }
 
     fn add_audio(&mut self, path: PathBuf) {
-        if self.visible_clip_count() >= MAX_CLIPS || self.project.tracks.len() >= 48 {
-            self.error = Some(format!("Prototype limit: at most {MAX_CLIPS} clips"));
+        if self.visible_clip_count() >= self.visible_clip_limit()
+            || self.project.tracks.len() >= MAX_TRACKS
+        {
+            self.error = Some(format!(
+                "Limit: at most {} clips and {MAX_TRACKS} tracks",
+                self.visible_clip_limit()
+            ));
             return;
         }
         let decoded = self.decode_cached(&path);
@@ -879,6 +891,15 @@ impl Studio {
         self.project.tracks.iter().map(|t| t.clips.len()).sum()
     }
 
+    /// Clip limit of the current view.
+    fn visible_clip_limit(&self) -> usize {
+        if self.view == View::Session {
+            MAX_SESSION_CLIPS
+        } else {
+            MAX_CLIPS
+        }
+    }
+
     fn visible_clip_count(&self) -> usize {
         self.project
             .tracks
@@ -894,7 +915,7 @@ impl Studio {
     }
 
     fn add_audio_track(&mut self) {
-        if self.project.tracks.len() >= 48 {
+        if self.project.tracks.len() >= MAX_TRACKS {
             self.error = Some("Maximum 48 tracks and groups".into());
             return;
         }
@@ -911,8 +932,13 @@ impl Studio {
     }
 
     fn add_midi_track(&mut self) {
-        if self.visible_clip_count() >= MAX_CLIPS || self.project.tracks.len() >= 48 {
-            self.error = Some("Clip limit reached".into());
+        if self.visible_clip_count() >= self.visible_clip_limit()
+            || self.project.tracks.len() >= MAX_TRACKS
+        {
+            self.error = Some(format!(
+                "Limit: at most {} clips and {MAX_TRACKS} tracks",
+                self.visible_clip_limit()
+            ));
             return;
         }
         let track_id = self.next_id;
@@ -966,6 +992,38 @@ impl Studio {
             .ok_or("Live CLAP audio bus ID out of range".into())
     }
 
+    /// Graph nodes that carry a track's fader gain and pan in the given view.
+    fn track_mix_nodes(track: &Track, session: bool) -> Vec<u32> {
+        let mut nodes = Vec::new();
+        match track.kind {
+            TrackKind::Audio if session => nodes.extend(
+                track
+                    .playback_clips(true)
+                    .filter(|clip| matches!(clip.kind, ClipKind::Audio(_)))
+                    .filter_map(|clip| Self::clip_audio_node(clip.id).ok()),
+            ),
+            TrackKind::Audio => nodes.extend(Self::track_audio_node(track.id).ok()),
+            TrackKind::Midi => {
+                if session {
+                    nodes.extend(
+                        track
+                            .playback_clips(true)
+                            .filter_map(|clip| Self::track_midi_node(clip.id).ok()),
+                    );
+                }
+                nodes.extend(Self::track_midi_node(track.id).ok());
+            }
+            _ => {}
+        }
+        nodes
+    }
+
+    /// The Arrangement node that plays every clip of audio track `id`. Track
+    /// and clip IDs share one ID space, so this never collides with a clip node.
+    fn track_audio_node(id: u64) -> Result<u32, String> {
+        Self::clip_audio_node(id)
+    }
+
     fn clip_audio_node(id: u64) -> Result<u32, String> {
         u32::try_from(id)
             .ok()
@@ -1015,7 +1073,7 @@ impl Studio {
         for path in paths {
             self.decode_cached(&path)?;
         }
-        if self.visible_clip_count() > MAX_CLIPS {
+        if self.visible_clip_count() > self.visible_clip_limit() {
             return Err("Too many clips".into());
         }
         let mut builder = GraphBuilder::new(self.sample_rate);
@@ -1211,43 +1269,26 @@ impl Studio {
                             }
                         }
                     }
-                    for clip in track.playback_clips(session) {
-                        let ClipKind::Audio(audio) = &clip.kind else {
-                            continue;
-                        };
-                        let id = Self::clip_audio_node(clip.id)?;
-                        let Some(prepared) = self.media.get(&audio.source) else {
-                            return Err(format!("Audio not cached: {}", audio.source.display()));
-                        };
-                        let start_frame = self
-                            .project
-                            .tempo_map
-                            .sample_frame_at(clip.start, self.sample_rate)
-                            .map_err(|e| e.to_string())?;
-                        let source = if self.view == View::Session {
-                            let loop_frames = self.tick_to_frame(clip.duration.ticks()).max(1);
-                            Source::LoopedSamples {
-                                source_offset_frames: audio.source_offset_frames,
-                                gain: audio.gain,
-                                fade_in_frames: (audio.fade_in_ms as u64 * self.sample_rate as u64
-                                    / 1000)
-                                    .max(32.min(loop_frames / 2)),
-                                fade_out_frames: (audio.fade_out_ms as u64
-                                    * self.sample_rate as u64
-                                    / 1000)
-                                    .max(32.min(loop_frames / 2)),
-                                frames: Arc::clone(&prepared.samples),
-                                start_frame: self.playhead_frame,
-                                loop_frames,
-                            }
-                        } else {
-                            Source::TrimmedSamples {
-                                source_offset_frames: audio.source_offset_frames,
-                                gain: audio.gain,
-                                fade_in_frames: audio.fade_in_ms as u64 * self.sample_rate as u64
-                                    / 1000,
-                                fade_out_frames: audio.fade_out_ms as u64 * self.sample_rate as u64
-                                    / 1000,
+                    if !session {
+                        // Arrangement: one node per track plays all its clips, so
+                        // the track's effects run once and clips add no nodes.
+                        let mut lane = Vec::new();
+                        for clip in &track.clips {
+                            let ClipKind::Audio(audio) = &clip.kind else {
+                                continue;
+                            };
+                            let Some(prepared) = self.media.get(&audio.source) else {
+                                return Err(format!(
+                                    "Audio not cached: {}",
+                                    audio.source.display()
+                                ));
+                            };
+                            let start_frame = self
+                                .project
+                                .tempo_map
+                                .sample_frame_at(clip.start, self.sample_rate)
+                                .map_err(|e| e.to_string())?;
+                            lane.push(daw_engine::LaneClip {
                                 frames: Arc::clone(&prepared.samples),
                                 start_frame,
                                 // Convert the absolute clip end, not a duration
@@ -1256,7 +1297,45 @@ impl Studio {
                                 end_frame: self.tick_to_frame(
                                     clip.start.ticks().saturating_add(clip.duration.ticks()),
                                 ),
-                            }
+                                source_offset_frames: audio.source_offset_frames,
+                                gain: audio.gain,
+                                fade_in_frames: audio.fade_in_ms as u64 * self.sample_rate as u64
+                                    / 1000,
+                                fade_out_frames: audio.fade_out_ms as u64 * self.sample_rate as u64
+                                    / 1000,
+                            });
+                        }
+                        let id = Self::track_audio_node(track.id)?;
+                        let mut spec = NodeSpec::audio(id, Source::clip_lane(lane));
+                        spec.gain = self.project.source_gain(track);
+                        spec.pan = track.pan;
+                        spec.effects = EffectRack::prepare(&track.effects, self.sample_rate);
+                        builder.add_node(spec);
+                        key_nodes.entry(track.id).or_default().push(id);
+                        routes.push((id, audio_destination));
+                        continue;
+                    }
+                    for clip in track.playback_clips(session) {
+                        let ClipKind::Audio(audio) = &clip.kind else {
+                            continue;
+                        };
+                        let id = Self::clip_audio_node(clip.id)?;
+                        let Some(prepared) = self.media.get(&audio.source) else {
+                            return Err(format!("Audio not cached: {}", audio.source.display()));
+                        };
+                        let loop_frames = self.tick_to_frame(clip.duration.ticks()).max(1);
+                        let source = Source::LoopedSamples {
+                            source_offset_frames: audio.source_offset_frames,
+                            gain: audio.gain,
+                            fade_in_frames: (audio.fade_in_ms as u64 * self.sample_rate as u64
+                                / 1000)
+                                .max(32.min(loop_frames / 2)),
+                            fade_out_frames: (audio.fade_out_ms as u64 * self.sample_rate as u64
+                                / 1000)
+                                .max(32.min(loop_frames / 2)),
+                            frames: Arc::clone(&prepared.samples),
+                            start_frame: self.playhead_frame,
+                            loop_frames,
                         };
                         let mut spec = NodeSpec::audio(id, source);
                         spec.gain = self.project.source_gain(track);
@@ -1428,6 +1507,7 @@ impl Studio {
     }
 
     fn start_playback_with_sources(&mut self, select_first_scene: bool) {
+        self.live_swap_pending = false;
         self.playback_view = self.view;
         self.midi_reset_routing();
         self.park_driver();
@@ -1542,7 +1622,20 @@ impl Studio {
         self.start_midi_monitor();
     }
 
+    /// Apply a project edit to the sound. While the Arrangement plays, the
+    /// new graph is swapped in live (short crossfade, transport keeps
+    /// running, see `studio_live_edit.rs`); otherwise the stream restarts.
     fn restart_for_edit(&mut self) {
+        if self.playing && self.recorder.is_none() && self.live_rebuild() {
+            return;
+        }
+        self.restart_stream();
+    }
+
+    /// Stop, rebuild and restart playback. Needed when the stream itself
+    /// changes (backend, rate) or while recording-related routing changes,
+    /// where the take's clock must not be rebased.
+    fn restart_stream(&mut self) {
         if self.recorder.is_some() {
             self.error = Some("Finish the microphone take before rebuilding playback; restarting the output clock would misalign the recording.".into());
             return;
@@ -1565,6 +1658,9 @@ impl Studio {
         }
         if self.playback_view == View::Session {
             self.sync_session_active();
+            return;
+        }
+        if self.live_swap_pending {
             return;
         }
         let Some(driver) = self.driver.as_mut() else {
@@ -1644,27 +1740,8 @@ impl Studio {
                     .get(&(track.id, AutomationTarget::Pan))
                     .copied()
                     .unwrap_or(track.pan);
-                let ids = track
-                    .playback_clips(self.playback_view == View::Session)
-                    .filter_map(|clip| match track.kind {
-                        TrackKind::Audio => Self::clip_audio_node(clip.id)
-                            .ok()
-                            .map(|node| (node, clip.id)),
-                        TrackKind::Midi if self.playback_view == View::Session => {
-                            Self::track_midi_node(clip.id)
-                                .ok()
-                                .map(|node| (node, clip.id))
-                        }
-                        _ => None,
-                    })
-                    .chain(if track.kind == TrackKind::Midi {
-                        Self::track_midi_node(track.id)
-                            .ok()
-                            .map(|id| (id, track.id))
-                    } else {
-                        None
-                    });
-                for (node, _) in ids {
+                let ids = Self::track_mix_nodes(track, self.playback_view == View::Session);
+                for node in ids {
                     let _ = driver.controller().immediate(EngineCommand::RampGain {
                         node,
                         target_gain: gain,
@@ -2407,6 +2484,16 @@ impl eframe::App for Studio {
                     .load(Ordering::Relaxed);
                 let seek_rendered = telemetry.arrangement_seek_revision.load(Ordering::Acquire)
                     == self.arrangement_seek_revision;
+                if seek_rendered && self.live_swap_pending {
+                    // The live swap was adopted: reschedule MIDI from the
+                    // rebase point with the edited schedule.
+                    self.live_swap_pending = false;
+                    let frame = telemetry.live_swap_frame.load(Ordering::Relaxed);
+                    let cursor =
+                        ScheduleCursor::new(&self.schedule, frame, self.playback_loop_frames());
+                    self.play_project_start = frame;
+                    self.schedule_cursor = Some(cursor);
+                }
                 if self.playback_view != View::Arrangement || seek_rendered {
                     self.pending_arrangement_seek = None;
                     if self.playback_view == View::Arrangement {
@@ -2623,6 +2710,7 @@ include!("studio_track_management.rs");
 include!("studio_clip_management.rs");
 include!("studio_history.rs");
 include!("studio_audio_health.rs");
+include!("studio_live_edit.rs");
 include!("studio_persistence.rs");
 include!("studio_views.rs");
 include!("studio_browser.rs");
@@ -2655,6 +2743,7 @@ include!("studio_library_dnd.rs");
 include!("studio_sidechain.rs");
 include!("studio_boot.rs");
 include!("studio_groove.rs");
+include!("studio_track_node_tests.rs");
 
 #[cfg(test)]
 mod sample_rate_selection_tests {

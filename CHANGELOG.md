@@ -1,5 +1,24 @@
 # Changelog
 
+## 1 December 2026: Multi-core rendering (maturity 1, fourth stage)
+
+- Tracks now render on several CPU cores at once. Big projects use about a third of the CPU time on a 4-core machine (80 tracks with EQ and a compressor: 35% of one core before, 12% now). The sound is bit-identical.
+- Multi-core turns on only when the system grants the extra audio threads real-time priority, as it does for the main audio thread. `RUSTIE_RENDER_THREADS=0` turns it off.
+
+## 1 December 2026: Block rendering (maturity 1, third stage)
+
+- The engine renders up to 128 frames at a time, track by track, instead of every track one frame at a time. The sound is unchanged (bit-identical in tests), and CPU use is about the same or slightly lower. This prepares rendering on several CPU cores.
+
+## 1 December 2026: Bigger projects (maturity 1, second stage)
+
+- The 48-clip and 48-track limits are gone from the Arrangement: projects now hold up to 4,096 clips and 128 tracks. The Session view keeps its 48-clip limit for now.
+- Each audio track plays all its clips through one engine node, so a track's effects run once rather than once per clip. Effects now treat the track as one stream, so a compressor reacts to the whole track, as in other DAWs.
+
+## 30 November 2026: Edits no longer stop playback (maturity 1, first stage)
+
+- While the Arrangement plays, adding or moving clips, adding tracks, adding or removing effects, undo and redo no longer stop and restart playback. The sound crossfades to the edited version in about 5 ms and the playhead keeps going.
+- Held notes are struck again from the edit point, and effect tails restart; live plug-ins still restart on each edit. Session playback and recording keep the old behaviour for now.
+
 ## 30 November 2026: Audio devices and reliability (maturity 4)
 
 - An XRUN counter in the status bar shows dropouts (click to reset). Pick the buffer size in Audio / MIDI devices: 32 to 2048 frames, with the delay in ms; only the stream restarts.

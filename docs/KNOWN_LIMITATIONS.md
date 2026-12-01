@@ -13,6 +13,8 @@
 - Distribution notices and contributor-rights confirmation remain open. This source publication does not declare Beta 1 shippable.
 
 [Release decision](BETA1_RELEASE_DECISION.md) · [Current follow-ups](PROJECT_STATUS.md) · [Verification](VERIFICATION.md)
+- Edits during Arrangement playback swap the engine live, but every node is rebuilt: held notes are re-struck from the edit point, reverb and delay tails restart, and live plug-ins restart (a short dropout on plug-in tracks). Edits during Session playback or recording still restart playback.
+- Projects hold up to 128 tracks and 4,096 Arrangement clips; the Session view still holds 48 clips. Multi-core rendering needs real-time priority for its worker threads; without it Rusty renders on one core. A single heavy track cannot be split across cores.
 - There is no native PipeWire backend yet; on PipeWire systems Rusty uses PulseAudio or JACK through PipeWire's compatibility layers.
 - The xrun counter cannot see dropouts that the backend hides (some PulseAudio setups absorb them in a large server buffer).
 - Device return is detected by name; a device that comes back under a different name needs a manual choice.

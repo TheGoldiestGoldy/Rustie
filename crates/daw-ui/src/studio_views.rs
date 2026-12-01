@@ -602,7 +602,7 @@ impl Studio {
             Some("play") => self.start_playback(),
             Some("pause") => self.pause_playback(),
             Some("stop") => self.stop_playback(),
-            Some("refresh") => self.restart_for_edit(),
+            Some("refresh") => self.restart_stream(),
             Some("open") => self.open_project(),
             Some("save") => self.save_project(false),
             Some("save_as") => self.save_project(true),

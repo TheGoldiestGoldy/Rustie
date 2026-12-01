@@ -36,6 +36,32 @@ UI / control thread
 - Atomic callback count, rendered/project frames, command overflows, generated peak, block peak, *predicted callback-to-output delay*.
 - Linux real-time scheduling negotiation outside the callback, using existing scheduling permissions/RTKit fallback.
 
+## Multi-core rendering (maturity 1, fourth stage)
+
+Blocks render level by level. A node's level is one more than the deepest node it reads (audio routes and sidechain keys), so the nodes of a level are independent: typically every track is level 0, groups and returns level 1, and the master last. Block rendering pulls inputs (each node sums its incoming routes and keys from earlier nodes' output blocks), so two nodes of one level never write the same memory. Each route's delay line belongs to its destination.
+
+`parallel::RenderPool` runs worker threads at real-time priority (`SCHED_FIFO` or RTKit). For a level with at least two nodes, the audio thread publishes it with one atomic store and an unpark, renders nodes itself alongside the workers (each node is claimed by a compare-exchange on a generation-tagged counter), and spins until the level is done. Workers spin for 60 µs after a level so the next level of the same block finds them awake, then park. Nothing on the audio thread allocates or locks (`rt_no_alloc.rs`). Results are bit-identical to single-core rendering (`tests/parallel_render.rs`).
+
+Workers: one fewer than the CPU cores, at most 7, none on dual-cores. `RUSTIE_RENDER_THREADS=N` overrides it (0 = single-core). If any worker cannot get real-time priority, the pool is not used, because a preempted worker would stall the audio thread. `DriverInfo::render_workers` reports the count.
+
+## Block rendering (maturity 1, third stage)
+
+`RenderEngine::process_interleaved` renders in blocks of up to `MAX_BLOCK` (128) frames. A block ends just before the next queued command and at the Arrangement loop end, so every command still lands on its exact frame. Inside a block, `AudioGraph::render_block` runs node by node: each node renders all its frames before the next node starts, which keeps that node's DSP state in cache. The output is bit-identical to rendering frame by frame (`block_rendering_is_bit_identical_to_frame_rendering`). While a gain or pan ramp or a live-swap crossfade runs, the engine falls back to one frame at a time.
+
+The DSP inside each node is still per-sample. The point of this stage is the structure: each node's block is a unit of work that a later stage can hand to worker threads.
+
+## Tracks as nodes (maturity 1, second stage)
+
+In the Arrangement, each audio track compiles to one engine node whose source is a `Source::ClipLane`: the track's clips sorted by start, with a running maximum of clip ends so finished clips are skipped in amortised constant time and overlapping clips are summed. The track's effects run once per track instead of once per clip, so a clip no longer costs a node or an effect chain. MIDI tracks were already one node per track. Session clips keep one node each (48 at most), because each owns a launch voice.
+
+Limits: 128 tracks and 4,096 Arrangement clips per project (`daw_core::session::MAX_TRACKS`, `MAX_ARRANGEMENT_CLIPS`), and 512 graph nodes (`MAX_NODES`, equal to `NodePeaks::CAPACITY`).
+
+## Live edits (maturity 1, first stage)
+
+While the Arrangement plays, an edit no longer stops the transport. The UI compiles a new graph and sends it with `Controller::replace_graph_live(graph, revision)`. The callback adopts it without stopping, crossfades from the old graph over `LIVE_SWAP_FADE_FRAMES` (256 frames, about 5 ms), keeps play state, position, loop and queued commands (same epoch, node ids keep their meaning), drops queued arrangement events, and rebases the arrangement clock at the swap frame (`EngineTelemetry::live_swap_frame`, revision published as the arrangement seek revision). The UI then reschedules MIDI from that frame, chasing held notes and automation. The old graph returns through the `retired` ring after the fade. No allocation on the audio thread (`rt_no_alloc.rs`).
+
+Not yet incremental: all nodes are rebuilt, so instrument voices and effect tails restart at the swap, and live plug-in workers are respawned. Session playback, recording, and backend changes keep the full restart (`Studio::restart_stream`).
+
 ## Stream health (maturity 4)
 
 - **Xruns.** `EngineTelemetry::health` (`daw-engine/src/health.rs`) counts cpal `Xrun` stream errors and callbacks that arrive more than 1.5 buffers + 2 ms after the previous one (one count per missed buffer). The status bar shows `XRUN n` (click to reset); the UI logs each new batch to stderr with the time, buffer size and rate.

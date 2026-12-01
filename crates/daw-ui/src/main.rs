@@ -58,7 +58,7 @@ fn check_project_file(path: &std::path::Path) -> Result<(), String> {
     }
     if project.tracks.is_empty()
         || arrangement_clips + session_clips == 0
-        || project.tracks.len() > 48
+        || project.tracks.len() > daw_core::session::MAX_TRACKS
     {
         return Err("Project has no playable clips or exceeds the prototype's limits".into());
     }
