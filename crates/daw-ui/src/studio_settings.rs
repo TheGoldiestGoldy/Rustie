@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SETTINGS window: every app preference in one place (AUDIO, DEVICES,
-// PLUG-INS, GENERAL). Preferences are small text files in ~/.config/rustie,
+// PLUG-INS, ARRANGEMENT, GENERAL). Preferences are small text files in ~/.config/rustie,
 // one per setting, like hover-help and audio-buffer-frames. They are app
 // state, not project state, so they are not undoable.
 
@@ -15,17 +15,44 @@ enum SettingsSection {
     Audio,
     Devices,
     Plugins,
+    Arrangement,
     General,
 }
 
+/// Which window edge the Library is pinned to (Settings > ARRANGEMENT).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LibrarySide {
+    #[default]
+    Left,
+    Right,
+}
+
+impl LibrarySide {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+}
+
+/// The saved Library side. A missing, unreadable or unknown file means LEFT.
+fn load_library_side(dir: Option<&Path>) -> LibrarySide {
+    match read_pref(dir, "library-side").as_deref().map(str::trim) {
+        Some("right") => LibrarySide::Right,
+        _ => LibrarySide::Left,
+    }
+}
+
 impl SettingsSection {
-    const ALL: [Self; 4] = [Self::Audio, Self::Devices, Self::Plugins, Self::General];
+    const ALL: [Self; 5] = [Self::Audio, Self::Devices, Self::Plugins, Self::Arrangement, Self::General];
 
     fn label(self) -> &'static str {
         match self {
             Self::Audio => "AUDIO",
             Self::Devices => "DEVICES",
             Self::Plugins => "PLUG-INS",
+            Self::Arrangement => "ARRANGEMENT",
             Self::General => "GENERAL",
         }
     }
@@ -35,6 +62,7 @@ impl SettingsSection {
             Self::Audio => "Driver, sample rate, buffer size and the live stream status.",
             Self::Devices => "Recording input of the audio track and the MIDI keyboard.",
             Self::Plugins => "Folders Rusty searches for plug-ins, your own folders and what the scan found.",
+            Self::Arrangement => "Where the Library menu sits: left or right of the arrangement.",
             Self::General => "Hover help, how many autosaves to keep, and the quick-start guide.",
         }
     }
@@ -53,6 +81,8 @@ struct AppSettings {
     autosave_keep: usize,
     /// Plug-in folders the user added, scanned after the standard ones.
     plugin_folders: Vec<PathBuf>,
+    /// Window edge the Library panel is pinned to.
+    library_side: LibrarySide,
 }
 
 impl Default for AppSettings {
@@ -64,6 +94,7 @@ impl Default for AppSettings {
             preferred_sample_rate: None,
             autosave_keep: AUTOSAVE_KEEP_DEFAULT,
             plugin_folders: Vec::new(),
+            library_side: LibrarySide::default(),
         }
     }
 }
@@ -123,7 +154,8 @@ impl AppSettings {
                     .collect()
             })
             .unwrap_or_default();
-        Self { config_dir, preferred_sample_rate, autosave_keep, plugin_folders, ..Self::default() }
+        let library_side = load_library_side(dir);
+        Self { config_dir, preferred_sample_rate, autosave_keep, plugin_folders, library_side, ..Self::default() }
     }
 
     fn save(&self, name: &str, contents: &str) -> Result<(), String> {
@@ -344,6 +376,7 @@ impl Studio {
                                 SettingsSection::Audio => self.settings_audio(ui),
                                 SettingsSection::Devices => self.settings_devices(ui),
                                 SettingsSection::Plugins => self.settings_plugins(ui),
+                                SettingsSection::Arrangement => self.settings_arrangement(ui),
                                 SettingsSection::General => self.settings_general(ui),
                             });
                         });
@@ -530,6 +563,37 @@ impl Studio {
         }
     }
 
+    /// Pin the Library to a window edge. Applies on the next frame, no
+    /// restart; an app preference, so not undoable.
+    fn set_library_side(&mut self, side: LibrarySide) {
+        if self.settings.library_side == side {
+            return;
+        }
+        self.settings.library_side = side;
+        if let Err(error) = self.settings.save("library-side", &format!("{}\n", side.key())) {
+            self.error = Some(format!("Could not save the Library location: {error}"));
+        }
+    }
+
+    fn settings_arrangement(&mut self, ui: &mut egui::Ui) {
+        eg_group_row(ui, "library menu location", None);
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            for (side, label, help) in [
+                (LibrarySide::Left, "LEFT", "Pin the Library to the left edge of the window, beside the track names."),
+                (LibrarySide::Right, "RIGHT", "Pin the Library to the right edge of the window."),
+            ] {
+                if eg_key(ui, ("settings-library-side", label), Vec2::new(96.0, 28.0), label,
+                    self.settings.library_side == side, EgKeyStyle::Toggle)
+                    .help("LIBRARY MENU LOCATION", help)
+                    .clicked()
+                {
+                    self.set_library_side(side);
+                }
+            }
+        });
+    }
+
     fn settings_general(&mut self, ui: &mut egui::Ui) {
         eg_group_row(ui, "hover help", None);
         ui.add_space(4.0);
@@ -708,6 +772,24 @@ mod settings_tests {
         assert_eq!(load_backend(Some(&config)), Some(Backend::Alsa));
         fs::write(config.join("audio-backend"), "nonsense").unwrap();
         assert_eq!(load_backend(Some(&config)), None, "an unknown value is ignored");
+        fs::remove_dir_all(config).unwrap();
+    }
+
+    #[test]
+    fn library_side_pref_round_trips_and_defaults_to_left() {
+        let config = temp_config("library-side");
+        assert_eq!(load_library_side(None), LibrarySide::Left);
+        assert_eq!(load_library_side(Some(&config)), LibrarySide::Left, "missing file means LEFT");
+        assert_eq!(AppSettings::load(Some(config.clone())).library_side, LibrarySide::Left);
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.settings.config_dir = Some(config.clone());
+        studio.set_library_side(LibrarySide::Right);
+        assert_eq!(studio.settings.library_side, LibrarySide::Right);
+        assert_eq!(AppSettings::load(Some(config.clone())).library_side, LibrarySide::Right);
+        studio.set_library_side(LibrarySide::Left);
+        assert_eq!(load_library_side(Some(&config)), LibrarySide::Left);
+        fs::write(config.join("library-side"), "sideways").unwrap();
+        assert_eq!(load_library_side(Some(&config)), LibrarySide::Left, "an unknown value means LEFT");
         fs::remove_dir_all(config).unwrap();
     }
 
