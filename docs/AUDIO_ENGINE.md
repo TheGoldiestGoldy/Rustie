@@ -64,9 +64,9 @@ The DSP inside each node is still per-sample. The point of this stage is the str
 
 ## Tracks as nodes (maturity 1, second stage)
 
-In the Arrangement, each audio track compiles to one engine node whose source is a `Source::ClipLane`: the track's clips sorted by start, with a running maximum of clip ends so finished clips are skipped in amortised constant time and overlapping clips are summed. The track's effects run once per track instead of once per clip, so a clip no longer costs a node or an effect chain. MIDI tracks were already one node per track. Session clips keep one node each (48 at most), because each owns a launch voice.
+In the Arrangement, each audio track compiles to one engine node whose source is a `Source::ClipLane`: the track's clips sorted by start, with a running maximum of clip ends so finished clips are skipped in amortised constant time and overlapping clips are summed. The track's effects run once per track instead of once per clip, so a clip no longer costs a node or an effect chain. MIDI tracks were already one node per track. Session works the same way (2026-12-01, `session.rs::SessionLane`): one lane node per Session track holds every slot clip as prepared `SessionVoice` data, sorted by clip id, and plays at most one of them. A launch switches the active clip at the grid line inside the node: MIDI clips get all-notes-off and their controller resets, then the next clip's events, on the track's one instrument; audio clips crossfade over 128 frames (outgoing falls, incoming rises from the grid frame). Track start and stop ramp the post-effects gate over 128 frames as before. MIDI tracks keep their separate live-MIDI monitor node. A 64-track by 100-scene set compiles to 64 lane nodes, not 6,400.
 
-Limits: 128 tracks and 4,096 Arrangement clips per project (`daw_core::session::MAX_TRACKS`, `MAX_ARRANGEMENT_CLIPS`), and 512 graph nodes (`MAX_NODES`, equal to `NodePeaks::CAPACITY`).
+Limits: 128 tracks and 4,096 Arrangement clips per project (`daw_core::session::MAX_TRACKS`, `MAX_ARRANGEMENT_CLIPS`), 1,024 scenes and 8,192 Session clips (`MAX_SCENES`, `MAX_SESSION_SLOTS`), and 512 graph nodes (`MAX_NODES`, equal to `NodePeaks::CAPACITY`).
 
 ## Live edits (maturity 1, first stage)
 

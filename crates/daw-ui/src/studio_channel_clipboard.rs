@@ -212,8 +212,8 @@ impl Studio {
             return false;
         }
         let session_clips: usize = self.project.tracks.iter().map(|t| t.session_slots.len()).sum();
-        if session_clips.saturating_add(source.session_slots.len()) > MAX_SESSION_CLIPS {
-            self.error = Some(format!("Maximum {MAX_SESSION_CLIPS} Session clips"));
+        if session_clips.saturating_add(source.session_slots.len()) > MAX_SESSION_SLOTS {
+            self.error = Some(format!("Maximum {MAX_SESSION_SLOTS} Session clips"));
             return false;
         }
         let ids = 1 + source.clips.len() + source.session_slots.len();

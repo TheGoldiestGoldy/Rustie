@@ -5,14 +5,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::{ClipKind, Project, TrackKind};
 
-pub const MAX_SESSION_CLIPS: usize = 48;
 /// Tracks per project. Each Arrangement track is one engine node (plus one
 /// for a live plug-in), well inside the engine's 512-node graph.
 pub const MAX_TRACKS: usize = 128;
 /// Arrangement clips per project. Clips share their track's engine node, so
 /// this bounds memory and editing cost, not the audio graph.
 pub const MAX_ARRANGEMENT_CLIPS: usize = 4096;
-pub const MAX_SCENES: usize = 48;
+/// Session clips per project. Each Session track plays all its clips from
+/// one engine node, so this is a memory and editing sanity bound only.
+pub const MAX_SESSION_SLOTS: usize = 8192;
+/// Scenes per project: a UI bound; scenes cost nothing in the engine.
+pub const MAX_SCENES: usize = 1024;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum LaunchGrid {
@@ -100,7 +103,7 @@ impl Project {
             .iter()
             .map(|t| t.session_slots.len())
             .sum::<usize>()
-            > MAX_SESSION_CLIPS
+            > MAX_SESSION_SLOTS
         {
             return Err("too many Session clips");
         }
