@@ -63,6 +63,7 @@ enum Detail {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BrowserSection {
+    Factory,
     All,
     Instruments,
     Effects,
@@ -230,6 +231,11 @@ pub struct Studio {
     native_panels: HashMap<u64, NativePanelState>,
     /// DRUM RACK / SAMPLER sample buffers and their lock-free handles.
     native_samples: NativeSampleCache,
+    /// Factory library browser, audition and credits (studio_factory.rs).
+    factory: FactoryUi,
+    /// Loaded MULTI-SAMPLER instruments, by SFZ reference.
+    multi_samples: MultiSampleCache,
+    multi_handles: HashMap<u64, MultiSamplerHandle>,
     drum_rack_handles: HashMap<u64, DrumRackHandle>,
     sampler_handles: HashMap<u64, SamplerHandle>,
     drum_ui: DrumRackUi,
@@ -676,6 +682,9 @@ impl Studio {
             native_handles: HashMap::new(),
             native_panels: HashMap::new(),
             native_samples: NativeSampleCache::default(),
+            factory: FactoryUi::default(),
+            multi_samples: MultiSampleCache::default(),
+            multi_handles: HashMap::new(),
             drum_rack_handles: HashMap::new(),
             sampler_handles: HashMap::new(),
             drum_ui: DrumRackUi::default(),
@@ -1372,6 +1381,8 @@ impl Studio {
                                 soundfont_handles: &mut self.soundfont_handles,
                                 soundfont_error: &mut self.soundfont_error,
                                 native_samples: &mut self.native_samples,
+                                multi_samples: &mut self.multi_samples,
+                                multi_handles: &mut self.multi_handles,
                                 drum_rack_handles: &mut self.drum_rack_handles,
                                 sampler_handles: &mut self.sampler_handles,
                             })
@@ -2567,6 +2578,8 @@ impl eframe::App for Studio {
         }
         self.sampler_ui.drop_rect = None;
         self.poll_native_samples(ctx);
+        self.poll_factory(ctx);
+        self.factory_credits_window(ctx);
         self.poll_plugin_job();
         self.poll_plugin_scan();
         self.poll_mix_export();
@@ -2896,6 +2909,8 @@ include!("studio_library_dnd.rs");
 include!("studio_sidechain.rs");
 include!("studio_boot.rs");
 include!("studio_groove.rs");
+include!("studio_factory.rs");
+
 include!("studio_track_node_tests.rs");
 include!("studio_input_picker.rs");
 include!("studio_plugins_menu.rs");
