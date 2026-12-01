@@ -190,26 +190,35 @@ impl Studio {
         }
     }
 
-    /// Put a live CLAP/VST3 insert on a track (one per track until
-    /// maturity 3 adds multiple inserts).
+    /// Put a live CLAP/VST3 insert on a track. A MIDI track has one
+    /// instrument (a new one replaces it); audio tracks and groups chain
+    /// any number of plug-in effects, in the order they were added.
     fn insert_live_plugin(&mut self, track_id: u64, bundle: PathBuf, class_id: String) {
         let replacing = self
             .project
             .tracks
             .iter()
             .find(|track| track.id == track_id)
-            .is_some_and(|track| track.live_clap.is_some());
+            .is_some_and(|track| track.kind == TrackKind::Midi && track.live_clap().is_some());
         let Some(track) = self.project.track_mut(track_id) else {
             return;
         };
         let midi = track.kind == TrackKind::Midi;
         let name = bundle.file_stem().unwrap_or_default().to_string_lossy().to_string();
-        track.live_clap = Some(ClapLiveInsert {
+        let insert = ClapLiveInsert {
             bundle,
             class_id,
             enabled: true,
             state: None,
-        });
+        };
+        if midi {
+            match track.live_inserts.first_mut() {
+                Some(first) => *first = insert,
+                None => track.live_inserts.push(insert),
+            }
+        } else {
+            track.live_inserts.push(insert);
+        }
         self.live_plugin_errors.remove(&track_id);
         self.dirty = true;
         self.status = match (midi, replacing) {
@@ -395,10 +404,31 @@ mod plugins_menu_tests {
         studio.plugin_classes = vec![class("org.comp", false), class("org.synth", true)];
         studio.request_plugin_insert(bundle.clone());
         let insert = studio.project.tracks.iter().find(|t| t.id == audio).unwrap()
-            .live_clap.clone().expect("inserted in one click");
+            .live_clap().cloned().expect("inserted in one click");
         assert_eq!(insert.bundle, bundle);
         assert_eq!(insert.class_id, "org.comp");
         assert!(studio.plugin_windows.class_choice.is_none());
+    }
+
+    #[test]
+    fn audio_tracks_chain_plugins_in_order_and_midi_tracks_keep_one_instrument() {
+        let (mut studio, audio, midi) = studio_with_tracks();
+        for (name, class_id) in [("A", "org.a"), ("B", "org.b")] {
+            studio.insert_live_plugin(
+                audio,
+                PathBuf::from(format!("/usr/lib/clap/{name}.clap")),
+                class_id.into(),
+            );
+        }
+        let ids: Vec<_> = studio.project.tracks.iter().find(|t| t.id == audio).unwrap()
+            .live_inserts.iter().map(|i| i.class_id.clone()).collect();
+        assert_eq!(ids, ["org.a", "org.b"]);
+        for class_id in ["org.s1", "org.s2"] {
+            studio.insert_live_plugin(midi, PathBuf::from("/usr/lib/clap/S.clap"), class_id.into());
+        }
+        let synth = studio.project.tracks.iter().find(|t| t.id == midi).unwrap();
+        assert_eq!(synth.live_inserts.len(), 1, "a second instrument replaces the first");
+        assert_eq!(synth.live_inserts[0].class_id, "org.s2");
     }
 
     #[test]
@@ -410,7 +440,7 @@ mod plugins_menu_tests {
         studio.plugin_classes = vec![class("org.a", true), class("org.b", true)];
         studio.request_plugin_insert(bundle);
         assert_eq!(studio.plugin_windows.class_choice, Some(midi));
-        assert!(studio.project.tracks.iter().find(|t| t.id == midi).unwrap().live_clap.is_none());
+        assert!(studio.project.tracks.iter().find(|t| t.id == midi).unwrap().live_inserts.is_empty());
     }
 
     #[test]
@@ -425,7 +455,7 @@ mod plugins_menu_tests {
         sender.send(Ok(vec![class("org.delay", false)])).unwrap();
         studio.poll_plugin_scan();
         let insert = studio.project.tracks.iter().find(|t| t.id == audio).unwrap()
-            .live_clap.clone().expect("inserted once inspection finished");
+            .live_clap().cloned().expect("inserted once inspection finished");
         assert_eq!(insert.class_id, "org.delay");
     }
 }

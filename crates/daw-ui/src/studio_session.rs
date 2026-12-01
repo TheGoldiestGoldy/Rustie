@@ -307,7 +307,7 @@ impl Studio {
         let active = &self.session_active;
         let meters = &self.session_meters;
         let track_meters = self.track_meters.clone();
-        let master_meter = self.master_meter;
+        let master_meter = self.master_meter_mono();
 
         egui::ScrollArea::both()
             .id_salt("slate_session_surface")

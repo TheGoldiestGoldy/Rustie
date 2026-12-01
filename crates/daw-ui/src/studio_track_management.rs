@@ -296,7 +296,7 @@ impl Studio {
         let mut changed = false;
         let mut select = None;
         let meters = self.track_meters.clone();
-        let master_meter = self.master_meter;
+        let master_meters = (self.master_meter_left, self.master_meter_right);
         let mut action = None;
         let groups = self.project.tracks.iter()
             .filter(|t| t.kind == TrackKind::Group)
@@ -456,8 +456,13 @@ impl Studio {
                                 let meter_height = fader_height + 14.0;
                                 let (r, resp) = ui.allocate_exact_size(
                                     Vec2::new(18.0, meter_height), Sense::hover());
-                                eg_segment_meter(ui.painter(), r, master_meter, 32, true);
-                                resp.help("MASTER PEAK", "Peak level of the master output.");
+                                // Two bars, left and right channel.
+                                let half = Vec2::new((r.width() - 2.0) / 2.0, r.height());
+                                eg_segment_meter(ui.painter(), Rect::from_min_size(r.min, half),
+                                    master_meters.0, 32, true);
+                                eg_segment_meter(ui.painter(), Rect::from_min_size(
+                                    r.min + Vec2::new(half.x + 2.0, 0.0), half), master_meters.1, 32, true);
+                                resp.help("MASTER PEAK", "Peak level of the master output, left and right.");
                                 ui.label(egui::RichText::new(if peak > 0.0 {
                                     format!("{:.1} dB", 20.0 * peak.log10())
                                 } else { "-INF".to_string() })

@@ -533,7 +533,7 @@ impl Studio {
         if let Some(track) = self.project.track_mut(track_id) {
             track.instrument = Some(instrument);
             // A live CLAP/VST3 instrument would silence the native device.
-            if let Some(insert) = track.live_clap.as_mut()
+            if let Some(insert) = track.live_clap_mut()
                 && insert.enabled
             {
                 insert.enabled = false;

@@ -157,6 +157,51 @@ impl Default for NodePeaks {
     }
 }
 
+/// Lock-free single-producer ring of recent master output samples (f32
+/// bits) for the UI oscilloscope. The audio callback pushes; the UI reads
+/// the newest samples. A reader may see a sample overwritten mid-read,
+/// which is harmless for a display.
+pub struct ScopeRing {
+    samples: Box<[AtomicU32]>,
+    /// Total samples pushed (wraps); published with Release after each write.
+    written: AtomicU32,
+}
+
+impl ScopeRing {
+    pub const CAPACITY: usize = 1024;
+    /// The callback writes one scope sample per this many output frames.
+    pub const DECIMATION: u32 = 4;
+
+    /// Producer side (audio callback only). No allocation.
+    pub fn push(&self, sample: f32) {
+        let index = self.written.load(Ordering::Relaxed);
+        self.samples[index as usize % Self::CAPACITY].store(sample.to_bits(), Ordering::Relaxed);
+        self.written.store(index.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Fill `out` (at most [`Self::CAPACITY`] long) with the newest samples,
+    /// oldest first. Slots never written read as 0.
+    pub fn read_latest(&self, out: &mut [f32]) {
+        let len = out.len().min(Self::CAPACITY);
+        let written = self.written.load(Ordering::Acquire);
+        let start = written.wrapping_sub(len as u32);
+        for (offset, slot) in out[..len].iter_mut().enumerate() {
+            let index = start.wrapping_add(offset as u32) as usize % Self::CAPACITY;
+            *slot = f32::from_bits(self.samples[index].load(Ordering::Relaxed));
+        }
+        out[len..].fill(0.0);
+    }
+}
+
+impl Default for ScopeRing {
+    fn default() -> Self {
+        Self {
+            samples: (0..Self::CAPACITY).map(|_| AtomicU32::new(0)).collect(),
+            written: AtomicU32::new(0),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct EngineTelemetry {
     /// Snapshot, updated once per audio callback rather than every sample.
@@ -172,6 +217,13 @@ pub struct EngineTelemetry {
     pub output_peak_bits: AtomicU32,
     /// Per callback-block peak, for responsive UI metering. Separate from max peak.
     pub current_peak_bits: AtomicU32,
+    /// Per callback-block peak of the left output channel (channel 0).
+    pub current_peak_left_bits: AtomicU32,
+    /// Per callback-block peak of the right output channel (channel 1;
+    /// equal to the left one on a mono device).
+    pub current_peak_right_bits: AtomicU32,
+    /// Recent master output (mono sum, decimated) for the UI scope.
+    pub scope: ScopeRing,
     /// Device-backend prediction of callback-to-output delay. Not round-trip latency.
     pub predicted_playback_delay_us: AtomicU64,
     /// Replacement graphs adopted by the callback since the stream opened.
@@ -498,6 +550,8 @@ pub struct RenderEngine {
     wrap_pending: bool,
     /// Crossfade length for audio clips at the loop wrap.
     loop_seam_frames: u64,
+    /// Frames until the next scope sample (see [`ScopeRing::DECIMATION`]).
+    scope_phase: u32,
 }
 
 /// Default loop-wrap crossfade for audio clips.
@@ -561,6 +615,7 @@ pub fn create_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
         loop_seam_frames,
         loop_range: None,
         timeline_frame: 0,
+        scope_phase: 0,
     };
     (controller, engine)
 }
@@ -1180,7 +1235,8 @@ impl RenderEngine {
             playing: self.playing,
         });
         self.drain_live_midi(frames as u64);
-        let mut peak = 0.0_f32;
+        let mut peak_left = 0.0_f32;
+        let mut peak_right = 0.0_f32;
         let mut chunks = data.chunks_exact_mut(channels);
         let total = chunks.len();
         let mut done = 0;
@@ -1188,25 +1244,39 @@ impl RenderEngine {
             let len = self.next_block(total - done);
             done += len;
             for (sample, frame) in self.block[..len].iter().zip(&mut chunks) {
-                if channels == 1 {
+                // Read back after sanitizing: L/R peaks and the scope's mono sum.
+                let (left, right) = if channels == 1 {
                     frame[0] = sanitize((sample.left + sample.right) * 0.5);
+                    (frame[0], frame[0])
                 } else {
                     frame[0] = sanitize(sample.left);
                     frame[1] = sanitize(sample.right);
                     frame[2..].fill(0.0);
+                    (frame[0], frame[1])
+                };
+                peak_left = peak_left.max(left.abs());
+                peak_right = peak_right.max(right.abs());
+                if self.scope_phase == 0 {
+                    self.telemetry.scope.push((left + right) * 0.5);
+                    self.scope_phase = ScopeRing::DECIMATION;
                 }
-                for &sample in &frame[..channels.min(2)] {
-                    peak = peak.max(sample.abs());
-                }
+                self.scope_phase -= 1;
             }
         }
         chunks.into_remainder().fill(0.0);
+        let peak = peak_left.max(peak_right);
         self.telemetry
             .output_peak_bits
             .fetch_max(peak.to_bits(), Ordering::Relaxed);
         self.telemetry
             .current_peak_bits
             .store(peak.to_bits(), Ordering::Relaxed);
+        self.telemetry
+            .current_peak_left_bits
+            .store(peak_left.to_bits(), Ordering::Relaxed);
+        self.telemetry
+            .current_peak_right_bits
+            .store(peak_right.to_bits(), Ordering::Relaxed);
         self.graph.publish_node_peaks(
             &self.telemetry.node_peaks,
             &self.telemetry.node_gain_reduction,
@@ -1499,6 +1569,48 @@ mod tests {
         assert_eq!(out, [0.375; 4]);
         assert_eq!(ui.telemetry().rendered_frames.load(Ordering::Relaxed), 4);
         assert_eq!(ui.telemetry().callbacks.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn stereo_peaks_follow_each_channel() {
+        let (mut ui, mut engine) = fixture();
+        ui.immediate(EngineCommand::Play).unwrap();
+        let mut out = [0.0; 8];
+        engine.process_interleaved(&mut out, 2);
+        let telemetry = ui.telemetry();
+        let bits = |atomic: &AtomicU32| f32::from_bits(atomic.load(Ordering::Relaxed));
+        assert_eq!(bits(&telemetry.current_peak_left_bits), 0.5);
+        assert_eq!(bits(&telemetry.current_peak_right_bits), 0.25);
+        assert_eq!(bits(&telemetry.current_peak_bits), 0.5);
+        // Mono device: both channels report the folded-down signal.
+        engine.process_interleaved(&mut out, 1);
+        assert_eq!(bits(&telemetry.current_peak_left_bits), 0.375);
+        assert_eq!(bits(&telemetry.current_peak_right_bits), 0.375);
+    }
+
+    #[test]
+    fn scope_ring_holds_latest_decimated_mono_samples() {
+        let ring = ScopeRing::default();
+        let mut out = [1.0_f32; 512];
+        ring.read_latest(&mut out);
+        assert!(out.iter().all(|&s| s == 0.0), "empty ring reads silent");
+        // A ramp longer than the ring: the newest 512 come back in order.
+        for i in 0..1500 {
+            ring.push(i as f32);
+        }
+        ring.read_latest(&mut out);
+        let expected: Vec<f32> = (988..1500).map(|i| i as f32).collect();
+        assert_eq!(out.as_slice(), expected.as_slice());
+
+        // The callback writes the mono sum of every 4th frame.
+        let (mut ui, mut engine) = fixture();
+        ui.immediate(EngineCommand::Play).unwrap();
+        let mut frames = [0.0; 32];
+        engine.process_interleaved(&mut frames, 2);
+        assert_eq!(ui.telemetry().scope.written.load(Ordering::Relaxed), 4);
+        let mut latest = [0.0_f32; 4];
+        ui.telemetry().scope.read_latest(&mut latest);
+        assert_eq!(latest, [0.375; 4]);
     }
 
     #[test]

@@ -33,7 +33,7 @@ pub use drum_rack::{
 };
 pub use engine::{
     Controller, EngineCommand, EngineTelemetry, NodePeaks, QueueError, RenderEngine,
-    ScheduledCommand, create_engine,
+    ScheduledCommand, ScopeRing, create_engine,
 };
 pub use graph::{
     AudioGraph, ClipLane, GraphBuilder, GraphError, LaneClip, MAX_BLOCK, NodeKind, NodeSpec, Route,

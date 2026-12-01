@@ -13,8 +13,8 @@ enum ChannelCard {
     Instrument,
     /// A built-in effect, by index in the track's chain.
     Effect(usize),
-    /// The live CLAP/VST3 insert.
-    Plugin,
+    /// A live CLAP/VST3 insert, by index in the track's `live_inserts`.
+    Plugin(usize),
 }
 
 /// The cards the CHANNEL tab shows for a track. Group buses have neither an
@@ -27,9 +27,7 @@ fn channel_cards(track: &Track) -> Vec<ChannelCard> {
         _ => {}
     }
     cards.extend((0..track.effects.len()).map(ChannelCard::Effect));
-    if track.live_clap.is_some() {
-        cards.push(ChannelCard::Plugin);
-    }
+    cards.extend((0..track.live_inserts.len()).map(ChannelCard::Plugin));
     cards
 }
 
@@ -38,7 +36,7 @@ fn channel_cards(track: &Track) -> Vec<ChannelCard> {
 fn channel_device_count(track: &Track) -> usize {
     channel_cards(track)
         .into_iter()
-        .filter(|card| matches!(card, ChannelCard::Effect(_) | ChannelCard::Plugin))
+        .filter(|card| matches!(card, ChannelCard::Effect(_) | ChannelCard::Plugin(_)))
         .count()
 }
 
@@ -89,9 +87,11 @@ impl Studio {
             }
             self.draw_effect_chain(ui);
         }
-        if cards.contains(&ChannelCard::Plugin) {
-            ui.label(egui::RichText::new("↓").font(eg_mono(12.0)).color(EG_ASH));
-            self.channel_plugin_card(ui, track_id);
+        for card in &cards {
+            if let ChannelCard::Plugin(index) = *card {
+                ui.label(egui::RichText::new("↓").font(eg_mono(12.0)).color(EG_ASH));
+                self.channel_plugin_card(ui, track_id, index);
+            }
         }
         if !has_chain {
             ui.add_space(6.0);
@@ -152,21 +152,23 @@ impl Studio {
         }
     }
 
-    fn channel_plugin_card(&mut self, ui: &mut egui::Ui, track_id: u64) {
+    fn channel_plugin_card(&mut self, ui: &mut egui::Ui, track_id: u64, index: usize) {
         let Some(saved) = self
             .project
             .tracks
             .iter()
             .find(|track| track.id == track_id)
-            .and_then(|track| track.live_clap.clone())
+            .and_then(|track| track.live_inserts.get(index).cloned())
         else {
             return;
         };
-        let midi = self
-            .project
-            .tracks
-            .iter()
-            .any(|track| track.id == track_id && track.kind == TrackKind::Midi);
+        // On a MIDI track the first insert is the instrument.
+        let midi = index == 0
+            && self
+                .project
+                .tracks
+                .iter()
+                .any(|track| track.id == track_id && track.kind == TrackKind::Midi);
         let editing = self.recorder.is_none() && self.midi_take.is_none();
         let mut action = None;
         eg_panel_frame().show(ui, |ui| {
@@ -177,7 +179,7 @@ impl Studio {
             ui.horizontal(|ui| {
                 if eg_key(
                     ui,
-                    ("plugin-power", track_id),
+                    ("plugin-power", track_id, index),
                     Vec2::new(30.0, 22.0),
                     "ON",
                     saved.enabled,
@@ -229,8 +231,10 @@ impl Studio {
                 if saved.enabled {
                     self.capture_live_plugin_states(Some(track_id));
                 }
-                if let Some(insert) =
-                    self.project.track_mut(track_id).and_then(|t| t.live_clap.as_mut())
+                if let Some(insert) = self
+                    .project
+                    .track_mut(track_id)
+                    .and_then(|t| t.live_inserts.get_mut(index))
                 {
                     insert.enabled = !insert.enabled;
                     self.dirty = true;
@@ -239,7 +243,9 @@ impl Studio {
             }
             Some("remove") => {
                 if let Some(track) = self.project.track_mut(track_id) {
-                    track.live_clap = None;
+                    if index < track.live_inserts.len() {
+                        track.live_inserts.remove(index);
+                    }
                     self.live_plugin_errors.remove(&track_id);
                     self.dirty = true;
                     self.status = "Plug-in removed".into();
@@ -261,7 +267,7 @@ mod channel_tests {
             track.effects.push(BuiltinEffect::new(BuiltinEffectKind::Eq8));
         }
         if plugin {
-            track.live_clap = Some(ClapLiveInsert {
+            track.live_inserts.push(ClapLiveInsert {
                 bundle: PathBuf::from("/usr/lib/clap/X.clap"),
                 class_id: "x".into(),
                 enabled: true,
@@ -282,7 +288,7 @@ mod channel_tests {
                 ChannelCard::Instrument,
                 ChannelCard::Effect(0),
                 ChannelCard::Effect(1),
-                ChannelCard::Plugin,
+                ChannelCard::Plugin(0),
             ],
             "signal order"
         );
