@@ -743,6 +743,11 @@ pub struct MidiClip {
     /// CC, pitch-bend and aftertouch lanes. Old projects have none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub controllers: Vec<crate::controllers::ControllerLane>,
+    /// Editor view this clip reopens in on a DRUM RACK track: `Some(true)`
+    /// step sequencer, `Some(false)` piano roll, `None` the default (steps).
+    /// A UI preference only; playback ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_view: Option<bool>,
 }
 
 impl MidiClip {
@@ -750,6 +755,7 @@ impl MidiClip {
         Self {
             notes,
             controllers: Vec::new(),
+            step_view: None,
         }
     }
 
