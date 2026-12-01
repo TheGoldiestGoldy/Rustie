@@ -770,6 +770,109 @@ mod export_tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Export of a real LSP CLAP limiter matches a paced playback capture
+    /// of the same project once playback's plug-in latency is removed.
+    #[test]
+    #[ignore = "requires /usr/lib/clap/lsp-plugins.clap and RUSTY_PLUGIN_WORKER"]
+    fn real_lsp_export_matches_paced_playback_capture() {
+        const RATE: u32 = 48_000;
+        const FRAMES: u64 = 24_000;
+        let dir = std::env::temp_dir().join(format!(
+            "rustie-real-lsp-parity-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("sine.wav");
+        let output = dir.join("export.wav");
+        {
+            let mut wav = hound::WavWriter::create(
+                &source,
+                hound::WavSpec {
+                    channels: 2,
+                    sample_rate: RATE,
+                    bits_per_sample: 32,
+                    sample_format: hound::SampleFormat::Float,
+                },
+            )
+            .unwrap();
+            for n in 0..FRAMES {
+                // Loud enough that the limiter is actually working.
+                let s = 0.9 * (std::f32::consts::TAU * 220.0 * n as f32 / RATE as f32).sin();
+                wav.write_sample(s).unwrap();
+                wav.write_sample(-s).unwrap();
+            }
+            wav.finalize().unwrap();
+        }
+        let mut studio = Studio::with_sample_rate(RATE);
+        studio.view = View::Arrangement;
+        studio.project = Project::new("real LSP parity", Tempo::default());
+        studio.project.tracks.clear();
+        studio.selected_track = None;
+        studio.import_audio(source);
+        let track = studio.selected_track.unwrap();
+        studio.project.track_mut(track).unwrap().live_inserts = vec![daw_core::ClapLiveInsert {
+            bundle: PathBuf::from("/usr/lib/clap/lsp-plugins.clap"),
+            class_id: "in.lsp-plug.limiter_stereo".into(),
+            enabled: true,
+            state: None,
+        }];
+        let schedule = studio.compiled_arrangement_schedule();
+
+        let compiled = studio.compiled_plugin_export_graph().unwrap();
+        let latency = compiled.latency_frames as usize;
+        render_mix_to_wav_compensated(
+            compiled.graph,
+            &schedule,
+            FRAMES,
+            compiled.latency_frames,
+            &output,
+            RATE,
+            compiled.runtimes,
+        )
+        .unwrap();
+        let exported: Vec<f32> = hound::WavReader::open(&output)
+            .unwrap()
+            .into_samples::<f32>()
+            .map(Result::unwrap)
+            .collect();
+
+        // Playback: realtime bridge, device-sized callbacks paced at real time
+        // so the worker is never starved into its dry fallback.
+        let mut graph = studio.compiled_graph_with_live(true).unwrap();
+        graph.set_sequencer(ArrangementSequencer::new(&schedule));
+        let (mut controller, mut engine) = daw_engine::create_engine(graph);
+        controller
+            .immediate(EngineCommand::SetGain { node: METRONOME_ID, gain: 0.0 })
+            .unwrap();
+        controller.seek_arrangement(0, 1).unwrap();
+        controller.immediate(EngineCommand::Play).unwrap();
+        let block = 256_usize;
+        let block_time = std::time::Duration::from_secs_f64(block as f64 / f64::from(RATE));
+        let mut played = Vec::new();
+        let mut buffer = vec![0.0_f32; block * 2];
+        while played.len() < (FRAMES as usize + latency) * 2 {
+            let started = std::time::Instant::now();
+            engine.process_interleaved(&mut buffer, 2);
+            played.extend_from_slice(&buffer);
+            if let Some(rest) = block_time.checked_sub(started.elapsed()) {
+                std::thread::sleep(rest);
+            }
+        }
+        let played = &played[latency * 2..(FRAMES as usize + latency) * 2];
+        assert_eq!(exported.len(), played.len());
+
+        let peak = exported.iter().fold(0.0_f32, |m, s| m.max(s.abs()));
+        assert!(peak > 0.1, "export is silent: peak {peak}");
+        let worst = exported
+            .iter()
+            .zip(played)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        println!("LSP limiter parity: latency {latency} frames, peak {peak:.4}, max diff {worst:.2e}");
+        assert!(worst < 1e-4, "export and playback differ by {worst}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     #[ignore = "requires official Surge XT VST3 in RUSTIE_SURGE_VST3 and RUSTY_PLUGIN_WORKER"]
     fn real_surge_vst3_instrument_export_includes_reported_tail() {
