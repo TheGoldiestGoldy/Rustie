@@ -70,6 +70,18 @@ Chase (seek, play from stop, loop wrap, graph adoption) restores controller and 
 
 An edit that changes only the schedule (automation, groove) sends a new sequencer with `Controller::replace_sequencer` instead of a new graph. The callback hands over note by note (`ArrangementSequencer::take_over`): notes held in both keep sounding, others are released or struck. Sequencers carry a revision, and the engine never trades one for an older one, so a live graph swap compiled before an automation edit cannot bring back the old schedule. Old sequencers come back to the control thread through their own retire ring.
 
+## Offline export (maturity 2, second stage)
+
+`daw_engine::render_offline` (`crates/daw-engine/src/offline.rs`) renders a graph through a fresh `RenderEngine` with the same block path as playback: its sequencer, automation ramps, controller lanes, loop seam and the output clamp. It plays from frame 0, applies setup commands first (export mutes the metronome), and hands the caller interleaved chunks of at most `OFFLINE_BLOCK` (1,024) frames, so `render_mix_to_wav` streams to the WAV writer and memory stays bounded. Worker threads come from `RenderPool::start_offline`: normal priority, never real-time, so an export cannot starve live playback. The output is bit-identical to a playback capture whatever the buffer sizes (test `export_is_sample_identical_to_playback_and_carries_automation`). `examples/export_bench.rs` times a 5-minute 40-track song.
+
+## Loop seam (maturity 2, second stage)
+
+With an arrangement loop set, every clip lane gets a `LoopSeam` (`graph.rs`): over the last `frames` before the loop end it crossfades linearly from the clip's own audio into the audio that leads up to the loop start, so at the wrap the output already matches what follows. The default is `LOOP_SEAM_MS` (5 ms); `EngineCommand::SetLoopCrossfade { frames }` changes it and 0 restores the hard cut. Lanes outside the window are unchanged. Instruments and effect tails are not crossfaded.
+
+## Sidechain latency compensation (maturity 2, second stage)
+
+A node's input latency is the latest arrival among its audio inputs and its key routes. Audio inputs that arrive earlier go through the existing edge delays; when a key is the latest, the node's own source is delayed too (`source_delays`). Each key route has its own delay line (`key_delays`, parallel to `key_incoming`) padded to the destination's input latency, so a key behind a 512-sample plug-in ducks on the same frame of the mix as with no latency, and a fast key waits for a slow destination. Both the per-frame and block paths use the same lines.
+
 ## Stream health (maturity 4)
 
 - **Xruns.** `EngineTelemetry::health` (`daw-engine/src/health.rs`) counts cpal `Xrun` stream errors and callbacks that arrive more than 1.5 buffers + 2 ms after the previous one (one count per missed buffer). The status bar shows `XRUN n` (click to reset); the UI logs each new batch to stderr with the time, buffer size and rate.
