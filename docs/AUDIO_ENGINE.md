@@ -36,11 +36,17 @@ UI / control thread
 - Atomic callback count, rendered/project frames, command overflows, generated peak, block peak, *predicted callback-to-output delay*.
 - Linux real-time scheduling negotiation outside the callback, using existing scheduling permissions/RTKit fallback.
 
+## Ramps inside blocks (marathon 04b)
+
+Gain and pan ramps (fader moves, volume and pan automation, Session launch ramps, arming) no longer push the engine onto the per-frame path. At the start of each block, every running ramp writes its value for each frame of the block into a per-node curve (`AudioGraph::fill_ramp_curve`, `MAX_BLOCK` floats per node for gain and for pan, sized at build), with the same f32 steps, finiteness check and clamp as the old per-frame `set_gain` / `set_pan`; a ramp that ends inside the block holds its target. The node's block render multiplies by the curve instead of the scalar, on the audio thread or a render worker, so multi-core stays on. Output is bit-identical to the per-frame path (`tests/block_ramps.rs` compares bit patterns against one-frame callbacks, with and without workers). Only the live-swap crossfade still renders one frame at a time. The block path also plays armed live inputs while stopped, as the frame path always did.
+
+128 tracks with 64 automation lanes (`stress big-automation`, 60 s): p50 124% -> 34% and p99 213% -> 94% of the deadline at 3 workers; 125% -> 107% p50 single-threaded.
+
 ## Stress harness (marathon 04)
 
 `examples/stress.rs` renders beat-making projects headless through `process_interleaved_at` in 128-frame callbacks and prints each callback's time as a share of the 2.667 ms deadline: `beat` (16 tracks: DRUM RACK, SAMPLER, native synths, audio loops, EQ8 + COMP everywhere, two reverbs, bass keyed from the kick), `big` (128 tracks), `churn` (`beat` plus a live graph swap every 100 ms, a sequencer swap every 250 ms and 200 live notes/s, compared with an untouched render), `session` (48 clips relaunching every 1/16) and `automation` / `big-automation`. `--threads 0,1,3` picks the render workers. `AudioGraph::render_block_profiled` gives per-node render time for the profile table; it is a diagnostic, never called by the callback. Re-run it after merges that touch the engine.
 
-Measured on 1 December: a 16-track beat costs about 14% of one core; 128 tracks about 110% (fits only with workers); any running gain or pan ramp sends the whole graph down the per-frame path, which is single-threaded (128 tracks with automation: 133% of a core whatever the worker count).
+Measured on 1 December: a 16-track beat costs about 14% of one core; 128 tracks about 110% (fits only with workers); gain and pan ramps used to send the whole graph down the single-threaded per-frame path (fixed in 04b, below).
 
 ## Multi-core rendering (maturity 1, fourth stage)
 
@@ -52,7 +58,7 @@ Workers: one fewer than the CPU cores, at most 7, none on dual-cores. `RUSTIE_RE
 
 ## Block rendering (maturity 1, third stage)
 
-`RenderEngine::process_interleaved` renders in blocks of up to `MAX_BLOCK` (128) frames. A block ends just before the next queued command and at the Arrangement loop end, so every command still lands on its exact frame. Inside a block, `AudioGraph::render_block` runs node by node: each node renders all its frames before the next node starts, which keeps that node's DSP state in cache. The output is bit-identical to rendering frame by frame (`block_rendering_is_bit_identical_to_frame_rendering`). While a gain or pan ramp or a live-swap crossfade runs, the engine falls back to one frame at a time.
+`RenderEngine::process_interleaved` renders in blocks of up to `MAX_BLOCK` (128) frames. A block ends just before the next queued command and at the Arrangement loop end, so every command still lands on its exact frame. Inside a block, `AudioGraph::render_block` runs node by node: each node renders all its frames before the next node starts, which keeps that node's DSP state in cache. The output is bit-identical to rendering frame by frame (`block_rendering_is_bit_identical_to_frame_rendering`). While a live-swap crossfade runs, the engine falls back to one frame at a time; gain and pan ramps render inside blocks (see Ramps inside blocks).
 
 The DSP inside each node is still per-sample. The point of this stage is the structure: each node's block is a unit of work that a later stage can hand to worker threads.
 
