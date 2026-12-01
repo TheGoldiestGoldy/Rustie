@@ -13,7 +13,7 @@ OLED black, one ember accent, and every control within reach.
 [![CI](https://img.shields.io/github/actions/workflow/status/TheGoldiestGoldy/Rustie/ci.yml?style=flat-square&labelColor=000&label=CI)](https://github.com/TheGoldiestGoldy/Rustie/actions)
 [![Status: development preview](https://img.shields.io/badge/status-development%20preview-8b8780?style=flat-square&labelColor=000)](docs/PROJECT_STATUS.md)
 
-[**Take the interactive tour**](https://thegoldiestgoldy.github.io/Rustie/) · [Architecture explainer](docs/ARCHITECTURE_EXPLAINER.md) · [Build it](#build-and-run) · [Where it's going](#where-its-going) · [Support Rusty](#free-for-life)
+[**Take the interactive tour**](https://thegoldiestgoldy.github.io/Rustie/) · [**Read the manual**](https://thegoldiestgoldy.github.io/Rustie/manual/) ([PDF](site/manual/rusty-architecture-explainer.pdf)) · [Architecture explainer](docs/ARCHITECTURE_EXPLAINER.md) · [Build it](#build-and-run) · [Where it's going](#where-its-going) · [Support Rusty](#free-for-life)
 
 <br>
 
@@ -103,6 +103,8 @@ Its first code was written on 16 November 2026. Two weeks later it records audio
 | 21 Nov | First integrated build: saved Session scenes, batch editing, SoundFonts. 154 tests passed, and a ten-minute recording ran with zero dropped input |
 | 22 Nov | A real mic session found quiet takes and weak feedback. Input meters, channel choice and click-to-seek followed |
 | **29 Nov** | **Ember/Grid redesign**, loop bracket, automation lanes, compressor, drag-and-drop editing and a GPL-3.0 licence. Then built-in PNO-1, EPN-1, SYN-1 and FM-1, the drum rack and sampler, groove and swing, sidechain, MIDI controller lanes, a velocity editor, MIDI file import and export, and hover help |
+| 30 Nov | Open factory sound library work, a Wayland launch fix, and a maturity plan built from an outside-style audit |
+| **1 Dec** | **Engine 2.0 lands.** Tracks as engine nodes, block rendering across several cores (bit-identical to one core), edits while playing without stopping, sequencing on the audio thread, exports that match playback sample for sample, loop crossfades, sidechain latency compensation and on-time live MIDI. Also project versions with migrations and background saves, xrun and device-loss handling, several plug-ins per track, non-destructive clip trim, a Settings window, a grid selector and split time signature, per-pad swing, channel copy and paste, and a stereo master meter with a real scope |
 
 | **1 Dec** | **Engine maturity and workflow:** block-based multi-core rendering, live graph swaps, engine-owned sequencing, shared offline export, background saving, shared undo snapshots, device recovery, multiple live inserts, MIDI timing improvements, clip trimming, channel clipboard, per-pad swing, master metering and Settings. |
 
@@ -116,7 +118,7 @@ We want Rusty to become the DAW people reach for first, on Linux and then everyw
 
 1. **Beta 1: make and save a song.** Record, edit, mix, save, reopen and export on real hardware. Most of the work is done; what's left is hardware listening and packaging. ([release decision](docs/BETA1_RELEASE_DECISION.md))
 2. **Beta 2: make it dependable.** Device recovery, measured latency, long sessions, clean installs on more than one distribution.
-3. **Engine 2.0: scale to real sessions.** Core milestones are merged: track-based graph nodes, block processing, multi-core rendering, engine-owned Arrangement sequencing and shared offline rendering. State-preserving live edits and hardware validation remain open.
+3. **Engine 2.0: scale to real sessions.** Core milestones are merged: track-based graph nodes, block processing, multi-core rendering, engine-owned Arrangement sequencing and shared offline rendering. Next: knobs and edits that keep every other sound playing, a Session View without the 48-clip limit, disk streaming for long audio and a native PipeWire backend, then hardware validation.
 4. **v1: a production tool.** Plug-in editor windows and parameter automation, sends and returns, time-stretching, MIDI and stem interchange, automation in exports.
 5. **Beyond.** More instruments, macOS and Windows builds, and [Autonatural](docs/AUTONATURAL.md), our research into pitch correction that keeps a singer's expression.
 
