@@ -193,6 +193,7 @@ impl Studio {
             return;
         }
         let selection = self.editor_selection();
+        let before = self.project.clone();
         let restored = self.history.step(&mut self.project, selection, redo);
         let Some(restored) = restored else { return };
         self.restore_editor_selection(restored);
@@ -201,8 +202,12 @@ impl Studio {
         self.dirty = true;
         self.status = if redo {"Redid project edit".into()} else {"Undid project edit".into()};
         self.sync_native_handles();
-        // TODO(agent1): apply the minimal live graph edit instead of a rebuild.
-        self.restart_for_edit();
+        if self.only_effect_params_differ(&before) {
+            // Knob-only undo: the live banks take the old values, no rebuild.
+            self.push_all_effect_params();
+        } else {
+            self.restart_for_edit();
+        }
     }
 }
 

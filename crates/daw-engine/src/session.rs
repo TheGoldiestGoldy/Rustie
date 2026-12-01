@@ -119,7 +119,7 @@ impl SlotMeter {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Hash)]
 enum VoiceMessage {
     NoteOn(u8, u8),
     NoteOff(u8),
@@ -308,6 +308,94 @@ impl SessionLane {
             cycle_end: 0,
             next_event: 0,
             next_frame: u64::MAX,
+        }
+    }
+
+    /// Structural identity of this lane for state-preserving live swaps:
+    /// track position, tempo clock and every clip's prepared content. Two
+    /// lanes with the same key play identically from the same state.
+    pub fn content_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.track.hash(&mut h);
+        for segment in &self.clock.0 {
+            segment.tick.hash(&mut h);
+            segment.frame.to_bits().hash(&mut h);
+            segment.frames_per_tick.to_bits().hash(&mut h);
+        }
+        for voice in &self.voices {
+            voice.clip.hash(&mut h);
+            voice.duration.hash(&mut h);
+            for event in &voice.events {
+                event.tick.hash(&mut h);
+                event.message.hash(&mut h);
+            }
+            voice.resets.hash(&mut h);
+            if let Some(Source::LoopedSamples {
+                frames,
+                source_offset_frames,
+                gain,
+                fade_in_frames,
+                fade_out_frames,
+                ..
+            }) = &voice.audio
+            {
+                (frames.as_ptr() as usize).hash(&mut h);
+                frames.len().hash(&mut h);
+                source_offset_frames.hash(&mut h);
+                gain.to_bits().hash(&mut h);
+                fade_in_frames.hash(&mut h);
+                fade_out_frames.hash(&mut h);
+            }
+        }
+        h.finish()
+    }
+
+    /// Continue `old`'s performance in this structurally identical lane
+    /// (same [`Self::content_key`]) at a live swap: the playing clip, its
+    /// loop position, a pending launch and the gain ramps carry over, and
+    /// this lane's meters take over the old meters' readings. Audio thread;
+    /// no allocation.
+    pub(crate) fn take_state_from(&mut self, old: &SessionLane) {
+        if old.voices.len() != self.voices.len() {
+            return;
+        }
+        self.active = old.active;
+        self.pending = old.pending;
+        self.envelope = old.envelope;
+        self.fade_in = old.fade_in;
+        self.outgoing = old.outgoing;
+        self.cycle_tick = old.cycle_tick;
+        self.cycle_end = old.cycle_end;
+        self.next_event = old.next_event;
+        self.next_frame = old.next_frame;
+        for (new, old) in self.voices.iter_mut().zip(&old.voices) {
+            if let (
+                Some(Source::LoopedSamples {
+                    start_frame,
+                    loop_frames,
+                    ..
+                }),
+                Some(Source::LoopedSamples {
+                    start_frame: old_start,
+                    loop_frames: old_loop,
+                    ..
+                }),
+            ) = (&mut new.audio, &old.audio)
+            {
+                *start_frame = *old_start;
+                *loop_frames = *old_loop;
+            }
+            for (to, from) in [
+                (&new.meter.origin, &old.meter.origin),
+                (&new.meter.cycle_start, &old.meter.cycle_start),
+                (&new.meter.cycle_end, &old.meter.cycle_end),
+            ] {
+                to.store(from.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+            new.meter
+                .flags
+                .store(old.meter.flags.load(Ordering::Acquire), Ordering::Release);
         }
     }
 

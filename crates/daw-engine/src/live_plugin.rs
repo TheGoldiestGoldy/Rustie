@@ -83,7 +83,7 @@ impl LiveMidiEvent {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LiveMidiMessage {
     NoteOn(u8, u8),
     NoteOff(u8),

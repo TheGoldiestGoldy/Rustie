@@ -7,22 +7,29 @@
 // (maturity 2), which chases held notes and automation at the swap point.
 // Nothing stops or restarts.
 //
-// Not yet incremental: every node is rebuilt, so instrument voices and
-// effect tails restart at the swap (held notes are chased, not continued),
-// and live plug-in workers are respawned as before. Session playback and
-// anything during a recording still take the full restart path.
+// State-preserving (marathon 05): unchanged nodes keep voices, tails and
+// cursors through the swap (`AudioGraph::adopt_state_from`); effect knobs
+// never get here (studio_live_params.rs). Live plug-in workers are still
+// respawned. Anything during a recording still takes the full restart path.
+// Session (marathon 08): each Session track is one lane node, so an edit
+// swaps live too and every unchanged lane keeps its playing clip, loop
+// position and voices; the edited lane resumes its clip at the playhead.
 
 impl Studio {
     /// Try a live swap for the current edit. Returns false when the caller
     /// must fall back to a full restart.
     fn live_rebuild(&mut self) -> bool {
         if !self.playing
-            || self.playback_view != View::Arrangement
             || self.recorder.is_some()
             || self.midi_take.is_some()
             || self.driver.is_none()
         {
             return false;
+        }
+        let session = self.playback_view == View::Session;
+        if session {
+            // The rebuilt lanes resume what is playing now.
+            self.sync_session_active();
         }
         let visible = self.view;
         self.view = self.playback_view;
@@ -32,7 +39,9 @@ impl Studio {
         let Ok(mut graph) = compiled else {
             return false;
         };
-        graph.set_sequencer(self.arrangement_sequencer(&schedule));
+        if !session {
+            graph.set_sequencer(self.arrangement_sequencer(&schedule));
+        }
         let revision = self.arrangement_seek_revision.wrapping_add(1);
         let loop_command = self.arrangement_loop_command();
         let Some(driver) = self.driver.as_mut() else {
