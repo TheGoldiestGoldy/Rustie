@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Timestamped live MIDI (maturity 2, third stage).
+//!
+//! Hardware MIDI is stamped with [`live_clock_ns`] on the MIDI input thread
+//! and pushed straight into the engine through a [`LiveMidiSender`], so it
+//! never waits for a UI frame. The audio callback maps each stamp onto an
+//! engine frame with a smoothed clock ([`LiveClock`]) plus one buffer of
+//! latency, so an event that arrived during the previous buffer plays at the
+//! same offset in this one: constant latency, no jitter from buffer
+//! boundaries or the UI.
+
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+
+use std::sync::atomic::Ordering;
+
+use rtrb::Producer;
+
+use crate::engine::EngineTelemetry;
+use crate::live_plugin::LiveMidiMessage;
+
+/// Live MIDI events in flight between the MIDI thread and the callback.
+pub const LIVE_MIDI_CAPACITY: usize = 1024;
+
+/// Callback times more than this many buffers off the smoothed clock reset
+/// it (an xrun, a stall or the first callback).
+const RESET_BUFFERS: f64 = 2.0;
+
+/// Weight of each callback's measured time in the smoothed clock. Small,
+/// so wake-up jitter of a millisecond moves events by about 0.04 ms; the
+/// clock settles within about 128 callbacks (under a second at 256 frames).
+const SMOOTHING: f64 = 1.0 / 128.0;
+
+/// Monotonic nanoseconds since the clock's epoch (the first call in this
+/// process). Lock-free and allocation-free after the first call, which
+/// [`crate::create_engine`] makes on the control thread.
+pub fn live_clock_ns() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    let elapsed = EPOCH.get_or_init(Instant::now).elapsed();
+    u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// One live MIDI message for `node`, stamped with [`live_clock_ns`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimedLiveMidi {
+    pub time_ns: u64,
+    pub node: u32,
+    pub channel: u8,
+    pub message: LiveMidiMessage,
+}
+
+/// Sends timestamped live MIDI to one engine. Clones share the same queue;
+/// use it from any non-audio thread (it takes a short lock).
+#[derive(Clone)]
+pub struct LiveMidiSender {
+    producer: Arc<Mutex<Producer<TimedLiveMidi>>>,
+    telemetry: Arc<EngineTelemetry>,
+}
+
+impl LiveMidiSender {
+    pub(crate) fn new(producer: Producer<TimedLiveMidi>, telemetry: Arc<EngineTelemetry>) -> Self {
+        Self {
+            producer: Arc::new(Mutex::new(producer)),
+            telemetry,
+        }
+    }
+
+    /// Queue one event. False when the queue is full, which is counted as
+    /// a queue overflow (the status bar shows DROPPED).
+    pub fn send(&self, event: TimedLiveMidi) -> bool {
+        let sent = self
+            .producer
+            .lock()
+            .is_ok_and(|mut producer| producer.push(event).is_ok());
+        if !sent {
+            self.telemetry
+                .queue_overflows
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        sent
+    }
+
+    /// True when both send to the same engine.
+    pub fn same_engine(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.producer, &other.producer)
+    }
+}
+
+/// Where the clock says a callback starts: `ref_ns` is the smoothed time of
+/// engine frame `ref_frame`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LiveClock {
+    pub ref_ns: f64,
+    pub ref_frame: u64,
+    pub sample_rate: u32,
+    valid: bool,
+}
+
+impl LiveClock {
+    pub fn new(sample_rate: u32) -> Self {
+        Self {
+            sample_rate,
+            ..Self::default()
+        }
+    }
+
+    /// Feed the time a callback for `frame` started. Follows the device
+    /// slowly, so wake-up jitter does not move events; jumps on a reset.
+    pub fn update(&mut self, now_ns: u64, frame: u64, buffer_frames: usize) {
+        let ns_per_frame = 1e9 / f64::from(self.sample_rate.max(1));
+        let now = now_ns as f64;
+        if self.valid && frame >= self.ref_frame {
+            let predicted = self.ref_ns + (frame - self.ref_frame) as f64 * ns_per_frame;
+            let error = now - predicted;
+            if error.abs() <= RESET_BUFFERS * buffer_frames.max(1) as f64 * ns_per_frame {
+                self.ref_ns = predicted + error * SMOOTHING;
+                self.ref_frame = frame;
+                return;
+            }
+        }
+        self.ref_ns = now;
+        self.ref_frame = frame;
+        self.valid = true;
+    }
+
+    /// Engine frame at which an event stamped `time_ns` plays, `latency`
+    /// frames after its time on the clock. Never before `ref_frame`.
+    pub fn frame_at(&self, time_ns: u64, latency: u64) -> u64 {
+        let offset = self.offset_at(time_ns, latency);
+        self.ref_frame.saturating_add(offset.max(0) as u64)
+    }
+
+    /// Frames from `ref_frame` to where an event stamped `time_ns` plays,
+    /// negative when that is before the reference.
+    pub fn offset_at(&self, time_ns: u64, latency: u64) -> i64 {
+        let frames = (time_ns as f64 - self.ref_ns) * f64::from(self.sample_rate) / 1e9;
+        frames.round() as i64 + latency as i64
+    }
+}
+
+/// A consistent copy of the callback's live clock, for the control thread:
+/// where live MIDI stamped at a given time plays, on the engine and the
+/// project timeline. See [`EngineTelemetry::live_clock`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiveClockSnapshot {
+    pub clock: LiveClock,
+    /// Frames of latency added to every live event (the last buffer size).
+    pub latency: u64,
+    /// Project frame at `clock.ref_frame`.
+    pub project_frame: u64,
+    pub playing: bool,
+}
+
+impl LiveClockSnapshot {
+    /// Engine frame at which an event stamped `time_ns` plays.
+    pub fn engine_frame_at(&self, time_ns: u64) -> u64 {
+        self.clock.frame_at(time_ns, self.latency)
+    }
+
+    /// Project frame at which an event stamped `time_ns` plays (the
+    /// position a recording should store), also for events the callback
+    /// already played. Loop wraps are not followed.
+    pub fn project_frame_at(&self, time_ns: u64) -> u64 {
+        if !self.playing {
+            return self.project_frame;
+        }
+        let offset = self.clock.offset_at(time_ns, self.latency);
+        self.project_frame.saturating_add_signed(offset)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steady_callbacks_map_an_event_one_buffer_later() {
+        let mut clock = LiveClock::new(48_000);
+        // 256-frame buffers, exactly on time.
+        let period = 256.0 * 1e9 / 48_000.0;
+        for k in 0..20_u64 {
+            clock.update((k as f64 * period) as u64, k * 256, 256);
+        }
+        // An event 100 frames into callback 18's buffer time plays 100
+        // frames into callback 19's buffer.
+        let time = (18.0 * period + 100.0 * 1e9 / 48_000.0) as u64;
+        assert_eq!(clock.frame_at(time, 256), 19 * 256 + 100);
+    }
+
+    #[test]
+    fn wake_up_jitter_barely_moves_the_clock_and_a_stall_resets_it() {
+        let mut clock = LiveClock::new(48_000);
+        let period = 256.0 * 1e9 / 48_000.0;
+        let mut seed = 7_u32;
+        for k in 0..400_u64 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            // Up to +-1 ms late or early.
+            let jitter = (f64::from(seed >> 8) / f64::from(1 << 24) - 0.5) * 2e6;
+            clock.update((k as f64 * period + 5e9 + jitter) as u64, k * 256, 256);
+        }
+        let ideal = 5e9 + 399.0 * period;
+        assert!(
+            (clock.ref_ns - ideal).abs() < 0.25e6,
+            "{}",
+            clock.ref_ns - ideal
+        );
+        // Ten buffers late: an xrun. The clock follows at once.
+        clock.update((ideal + 11.0 * period) as u64, 400 * 256, 256);
+        assert_eq!(clock.ref_ns, (ideal + 11.0 * period) as u64 as f64);
+    }
+
+    #[test]
+    fn early_stamps_clamp_to_the_reference_frame() {
+        let mut clock = LiveClock::new(48_000);
+        clock.update(1_000_000_000, 48_000, 256);
+        assert_eq!(clock.frame_at(0, 256), 48_000);
+    }
+}

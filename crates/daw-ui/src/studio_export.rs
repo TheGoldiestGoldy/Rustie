@@ -1,43 +1,39 @@
-// Non-realtime full arrangement mixdown. Writing WAV is done on its own thread,
+// Non-realtime full arrangement mixdown through the playback engine
+// (`daw_engine::render_offline`), streamed to a WAV on its own thread,
 // without using an audio hardware output or changing user audio routing.
 use std::sync::mpsc as export_mpsc;
 
+/// Longest mix a 32-bit float stereo WAV can hold (its data size is a
+/// 32-bit byte count): about 3 hours 6 minutes at 48 kHz.
+const MAX_WAV_FRAMES: u64 = (u32::MAX as u64 - 44) / 8;
+
+/// Render the Arrangement through the playback engine (same sequencer,
+/// automation, controller lanes and output clamp as playing it) and stream
+/// it to a 32-bit float WAV. The metronome is muted. Returns the peak.
 fn render_mix_to_wav(
     mut graph: daw_engine::AudioGraph,
-    events: &[(u64, EngineCommand)],
+    schedule: &ArrangementSchedule,
     frames: u64,
     path: &Path,
     sample_rate: u32,
 ) -> Result<f32, String> {
-    if frames == 0 || frames > sample_rate as u64 * 60 * 30 {
-        return Err("Mix export length must be between one frame and 30 minutes".into());
+    if frames == 0 {
+        return Err("Nothing to export".into());
     }
+    if frames > MAX_WAV_FRAMES {
+        return Err(format!("A WAV file holds at most {} minutes at {sample_rate} Hz",
+            MAX_WAV_FRAMES / u64::from(sample_rate) / 60));
+    }
+    graph.set_sequencer(ArrangementSequencer::new(schedule));
     let spec = hound::WavSpec { channels: 2, sample_rate, bits_per_sample: 32,
         sample_format: hound::SampleFormat::Float };
     let mut wav = hound::WavWriter::create(path, spec)
         .map_err(|e| format!("Open mix export: {e}"))?;
-    let mut next = 0;
-    let mut peak = 0.0_f32;
-    for frame in 0..frames {
-        while next < events.len() && events[next].0 <= frame {
-            match events[next].1 {
-                EngineCommand::NoteOn { node, note, velocity } => graph.note_on(node, note, velocity),
-                EngineCommand::NoteOff { node, note } => graph.note_off(node, note),
-                EngineCommand::AllNotesOff { node } => graph.all_notes_off(node),
-                // Controller lanes (CC, pitch bend, aftertouch) render as they play.
-                EngineCommand::LiveMidi { node, channel, message } =>
-                    graph.live_midi(node, channel, message),
-                EngineCommand::ControlChange { node, channel, controller, value } =>
-                    graph.control_change(node, channel, controller, value),
-                _ => {}
-            }
-            next += 1;
-        }
-        let s = graph.render_frame(frame);
-        peak = peak.max(s.left.abs()).max(s.right.abs());
-        wav.write_sample(s.left).map_err(|e| format!("Write left mix: {e}"))?;
-        wav.write_sample(s.right).map_err(|e| format!("Write right mix: {e}"))?;
-    }
+    let metronome_off = [EngineCommand::SetGain { node: METRONOME_ID, gain: 0.0 }];
+    let peak = daw_engine::render_offline(graph, frames, &metronome_off, |chunk| {
+        chunk.iter().try_for_each(|sample| wav.write_sample(*sample))
+            .map_err(|e| format!("Write mix: {e}"))
+    })?;
     wav.finalize().map_err(|e| format!("Finish mix WAV: {e}"))?;
     Ok(peak)
 }
@@ -49,7 +45,7 @@ impl Studio {
             return;
         }
         if self.project.tracks.iter().any(|track| {
-            track.live_clap.as_ref().is_some_and(|insert| insert.enabled)
+            track.live_inserts.iter().any(|insert| insert.enabled)
         }) {
             self.error = Some("Arrangement export requires bypassing live plug-ins. Import printed audio first if the mix needs those parts.".into());
             return;
@@ -69,13 +65,14 @@ impl Studio {
         // Live subprocesses require realtime pacing; offline bounce must
         // never consume mis-timed plugin blocks.
         let compiled = self.compiled_graph_with_live(false);
-        let events = if compiled.is_ok() { self.compiled_midi_events() } else { Vec::new() };
+        let schedule = self.compiled_arrangement_schedule();
         self.view = before;
         let Some(graph) = self.apply_error(compiled) else { return };
         let length = ((self.max_project_seconds().max(0.2) + 0.5)
             * self.sample_rate as f64).ceil() as u64;
-        if length > self.sample_rate as u64 * 60 * 30 {
-            self.error = Some("Export limited to 30 minutes".into());
+        if length > MAX_WAV_FRAMES {
+            self.error = Some(format!("Export is limited to {} minutes (the WAV size limit)",
+                MAX_WAV_FRAMES / u64::from(self.sample_rate) / 60));
             return;
         }
         let directory = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
@@ -91,7 +88,7 @@ impl Studio {
         self.status = "Exporting full arrangement to stereo 32-bit float WAV…".into();
         let sample_rate = self.sample_rate;
         std::thread::spawn(move || {
-            let result = render_mix_to_wav(graph, &events, length, &path, sample_rate)
+            let result = render_mix_to_wav(graph, &schedule, length, &path, sample_rate)
                 .map(|peak| (path.clone(), peak));
             if result.is_err() { let _ = fs::remove_file(path); }
             let _ = tx.send(result);
@@ -219,7 +216,7 @@ mod export_tests {
         let mut panned_graph = studio.compiled_graph().unwrap();
         let panned = panned_graph.render_frame(start);
         assert_eq!((panned.left, panned.right), (0.0, sample));
-        panned_graph.set_pan(Studio::clip_audio_node(take_clip_id).unwrap(), -1.0);
+        panned_graph.set_pan(Studio::track_audio_node(take_id).unwrap(), -1.0);
         let panned = panned_graph.render_frame(start + 1);
         assert_eq!((panned.left, panned.right), (sample, 0.0));
         studio.project.track_mut(take_id).unwrap().pan = 0.0;
@@ -243,7 +240,7 @@ mod export_tests {
 
         let peak = render_mix_to_wav(
             studio.compiled_graph_with_live(false).unwrap(),
-            &[],
+            &ArrangementSchedule::default(),
             start + 512,
             &export,
             48_000,
@@ -275,7 +272,8 @@ mod export_tests {
         let events = [(480_u64, EngineCommand::NoteOn { node: 500_001, note: 69, velocity: 100 }),
             (2500, EngineCommand::NoteOff { node: 500_001, note: 69 })];
         let file = std::env::temp_dir().join(format!("rustie-export-test-{}.wav",std::process::id()));
-        let peak = render_mix_to_wav(graph, &events, 3000, &file, 48_000).unwrap();
+        let schedule = ArrangementSchedule::new(events.to_vec(), Vec::new());
+        let peak = render_mix_to_wav(graph, &schedule, 3000, &file, 48_000).unwrap();
         assert!(peak > 0.01);
         let mut wav = hound::WavReader::open(&file).unwrap();
         let samples = wav.samples::<f32>().collect::<Result<Vec<_>, _>>().unwrap();
@@ -284,5 +282,87 @@ mod export_tests {
         assert!(samples[960..5000].iter().any(|v| v.abs() > 0.01));
         assert!(samples[5000..].iter().all(|v| *v == 0.0));
         let _ = fs::remove_file(file);
+    }
+
+    /// One sustained MIDI note per beat for two bars, with a volume lane
+    /// that fades to silence over the first bar and a pan lane that sweeps
+    /// hard left to hard right.
+    fn automated_studio() -> (Studio, u64) {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        studio.project.tracks.retain(|track| track.kind != TrackKind::Midi);
+        studio.project.metronome_enabled = true; // export must still be silent of it
+        let mut track = Track::new(91, "PAD", TrackKind::Midi);
+        track.clips.push(Clip {
+            id: 92,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(8 * PPQ),
+            kind: ClipKind::Midi(MidiClip {
+                notes: (0..8).map(|beat| MidiNote {
+                    pitch: 57,
+                    start: MusicalTime::from_ticks(beat * PPQ),
+                    duration: MusicalTime::from_ticks(PPQ - PPQ / 8),
+                    velocity: 110,
+                    muted: false,
+                }).collect(),
+                ..Default::default()
+            }),
+            scale_override: None,
+            groove: None,
+        });
+        let mut volume = AutomationLane::new(AutomationTarget::Volume);
+        volume.set_point(MusicalTime::ZERO, 1.0);
+        volume.set_point(MusicalTime::from_ticks(4 * PPQ), 0.0);
+        let mut pan = AutomationLane::new(AutomationTarget::Pan);
+        pan.set_point(MusicalTime::ZERO, -1.0);
+        pan.set_point(MusicalTime::from_ticks(4 * PPQ), 1.0);
+        track.automation.push(volume);
+        track.automation.push(pan);
+        studio.project.tracks.push(track);
+        let end = studio.tick_to_frame(8 * PPQ);
+        (studio, end)
+    }
+
+    #[test]
+    fn export_is_sample_identical_to_playback_and_carries_automation() {
+        let (mut studio, frames) = automated_studio();
+        let file = std::env::temp_dir()
+            .join(format!("rustie-export-parity-{}.wav", std::process::id()));
+        let schedule = studio.compiled_arrangement_schedule();
+        let graph = studio.compiled_graph_with_live(false).unwrap();
+        render_mix_to_wav(graph, &schedule, frames, &file, 48_000).unwrap();
+        let exported: Vec<f32> = hound::WavReader::open(&file).unwrap()
+            .into_samples::<f32>().map(Result::unwrap).collect();
+        let _ = fs::remove_file(&file);
+
+        // Playback: the same graph and sequencer driven by device-sized callbacks.
+        let mut graph = studio.compiled_graph_with_live(false).unwrap();
+        graph.set_sequencer(ArrangementSequencer::new(&schedule));
+        let (mut controller, mut engine) = daw_engine::create_engine(graph);
+        controller.immediate(EngineCommand::SetGain { node: METRONOME_ID, gain: 0.0 }).unwrap();
+        controller.seek_arrangement(0, 1).unwrap();
+        controller.immediate(EngineCommand::Play).unwrap();
+        let mut played = Vec::new();
+        let mut buffer = vec![0.0_f32; 441 * 2];
+        while played.len() < exported.len() {
+            engine.process_interleaved(&mut buffer, 2);
+            played.extend_from_slice(&buffer);
+        }
+        played.truncate(exported.len());
+        assert_eq!(exported.len() as u64, frames * 2);
+        let first = exported.iter().zip(&played).position(|(a, b)| a != b);
+        assert_eq!(first, None, "export and playback differ");
+
+        // Automation is in the export: the pan sweep starts hard left, and
+        // the fade leaves the second bar silent although notes still play.
+        let beat = (frames / 8) as usize;
+        let energy = |range: std::ops::Range<usize>, channel: usize| -> f32 {
+            exported[range.start * 2..range.end * 2].iter().skip(channel).step_by(2)
+                .map(|s| s * s).sum()
+        };
+        assert!(energy(0..beat / 2, 0) > 0.0);
+        assert!(energy(0..beat / 2, 1) < energy(0..beat / 2, 0) * 0.05, "starts left");
+        assert!(energy(5 * beat..8 * beat, 0) + energy(5 * beat..8 * beat, 1) < 1e-6,
+            "faded out");
     }
 }

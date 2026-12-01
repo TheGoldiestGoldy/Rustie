@@ -42,9 +42,9 @@ impl Studio {
             .iter()
             .map(|t| t.session_slots.len())
             .sum::<usize>()
-            >= MAX_CLIPS
+            >= MAX_SESSION_CLIPS
         {
-            self.error = Some("Session clip limit reached (48)".into());
+            self.error = Some(format!("Session clip limit reached ({MAX_SESSION_CLIPS})"));
             return;
         }
         let Some(track) = self.project.track_mut(track_id) else {
@@ -94,8 +94,8 @@ impl Studio {
     }
 
     fn import_audio_cell(&mut self, track_id: u64, scene: Option<u64>, path: PathBuf) {
-        if self.visible_clip_count() >= MAX_CLIPS {
-            self.error = Some("Clip limit reached (48)".into());
+        if self.visible_clip_count() >= self.visible_clip_limit() {
+            self.error = Some(format!("Clip limit reached ({})", self.visible_clip_limit()));
             return;
         }
         let decoded = self.decode_cached(&path);
@@ -244,10 +244,16 @@ impl Studio {
         let mut append_midi = None;
         let mut append_audio = None;
         let mut track_action = None;
+        let input_devices = self.input_devices_snapshot();
+        let recording_track = self.recorder.as_ref().map(|take| take.track_id);
+        let mut input_pick: Option<(u64, InputChoice)> = None;
         let mut clip_action = None;
         let groups = self.project.tracks.iter()
             .filter(|t| t.kind == TrackKind::Group)
             .map(|t| (t.id, t.name.clone())).collect::<Vec<_>>();
+        let can_paste = self.channel_clipboard.is_some();
+        let mut header_click = None;
+        let mut open_channel = None;
 
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("LAUNCH GRID").font(eg_mono(9.0)).color(EG_ASH))
@@ -301,7 +307,7 @@ impl Studio {
         let active = &self.session_active;
         let meters = &self.session_meters;
         let track_meters = self.track_meters.clone();
-        let master_meter = self.master_meter;
+        let master_meter = self.master_meter_mono();
 
         egui::ScrollArea::both()
             .id_salt("slate_session_surface")
@@ -324,8 +330,10 @@ impl Studio {
                         Vec2::new(track_w - 6.0, header_h - 8.0));
                     let color = eg_track_color(track.kind, track_idx);
                     let is_selected_track = selected_track == Some(track.id);
-                    painter.rect_filled(header, 3.0,
-                        if is_selected_track { EG_EMBER_LO } else { EG_CARBON });
+                    painter.rect_filled(header, 3.0, EG_CARBON);
+                    if is_selected_track {
+                        eg_selected_header(&painter, header);
+                    }
                     painter.rect_stroke(header, 3.0, Stroke::new(1.0_f32,
                         if is_selected_track { EG_EMBER } else { EG_LINE }),
                         egui::StrokeKind::Inside);
@@ -341,15 +349,17 @@ impl Studio {
                     let header_response = ui.interact(
                         Rect::from_min_size(header.min, Vec2::new(track_w - 10.0, 26.0)),
                         egui::Id::new(("session_track_header", track.id)), Sense::click())
-                        .help("TRACK", "Click selects. Right-click for track actions.");
-                    if header_response.clicked() { self.selected_track = Some(track.id); }
+                        .help("TRACK", "Click selects, double-click opens its channel. Right-click for track actions.");
+                    if header_response.clicked() { header_click = Some(track.id); }
+                    if header_response.double_clicked() { open_channel = Some(track.id); }
                     let id = track.id;
                     let kind = track.kind;
                     let parent = track.group_id;
                     header_response.context_menu(|ui| track_context_menu(
-                        ui, id, kind, parent, &groups, &mut track_action));
+                        ui, id, kind, parent, &groups, can_paste, &mut track_action));
                     painter.text(header.min + Vec2::new(12.0, 10.0),
-                        egui::Align2::LEFT_TOP, name, eg_ui(12.5), EG_BONE);
+                        egui::Align2::LEFT_TOP, name, eg_ui(12.5),
+                        if is_selected_track { EG_EMBER } else { EG_BONE });
                     painter.text(header.min + Vec2::new(12.0, 30.0),
                         egui::Align2::LEFT_TOP,
                         format!("{:02} {}", track_idx + 1, match track.kind {
@@ -394,6 +404,16 @@ impl Studio {
                         stop_track = Some(track.id);
                     }
                     if track.kind == TrackKind::Audio {
+                        let view = TrackInputView::of(track);
+                        ui.put(Rect::from_min_size(
+                            header.min + Vec2::new(track_w - 106.0, 25.0), Vec2::new(33.0, 22.0)),
+                            |ui: &mut egui::Ui| {
+                                if let Some(choice) = input_dropdown(ui, ("session-input", track_id),
+                                    &view, input_devices.as_ref(), recording_track != Some(track_id)) {
+                                    input_pick = Some((track_id, choice));
+                                }
+                                ui.allocate_response(Vec2::ZERO, Sense::hover())
+                            });
                         let active_take = take.as_ref().filter(|take| take.track_id == track.id);
                         let meter_rect = Rect::from_min_size(header.min + Vec2::new(12.0, 77.0),
                             Vec2::new(header.width() - 24.0, 17.0));
@@ -440,7 +460,7 @@ impl Studio {
                         let id = track.id;
                         help_at(ui, slot, "CLIP SLOT", "A slot for one clip. Right-click for track actions.");
                         lane_response.context_menu(|ui| track_context_menu(
-                            ui, id, track.kind, track.group_id, &groups, &mut track_action));
+                            ui, id, track.kind, track.group_id, &groups, can_paste, &mut track_action));
                         if !matches!(track.kind, TrackKind::Midi | TrackKind::Audio) {
                             painter.rect_filled(slot, 2.0, EG_CARBON);
                             eg_hatch(&painter, slot, 7.0, Color32::from_white_alpha(10));
@@ -502,7 +522,8 @@ impl Studio {
                             let id = track.id;
                             clip_response.context_menu(|ui| clip_context_menu(
                                 ui, ClipMenuTarget { track: id, clip: clip.id, kind: track.kind,
-                                    parent: track.group_id, can_split: false }, &groups,
+                                    parent: track.group_id, can_split: false,
+                                    can_paste_channel: can_paste }, &groups,
                                 &mut track_action, &mut clip_action));
                             if ui.put(Rect::from_min_size(Pos2::new(slot.right() - 39.0,
                                 slot.top() + 18.0), Vec2::new(32.0, 30.0)),
@@ -556,7 +577,13 @@ impl Studio {
             self.selected_track = Some(track);
             self.selected_clip = Some(clip);
             self.detail = Detail::Clip;
+            self.edit_focus = EditFocus::Clips;
         }
+        if let Some(id) = header_click {
+            self.selected_track = Some(id);
+            self.edit_focus = EditFocus::Channel;
+        }
+        if let Some(id) = open_channel { self.open_channel(id); }
         if !changed_tracks.is_empty() { self.volume_changed(changed_tracks[0]); }
         if stop_all {
             if playing {
@@ -574,6 +601,7 @@ impl Studio {
             self.import_audio_cell(track, Some(scene), path);
         }
         if let Some(action) = track_action { self.apply_track_action(action); }
+        if let Some((id, choice)) = input_pick { self.apply_track_input(id, choice); }
         if let Some(action) = clip_action { self.apply_clip_action(action); }
     }
 }

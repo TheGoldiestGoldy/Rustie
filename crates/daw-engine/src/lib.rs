@@ -8,14 +8,19 @@ pub mod drum_synth;
 pub mod effects;
 pub mod engine;
 pub mod graph;
+pub mod health;
 pub mod instruments;
+pub mod live_midi;
 pub mod live_plugin;
 pub mod lnf1;
 pub mod monitor;
 pub mod multisample;
 pub mod native;
+pub mod offline;
+pub mod parallel;
 pub mod realtime;
 pub mod sampler;
+pub mod sequencer;
 pub mod session;
 
 pub use arrangement_schedule::{
@@ -29,15 +34,20 @@ pub use drum_rack::{
 };
 pub use engine::{
     Controller, EngineCommand, EngineTelemetry, NodePeaks, QueueError, RenderEngine,
-    ScheduledCommand, create_engine,
+    ScheduledCommand, ScopeRing, create_engine,
 };
 pub use graph::{
-    AudioGraph, GraphBuilder, GraphError, NodeKind, NodeSpec, Route, Source, StereoFrame,
+    AudioGraph, ClipLane, GraphBuilder, GraphError, LaneClip, MAX_BLOCK, NodeKind, NodeSpec, Route,
+    Source, StereoFrame,
 };
+pub use health::{StreamHealth, XrunDetector};
 pub use instruments::{
     Instrument, SF16_PARTS, Sf16Instrument, Sf16Listen, Sf16PartState, Sf16Settings, SoundFontBank,
     SoundFontHandle, SoundFontInstrument, SoundFontTone, apply_tone, build_synth,
     build_synth_with_tone, load_sound_font,
+};
+pub use live_midi::{
+    LIVE_MIDI_CAPACITY, LiveClock, LiveClockSnapshot, LiveMidiSender, TimedLiveMidi, live_clock_ns,
 };
 pub use lnf1::{
     LNF1_INSTRUMENT_BANK, Lnf1Instrument, Lnf1Page, Lnf1ParamHandle, Lnf1ParamId, Lnf1ParamSpec,
@@ -51,4 +61,6 @@ pub use native::{
     MAX_NATIVE_PARAMS, NativeCredit, NativeKind, NativePage, NativeParamHandle, NativeParamSpec,
     NativeParamStore, NativePreset, build_native_instrument,
 };
+pub use offline::{OFFLINE_BLOCK, render_offline};
 pub use sampler::{SamplerHandle, SamplerInstrument, SamplerParams, SamplerShared};
+pub use sequencer::ArrangementSequencer;

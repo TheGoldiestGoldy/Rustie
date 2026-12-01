@@ -39,7 +39,7 @@ The UI coordinates pinned source selection and a bounded capture queue. WAV writ
 
 `daw-ui` contains the native egui application and `studio_*` modules for Arrangement, Session, piano roll, browser, devices, recording, export and history. The UI and worker are installed as a matched versioned pair. Topology changes and stream recovery still need careful off-thread handling and runtime tests.
 
-`daw-parser` and `daw-host-client` remain reserved scaffolding. The separate Autonatural Lab invokes a pinned offline DSP process; it is not a merged main-DAW subsystem.
+The placeholder crates `daw-parser` and `daw-host-client` were removed in the deep clean (still in git history). The separate Autonatural Lab invokes a pinned offline DSP process; it is not a merged main-DAW subsystem.
 
 ## Engineering constraints
 

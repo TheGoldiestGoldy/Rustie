@@ -13,7 +13,7 @@ OLED black, one ember accent, and every control within reach.
 [![CI](https://img.shields.io/github/actions/workflow/status/TheGoldiestGoldy/Rustie/ci.yml?style=flat-square&labelColor=000&label=CI)](https://github.com/TheGoldiestGoldy/Rustie/actions)
 [![Status: development preview](https://img.shields.io/badge/status-development%20preview-8b8780?style=flat-square&labelColor=000)](docs/PROJECT_STATUS.md)
 
-[**Take the interactive tour**](https://thegoldiestgoldy.github.io/Rustie/) · [Build it](#build-and-run) · [Where it's going](#where-its-going) · [Support Rusty](#free-for-life)
+[**Take the interactive tour**](https://thegoldiestgoldy.github.io/Rustie/) · [Architecture explainer](docs/ARCHITECTURE_EXPLAINER.md) · [Build it](#build-and-run) · [Where it's going](#where-its-going) · [Support Rusty](#free-for-life)
 
 <br>
 
@@ -29,7 +29,7 @@ OLED black, one ember accent, and every control within reach.
 
 Making music on Linux shouldn't mean choosing between a tool that feels like a spreadsheet and one that only runs under Wine. Rusty is our answer: a DAW built for Linux from the first line, designed like a piece of hardware, and free for everyone, for good.
 
-Its first code was written on 16 November 2026. Two weeks later it records audio, plays MIDI through its own pianos, synths and drum rack, swings a groove, ducks a pad under the kick, launches clips, automates the mix, hosts CLAP and VST3 plug-ins in separate processes, and saves everything to a readable project file. That's about 47,000 lines of Rust and 354 passing tests. It's not finished, and we say exactly where it falls short [further down](#where-it-stands-today). But it already feels like an instrument, and that's the part we care about most.
+Its first code was written on 16 November 2026. Two weeks later it records audio, plays MIDI through its own pianos, synths and drum rack, swings a groove, ducks a pad under the kick, launches clips, automates the mix, hosts CLAP and VST3 plug-ins in separate processes, and saves everything to a readable project file. The 1 December settings PR reports 498 passing tests (five ignored); hardware acceptance remains separate. It's not finished, and we say exactly where it falls short [further down](#where-it-stands-today). But it already feels like an instrument, and that's the part we care about most.
 
 > **Try it in your browser.** The [interactive tour](https://thegoldiestgoldy.github.io/Rustie/) has a playable drum rack built from Rusty's own factory voices, sound previews of every built-in instrument, and a clickable walk through the interface.
 
@@ -92,7 +92,7 @@ Its first code was written on 16 November 2026. Two weeks later it records audio
 
 <br>
 
-## Two weeks of progress
+## Development progress
 
 | Date | Milestone |
 |---|---|
@@ -104,6 +104,8 @@ Its first code was written on 16 November 2026. Two weeks later it records audio
 | 22 Nov | A real mic session found quiet takes and weak feedback. Input meters, channel choice and click-to-seek followed |
 | **29 Nov** | **Ember/Grid redesign**, loop bracket, automation lanes, compressor, drag-and-drop editing and a GPL-3.0 licence. Then built-in PNO-1, EPN-1, SYN-1 and FM-1, the drum rack and sampler, groove and swing, sidechain, MIDI controller lanes, a velocity editor, MIDI file import and export, and hover help |
 
+| **1 Dec** | **Engine maturity and workflow:** block-based multi-core rendering, live graph swaps, engine-owned sequencing, shared offline export, background saving, shared undo snapshots, device recovery, multiple live inserts, MIDI timing improvements, clip trimming, channel clipboard, per-pad swing, master metering and Settings. |
+
 The full record, with every report and screenshot, is in the [development story](docs/DEVELOPMENT_STORY.md) and [agent reports](docs/agent-reports/README.md).
 
 <br>
@@ -114,7 +116,7 @@ We want Rusty to become the DAW people reach for first, on Linux and then everyw
 
 1. **Beta 1: make and save a song.** Record, edit, mix, save, reopen and export on real hardware. Most of the work is done; what's left is hardware listening and packaging. ([release decision](docs/BETA1_RELEASE_DECISION.md))
 2. **Beta 2: make it dependable.** Device recovery, measured latency, long sessions, clean installs on more than one distribution.
-3. **Engine 2.0: scale to real sessions.** Tracks instead of clips as graph nodes, block processing across several cores, sequencing on the audio side so exports match playback exactly, and edits that don't restart the transport. This is the big one, and it's what turns 48 clips into hundreds of tracks.
+3. **Engine 2.0: scale to real sessions.** Core milestones are merged: track-based graph nodes, block processing, multi-core rendering, engine-owned Arrangement sequencing and shared offline rendering. State-preserving live edits and hardware validation remain open.
 4. **v1: a production tool.** Plug-in editor windows and parameter automation, sends and returns, time-stretching, MIDI and stem interchange, automation in exports.
 5. **Beyond.** More instruments, macOS and Windows builds, and [Autonatural](docs/AUTONATURAL.md), our research into pitch correction that keeps a singer's expression.
 
@@ -140,9 +142,9 @@ Development is funded by people who choose to support it. Donations pay for deve
 
 Rusty is a **development preview**. Here is what it can't do yet, so nobody is surprised:
 
-- **Small sessions only.** Playback handles up to 48 clips and 48 tracks, and the audio graph up to 128 nodes. The engine renders one sample at a time on one core, and structural edits restart playback.
-- **Plug-ins process audio only.** They run and save their state, but editor windows, parameter control and plug-in automation aren't there yet.
-- **Export is behind playback.** WAV export ignores automation, and projects with live plug-ins need their tracks printed first.
+- **Mid-size sessions.** Up to 128 tracks and 4,096 Arrangement clips (48 in the Session view). The engine renders blocks across real-time workers when scheduling permits, falling back to one core otherwise. Session playback and recording edits can still restart playback.
+- **Plug-in support is partial.** Live CLAP/VST3 instruments and effects, including multiple inserts on audio tracks and groups, are implemented for limited tested combinations. Native editor windows, parameter control and automation remain unfinished.
+- **Export shares the playback engine.** Arrangement automation is included; enabled live plug-in inserts still block WAV export.
 - Linux only for now. Beta 1 is waiting on hardware listening tests. ([status](docs/PROJECT_STATUS.md) · [known limitations](docs/KNOWN_LIMITATIONS.md))
 
 <br>
@@ -176,6 +178,14 @@ cargo test --workspace --locked
 ```
 
 </details>
+
+<br>
+
+## Architecture explainer
+
+[**Read the illustrated 27-page architecture guide**](docs/ARCHITECTURE_EXPLAINER.md) · [Open the PDF](docs/rusty-architecture-explainer.pdf)
+
+Edition 01 explains the audio graph, real-time contract, multi-core renderer, plug-in isolation, recording, instruments and Ember/Grid interface. It is a dated snapshot (1 December 2026, commit `3f9cbd8`), not the latest feature matrix. The companion page records subsequent merged work and remaining release gates.
 
 <br>
 

@@ -685,13 +685,13 @@ impl Studio {
         if let Some(track) = self.project.track_mut(track_id) {
             track.instrument = Some(BuiltinInstrument::multisampler(state));
             track.name = name.to_string();
-            if let Some(insert) = track.live_clap.as_mut() {
+            if let Some(insert) = track.live_clap_mut() {
                 insert.enabled = false;
             }
         }
         self.multi_handles.remove(&track_id);
         self.selected_track = Some(track_id);
-        self.detail = Detail::Device;
+        self.detail = Detail::Channel;
         self.dirty = true;
         self.soundfont_rebuild_pending = true;
         self.status = format!("Loading {name}…");

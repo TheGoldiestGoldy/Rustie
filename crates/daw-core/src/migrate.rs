@@ -1,0 +1,246 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Project file schema versions and the migration chain (maturity 5).
+//!
+//! Every saved `.slate.json` carries a top-level `schema_version`. Files
+//! written before versioning have none and are version 0. Loading parses the
+//! JSON, runs one migration function per version step up to
+//! [`CURRENT_SCHEMA_VERSION`], then deserializes into [`Project`]. Saving
+//! always writes the current version.
+//!
+//! Rule (see `docs/PROJECT_FORMAT.md`): a model change that renames or
+//! removes a field, or changes what a value means, bumps the version, adds a
+//! `vN_to_vN+1` step below and a fixture under
+//! `crates/daw-core/tests/fixtures/projects/`. Added fields with a serde
+//! default need neither.
+
+use crate::model::Project;
+use serde_json::Value;
+
+/// The schema version this build writes.
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+
+const VERSION_KEY: &str = "schema_version";
+
+/// A project read from disk, with what the loader learned about the file.
+#[derive(Debug)]
+pub struct LoadedProject {
+    pub project: Project,
+    /// The version found in the file (0 when it had none).
+    pub file_version: u32,
+    /// Set when the file comes from a newer Rusty. The project opens for
+    /// viewing, but saving over that file would drop data this build does
+    /// not understand, so the caller must not overwrite it.
+    pub read_only: Option<String>,
+}
+
+/// The version recorded in a parsed project document.
+pub fn schema_version_of(value: &Value) -> Result<u32, String> {
+    match value.get(VERSION_KEY) {
+        None => Ok(0),
+        Some(version) => version
+            .as_u64()
+            .and_then(|version| u32::try_from(version).ok())
+            .ok_or_else(|| format!("Invalid {VERSION_KEY}: {version}")),
+    }
+}
+
+/// Bring a project document from `from` up to the current version.
+pub fn migrate(mut value: Value, from: u32) -> Result<Value, String> {
+    if from > CURRENT_SCHEMA_VERSION {
+        return Err(format!(
+            "Project schema {from} is newer than this Rusty ({CURRENT_SCHEMA_VERSION})"
+        ));
+    }
+    for version in from..CURRENT_SCHEMA_VERSION {
+        value = match version {
+            0 => v0_to_v1(value)?,
+            1 => v1_to_v2(value)?,
+            _ => unreachable!("missing migration step from {version}"),
+        };
+    }
+    if let Some(object) = value.as_object_mut() {
+        object.insert(VERSION_KEY.into(), Value::from(CURRENT_SCHEMA_VERSION));
+    }
+    Ok(value)
+}
+
+/// Version 0 is every file saved before 30 Nov 2026. Its fields were only
+/// ever added with serde defaults, so the shape carries over unchanged. Two
+/// fix-ups that used to happen implicitly are made explicit here:
+/// - a blank `record_input` / `record_input_id` (written by early mic builds)
+///   means "Auto", not a device literally named "";
+/// - a missing project `name` falls back to "Untitled".
+fn v0_to_v1(mut value: Value) -> Result<Value, String> {
+    let object = value
+        .as_object_mut()
+        .ok_or("A project file must be a JSON object")?;
+    if !object.contains_key("name") {
+        object.insert("name".into(), Value::from("Untitled"));
+    }
+    if let Some(tracks) = object.get_mut("tracks").and_then(Value::as_array_mut) {
+        for track in tracks.iter_mut().filter_map(Value::as_object_mut) {
+            for key in ["record_input", "record_input_id"] {
+                if track
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| text.trim().is_empty())
+                {
+                    track.remove(key);
+                }
+            }
+        }
+    }
+    Ok(value)
+}
+
+/// Version 2 (maturity 3): a track holds a list of plug-in inserts. The old
+/// single `live_clap` object becomes a one-item `live_inserts` list, state
+/// blob and all.
+fn v1_to_v2(mut value: Value) -> Result<Value, String> {
+    let object = value
+        .as_object_mut()
+        .ok_or("A project file must be a JSON object")?;
+    if let Some(tracks) = object.get_mut("tracks").and_then(Value::as_array_mut) {
+        for track in tracks.iter_mut().filter_map(Value::as_object_mut) {
+            if let Some(insert) = track.remove("live_clap")
+                && insert.is_object()
+                && !track.contains_key("live_inserts")
+            {
+                track.insert("live_inserts".into(), Value::Array(vec![insert]));
+            }
+        }
+    }
+    Ok(value)
+}
+
+/// Parse, migrate and deserialize a project file.
+pub fn load_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
+    // Fast path: a current file deserializes straight into `Project`
+    // without building a JSON tree. Anything else (older, newer, or a file
+    // the current model cannot read directly) takes the migration path.
+    if let Ok(project) = serde_json::from_slice::<Project>(bytes)
+        && project.schema_version == CURRENT_SCHEMA_VERSION
+    {
+        return Ok(LoadedProject {
+            project,
+            file_version: CURRENT_SCHEMA_VERSION,
+            read_only: None,
+        });
+    }
+    let value: Value =
+        serde_json::from_slice(bytes).map_err(|error| format!("Invalid project JSON: {error}"))?;
+    let file_version = schema_version_of(&value)?;
+    if file_version > CURRENT_SCHEMA_VERSION {
+        // Best effort view of a newer file: known fields load, the rest is
+        // ignored, and the caller keeps the original file untouched.
+        let project: Project = serde_json::from_value(value)
+            .map_err(|error| format!("Project from a newer Rusty cannot be read: {error}"))?;
+        return Ok(LoadedProject {
+            project,
+            file_version,
+            read_only: Some(format!(
+                "This project was saved by a newer Rusty (format {file_version}; this one reads up to {CURRENT_SCHEMA_VERSION}). It is open read-only so nothing in it is lost. Use Save As to keep a copy."
+            )),
+        });
+    }
+    let value = migrate(value, file_version)?;
+    let project: Project =
+        serde_json::from_value(value).map_err(|error| format!("Invalid project: {error}"))?;
+    Ok(LoadedProject {
+        project,
+        file_version,
+        read_only: None,
+    })
+}
+
+/// Serialize a project with the current schema version. `pretty` is for
+/// the main save (readable diffs); autosaves use compact JSON.
+pub fn project_to_json(project: &Project, pretty: bool) -> Result<Vec<u8>, String> {
+    let value = serde_json::to_value(project).map_err(|error| error.to_string())?;
+    versioned_json(value, pretty)
+}
+
+/// Write an already-serialized project document with the current version
+/// first. Used by background saves that assemble the document off the UI
+/// thread from shared track snapshots.
+pub fn versioned_json(value: Value, pretty: bool) -> Result<Vec<u8>, String> {
+    let value = versioned_value(value)?;
+    if pretty {
+        serde_json::to_vec_pretty(&value)
+    } else {
+        serde_json::to_vec(&value)
+    }
+    .map_err(|error| error.to_string())
+}
+
+/// Stamp a serialized project object with the current schema version.
+pub fn versioned_value(value: Value) -> Result<Value, String> {
+    let Value::Object(mut fields) = value else {
+        return Err("A project must serialize to a JSON object".into());
+    };
+    fields.insert(VERSION_KEY.into(), Value::from(CURRENT_SCHEMA_VERSION));
+    Ok(Value::Object(fields))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Track, TrackKind};
+    use crate::time::Tempo;
+
+    fn project() -> Project {
+        let mut project = Project::new("Song", Tempo::from_bpm(97.0).unwrap());
+        project.tracks.push(Track::new(1, "Vox", TrackKind::Audio));
+        project
+    }
+
+    #[test]
+    fn saves_carry_the_current_version_and_reload_identically() {
+        let bytes = project_to_json(&project(), true).unwrap();
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(schema_version_of(&value).unwrap(), CURRENT_SCHEMA_VERSION);
+        let loaded = load_project_bytes(&bytes).unwrap();
+        assert_eq!(loaded.project, project());
+        assert_eq!(loaded.file_version, CURRENT_SCHEMA_VERSION);
+        assert!(loaded.read_only.is_none());
+    }
+
+    #[test]
+    fn unversioned_files_are_version_0_and_migrate() {
+        let mut value = serde_json::to_value(project()).unwrap();
+        value.as_object_mut().unwrap().remove(VERSION_KEY);
+        let loaded = load_project_bytes(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(loaded.file_version, 0);
+        assert_eq!(loaded.project, project());
+    }
+
+    #[test]
+    fn blank_saved_inputs_mean_auto_after_migration() {
+        let mut value = serde_json::to_value(project()).unwrap();
+        value.as_object_mut().unwrap().remove(VERSION_KEY);
+        value["tracks"][0]["record_input"] = Value::from(" ");
+        value["tracks"][0]["record_input_id"] = Value::from("");
+        let loaded = load_project_bytes(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(loaded.project.tracks[0].record_input.is_none());
+        assert!(loaded.project.tracks[0].record_input_id.is_none());
+    }
+
+    #[test]
+    fn a_newer_file_opens_read_only_and_keeps_its_unknown_data_out_of_the_model() {
+        let mut value = serde_json::to_value(project()).unwrap();
+        value[VERSION_KEY] = Value::from(CURRENT_SCHEMA_VERSION + 1);
+        value["future_field"] = Value::from("kept on disk");
+        let loaded = load_project_bytes(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(loaded.read_only.is_some());
+        assert_eq!(loaded.file_version, CURRENT_SCHEMA_VERSION + 1);
+        assert_eq!(loaded.project.tracks.len(), 1);
+        assert!(migrate(value, CURRENT_SCHEMA_VERSION + 1).is_err());
+    }
+
+    #[test]
+    fn invalid_versions_are_rejected() {
+        let mut value = serde_json::to_value(project()).unwrap();
+        value[VERSION_KEY] = Value::from("one");
+        assert!(load_project_bytes(&serde_json::to_vec(&value).unwrap()).is_err());
+    }
+}

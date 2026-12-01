@@ -2,6 +2,26 @@
 // node_peaks). A track's level is the loudest of the graph nodes it owns, so a
 // meter only moves when that track really produces output. Nothing is simulated.
 
+/// Samples of master output the top-bar scope shows (decimated by 4 in the
+/// engine, so about 43 ms at 48 kHz).
+const MASTER_SCOPE_SAMPLES: usize = 512;
+
+/// Hover text for the L/R output meter.
+fn master_peak_help(left: f32, right: f32) -> String {
+    let level = |peak: f32| {
+        if peak > 0.0 {
+            format!("{:.1} dBFS", 20.0 * peak.log10())
+        } else {
+            "silent".to_owned()
+        }
+    };
+    if left <= 0.0 && right <= 0.0 {
+        "Master output peak, left and right: silent.".to_owned()
+    } else {
+        format!("Master output peak, left and right: L {}, R {}.", level(left), level(right))
+    }
+}
+
 impl Studio {
     /// Graph nodes whose post-fader output belongs to `track`.
     fn track_meter_nodes(track: &daw_core::Track) -> Vec<u32> {
@@ -16,7 +36,8 @@ impl Studio {
             }
             TrackKind::Group => nodes.extend(Self::group_node(track.id).ok()),
             _ => {
-                for clip in track.clips.iter().chain(track.session_slots.values()) {
+                nodes.extend(Self::track_audio_node(track.id).ok());
+                for clip in track.session_slots.values() {
                     nodes.extend(Self::clip_audio_node(clip.id).ok());
                 }
             }
@@ -54,6 +75,46 @@ impl Studio {
         }
     }
 
+    /// Read the latest left/right output peaks and advance both master
+    /// meters. Returns the peaks (0 when no driver is running).
+    fn update_master_meters(&mut self, dt: f32) -> (f32, f32) {
+        let (left, right) = self.driver.as_ref().map_or((0.0, 0.0), |driver| {
+            let telemetry = driver.telemetry();
+            (
+                f32::from_bits(telemetry.current_peak_left_bits.load(Ordering::Relaxed)),
+                f32::from_bits(telemetry.current_peak_right_bits.load(Ordering::Relaxed)),
+            )
+        });
+        self.master_meter_left.update(eg_meter_position(left), dt);
+        self.master_meter_right.update(eg_meter_position(right), dt);
+        (left, right)
+    }
+
+    fn master_meters_idle(&self) -> bool {
+        self.master_meter_left.is_idle() && self.master_meter_right.is_idle()
+    }
+
+    /// The louder of the two master meters, for single-bar master readouts.
+    fn master_meter_mono(&self) -> EgMeter {
+        let (left, right) = (self.master_meter_left, self.master_meter_right);
+        if (right.level, right.peak) > (left.level, left.peak) { right } else { left }
+    }
+
+    /// Fill `scope_samples` with `width` points of the newest master output,
+    /// or leave it empty (flat centre line) when there is nothing to show.
+    fn refresh_master_scope(&mut self, width: usize, show: bool) {
+        self.scope_samples.clear();
+        let Some(driver) = self.driver.as_ref().filter(|_| show) else {
+            return;
+        };
+        driver.telemetry().scope.read_latest(&mut self.scope_buffer);
+        let last = self.scope_buffer.len().saturating_sub(1);
+        let points = width.max(2);
+        self.scope_samples.extend(
+            (0..points).map(|index| self.scope_buffer[index * last / (points - 1)]),
+        );
+    }
+
     #[cfg(test)]
     fn track_meter(&self, track_id: u64) -> EgMeter {
         self.track_meters.get(&track_id).copied().unwrap_or_default()
@@ -65,7 +126,7 @@ mod track_meter_tests {
     use super::*;
 
     #[test]
-    fn audio_tracks_meter_their_clip_nodes_and_groups_their_bus() {
+    fn audio_tracks_meter_their_track_node_and_groups_their_bus() {
         let mut studio = Studio::with_sample_rate(44_100);
         let midi = studio
             .project
@@ -79,7 +140,11 @@ mod track_meter_tests {
 
         studio.add_audio_track();
         let audio = studio.project.tracks.last().unwrap().clone();
-        assert!(Studio::track_meter_nodes(&audio).is_empty(), "an empty audio track owns no nodes");
+        assert_eq!(
+            Studio::track_meter_nodes(&audio),
+            vec![Studio::track_audio_node(audio.id).unwrap()],
+            "an audio track meters its one Arrangement node"
+        );
 
         // Without a running driver every meter stays at rest.
         studio.update_track_meters(1.0 / 60.0);

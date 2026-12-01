@@ -64,6 +64,8 @@ pub struct DriverInfo {
     /// None = server/driver selects quantum.
     pub requested_fixed_buffer_frames: Option<u32>,
     pub rt_scheduling: PriorityStatus,
+    /// Real-time worker threads rendering alongside the callback (0 = one core).
+    pub render_workers: usize,
 }
 
 #[derive(Debug)]
@@ -95,14 +97,14 @@ pub struct AudioDriver {
 
 impl AudioDriver {
     pub fn start(graph: AudioGraph, desired: &DriverConfig) -> Result<Self, DriverError> {
-        if ![44_100, 48_000, 96_000].contains(&desired.sample_rate) {
+        if ![44_100, 48_000, 88_200, 96_000].contains(&desired.sample_rate) {
             return Err(DriverError::InvalidConfig(
-                "sample rate must be 44100, 48000, or 96000".into(),
+                "sample rate must be 44100, 48000, 88200 or 96000".into(),
             ));
         }
-        if !(64..=2048).contains(&desired.buffer_frames) {
+        if !(32..=2048).contains(&desired.buffer_frames) {
             return Err(DriverError::InvalidConfig(
-                "buffer frames must be 64..=2048".into(),
+                "buffer frames must be 32..=2048".into(),
             ));
         }
         if graph.sample_rate() != desired.sample_rate {
@@ -134,7 +136,16 @@ impl AudioDriver {
         })?;
         let channels = usize::from(info.channels);
         let (controller, mut processor) = create_engine(graph);
+        // Multi-core rendering only with real-time workers (see `parallel`).
+        processor.set_render_pool(crate::parallel::RenderPool::start(
+            crate::parallel::default_workers(),
+            true,
+        ));
+        let render_workers = processor.render_workers();
         let audio_telemetry = Arc::clone(controller.telemetry());
+        let error_telemetry = Arc::clone(controller.telemetry());
+        let sample_rate = info.sample_rate;
+        let mut xruns = crate::health::XrunDetector::default();
         let callback_tid = Arc::new(AtomicI32::new(0));
         let tid_in_callback = Arc::clone(&callback_tid);
         // Error handler runs outside the realtime render body.
@@ -155,9 +166,30 @@ impl AudioDriver {
                     if tid_in_callback.load(Ordering::Relaxed) == 0 {
                         tid_in_callback.store(realtime::current_kernel_tid(), Ordering::Release);
                     }
-                    processor.process_interleaved(data, channels);
+                    let frames = (data.len() / channels.max(1)) as u32;
+                    let health = &audio_telemetry.health;
+                    health.last_buffer_frames.store(frames, Ordering::Relaxed);
+                    let missed =
+                        xruns.on_callback(crate::health::monotonic_ns(), frames, sample_rate);
+                    if missed > 0 {
+                        health.timing_gaps.fetch_add(missed, Ordering::Relaxed);
+                        health.xruns.fetch_add(missed, Ordering::Relaxed);
+                    }
+                    #[cfg(feature = "rt-guard")]
+                    assert_no_alloc::assert_no_alloc(|| {
+                        health.guarded_process(&mut processor, data, channels)
+                    });
+                    #[cfg(not(feature = "rt-guard"))]
+                    health.guarded_process(&mut processor, data, channels);
                 },
-                move |err| eprintln!("Audio stream error: {err}"),
+                // Runs on a backend thread, never the render callback. The
+                // UI reads the counters and shows the message.
+                move |err| {
+                    error_telemetry
+                        .health
+                        .record_stream_error(crate::health::is_device_lost(&err));
+                    eprintln!("Audio stream error: {err}");
+                },
                 None,
             )
             .map_err(|error| DriverError::Cpal(format!("build stream: {error}")))?;
@@ -182,6 +214,7 @@ impl AudioDriver {
         } else {
             realtime::query_thread_scheduler(tid)
         };
+        info.render_workers = render_workers;
         Ok(Self {
             _stream: stream,
             controller,
@@ -191,6 +224,11 @@ impl AudioDriver {
 
     pub fn controller(&mut self) -> &mut Controller {
         &mut self.controller
+    }
+
+    /// See [`Controller::live_midi_sender`].
+    pub fn live_midi_sender(&self) -> crate::live_midi::LiveMidiSender {
+        self.controller.live_midi_sender()
     }
 
     pub fn info(&self) -> &DriverInfo {
@@ -209,6 +247,19 @@ impl AudioDriver {
             return Err(Box::new(graph));
         }
         self.controller.replace_graph(graph)
+    }
+
+    /// Swap in a new graph while playing (see `Controller::replace_graph_live`).
+    /// Returns the graph when the rate differs or the swap ring is full.
+    pub fn replace_graph_live(
+        &mut self,
+        graph: AudioGraph,
+        revision: u64,
+    ) -> Result<(), Box<AudioGraph>> {
+        if graph.sample_rate() != self.info.sample_rate {
+            return Err(Box::new(graph));
+        }
+        self.controller.replace_graph_live(graph, revision)
     }
 
     pub fn stop(self) {}
@@ -303,6 +354,7 @@ fn select_device(
             channels: config.channels,
             requested_fixed_buffer_frames: fixed,
             rt_scheduling: PriorityStatus::Unavailable,
+            render_workers: 0,
         };
         return Ok((device, config, info));
     }

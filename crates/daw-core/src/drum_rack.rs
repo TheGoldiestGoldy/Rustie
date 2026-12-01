@@ -8,6 +8,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::groove::{GrooveGrid, SWING_STRAIGHT};
+
 /// Sentinel `BuiltinInstrument::bank` for the 16-pad drum rack.
 pub const DRUM_RACK_BANK: &str = "drum-rack";
 /// Sentinel `BuiltinInstrument::bank` for the single-sample keyboard sampler.
@@ -63,6 +65,18 @@ fn unity() -> f32 {
     1.0
 }
 
+fn straight_swing_pct() -> f32 {
+    SWING_STRAIGHT
+}
+
+fn is_straight_pct(value: &f32) -> bool {
+    *value == SWING_STRAIGHT
+}
+
+fn is_sixteenth(grid: &GrooveGrid) -> bool {
+    *grid == GrooveGrid::Sixteenth
+}
+
 /// One drum pad.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DrumPad {
@@ -87,6 +101,17 @@ pub struct DrumPad {
     pub choke: Option<u8>,
     #[serde(default)]
     pub muted: bool,
+    /// This pad's own swing, 50 (straight) to 75, on the project swing
+    /// scale. Above 50 it replaces the clip/project groove for this pad's
+    /// notes; at 50 the pad follows the clip/project groove.
+    #[serde(
+        default = "straight_swing_pct",
+        skip_serializing_if = "is_straight_pct"
+    )]
+    pub swing_percent: f32,
+    /// Grid this pad's swing acts on.
+    #[serde(default, skip_serializing_if = "is_sixteenth")]
+    pub swing_grid: GrooveGrid,
 }
 
 impl DrumPad {
@@ -100,6 +125,8 @@ impl DrumPad {
             decay_s: 0.0,
             choke: None,
             muted: false,
+            swing_percent: SWING_STRAIGHT,
+            swing_grid: GrooveGrid::Sixteenth,
         }
     }
 }
@@ -162,5 +189,24 @@ mod tests {
         // Missing optional fields fall back to sensible defaults.
         let pad: DrumPad = serde_json::from_str(r#"{"note":40}"#).unwrap();
         assert_eq!(pad, DrumPad::empty(40));
+    }
+
+    #[test]
+    fn pad_swing_round_trips_through_save_and_old_projects_load_straight() {
+        let mut rack = DrumRackState::default();
+        rack.pads[6].swing_percent = 66.0;
+        rack.pads[6].swing_grid = GrooveGrid::Eighth;
+        let text = serde_json::to_string(&rack).unwrap();
+        let back: DrumRackState = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, rack);
+        assert_eq!(back.pads[6].swing_percent, 66.0);
+        assert_eq!(back.pads[6].swing_grid, GrooveGrid::Eighth);
+        // Straight pads write nothing new, so saved files stay as they were.
+        let plain = serde_json::to_string(&DrumPad::empty(36)).unwrap();
+        assert!(!plain.contains("swing"), "{plain}");
+        // A pad saved before per-pad swing loads straight on 1/16.
+        let old: DrumPad = serde_json::from_str(r#"{"note":42,"gain":0.8}"#).unwrap();
+        assert_eq!(old.swing_percent, SWING_STRAIGHT);
+        assert_eq!(old.swing_grid, GrooveGrid::Sixteenth);
     }
 }

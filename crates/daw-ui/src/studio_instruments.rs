@@ -246,20 +246,15 @@ impl Studio {
             return;
         }
         self.midi_reset_routing();
-        if self.backend == Backend::PulseAudio {
-            let rate = Self::negotiate_sample_rate();
+        if self.follows_stream_rate() {
+            let rate = self.play_sample_rate();
             if rate != self.sample_rate {
-                self.sample_rate = rate;
-                self.media.clear();
+                self.switch_sample_rate(rate);
             }
         }
         let compiled = self.compiled_graph();
         let Some(graph) = self.apply_error(compiled) else { return };
-        let config = DriverConfig {
-            sample_rate: self.sample_rate,
-            backend_preference: self.backend,
-            ..DriverConfig::default()
-        };
+        let config = self.driver_config();
         let acquired = self.acquire_driver(graph, &config);
         let Some(mut driver) = self.apply_error(acquired) else {
             return;
@@ -273,6 +268,7 @@ impl Studio {
             return;
         }
         self.driver = Some(driver);
+        self.sync_live_midi();
     }
 
     fn start_audition_note(&mut self, note: u8) -> Option<(u32, u8)> {

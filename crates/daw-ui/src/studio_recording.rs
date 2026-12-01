@@ -20,7 +20,6 @@ struct ActiveRecording {
     armed_ns: u64,
     clock: Arc<CaptureClock>,
     output_delay_frames: u64,
-    monitor: Arc<RecordingMonitor>,
     preview: Arc<CapturePreview>,
     alignment: RecordingAlignment,
     progress_frames: u64,
@@ -266,8 +265,10 @@ impl pulseaudio::RecordSink for CaptureSink {
         for bytes in data.chunks_exact(stride) {
             let frame = capture_frame(bytes, self.selected_channels);
             peak = peak.max(frame.left.abs()).max(frame.right.abs());
+            // The monitor ring is fed whenever the input is open; the track's
+            // monitor node gain (arm) decides whether anyone hears it.
+            self.monitor.write(frame);
             if recording {
-                self.monitor.write(frame);
                 accepted += u64::from(queue_capture_frame(&mut self.producer, &self.dropped, frame));
             }
         }
@@ -381,7 +382,6 @@ struct CaptureInput {
     consumer: rtrb::Consumer<StereoFrame>,
     dropped: Arc<AtomicU64>,
     clock: Arc<CaptureClock>,
-    monitor: Arc<RecordingMonitor>,
 }
 
 impl CaptureInput {
@@ -402,13 +402,13 @@ impl CaptureInput {
             physical_channels: source.channels,
             selected_channels: channels,
             producer,
-            monitor: Arc::clone(&monitor),
+            monitor,
             done,
             dropped: Arc::clone(&dropped),
             clock: Arc::clone(&clock),
         };
         let (stream, ready) = open_pinned_capture(&source.id, rate, sink, callback_done)?;
-        Ok(Self { stream, ready: Some(ready), consumer, dropped, clock, monitor })
+        Ok(Self { stream, ready: Some(ready), consumer, dropped, clock })
     }
 
     fn poll_ready(&mut self) -> Result<bool, String> {
@@ -598,7 +598,6 @@ enum TrackInputStatus<'a> {
 }
 
 struct InputProbe {
-    track_id: u64,
     source_id: cpal::DeviceId,
     channels: RecordInputChannels,
     rate: u32,
@@ -642,13 +641,48 @@ impl Studio {
         }).collect())
     }
 
-    fn capture_device_cache(&mut self) -> &Result<Vec<CaptureSource>, String> {
-        if self.capture_devices.as_ref().is_none_or(|(checked, _)| {
-            checked.elapsed() >= INPUT_DISCOVERY_INTERVAL
-        }) {
-            self.capture_devices = Some((Instant::now(), Self::available_input_devices()));
+    /// The last known PulseAudio inputs. Discovery runs on a helper thread;
+    /// the UI thread only collects finished results, so opening an input
+    /// drop-down or redrawing a meter never waits on the sound server.
+    fn capture_device_cache(&mut self) -> Option<&Result<Vec<CaptureSource>, String>> {
+        if let Some(receiver) = &self.capture_refresh {
+            match receiver.try_recv() {
+                Ok(result) => {
+                    self.capture_devices = Some((Instant::now(), result));
+                    self.capture_refresh = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.capture_refresh = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
         }
-        &self.capture_devices.as_ref().unwrap().1
+        let stale = self.capture_devices.as_ref().is_none_or(|(checked, _)| {
+            checked.elapsed() >= INPUT_DISCOVERY_INTERVAL
+        });
+        if stale && self.capture_refresh.is_none() {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let spawned = std::thread::Builder::new()
+                .name("rusty-input-discovery".into())
+                .spawn(move || {
+                    let _ = sender.send(Self::available_input_devices());
+                });
+            if spawned.is_ok() {
+                self.capture_refresh = Some(receiver);
+            }
+        }
+        self.capture_devices.as_ref().map(|(_, result)| result)
+    }
+
+    /// Wait (bounded) for the first input discovery. Only for the explicit
+    /// REC press, which needs a device; never called while drawing.
+    fn capture_devices_now(&mut self) {
+        let deadline = Instant::now() + CAPTURE_OPEN_TIMEOUT;
+        while self.capture_devices.is_none() && Instant::now() < deadline {
+            self.capture_device_cache();
+            if self.capture_refresh.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn track_capture_settings(
@@ -681,13 +715,12 @@ impl Studio {
                 peak: f32::from_bits(recording.clock.meter_peak.load(Ordering::Relaxed)),
             };
         }
-        if self.selected_track != Some(track_id) {
-            return TrackInputStatus::Selected;
-        }
-        if let Some((_, Err(error))) = &self.capture_devices {
+        if let Some((_, Err(error))) = &self.capture_devices
+            && self.input_probes.contains_key(&track_id)
+        {
             return TrackInputStatus::Unavailable(error);
         }
-        let Some(probe) = self.input_probe.as_ref().filter(|probe| probe.track_id == track_id) else {
+        let Some(probe) = self.input_probes.get(&track_id) else {
             if self.capture_devices.is_some() && self.track_capture_settings(Some(track_id)).is_err() {
                 return TrackInputStatus::Unavailable("The selected input or channel is unavailable");
             }
@@ -706,52 +739,104 @@ impl Studio {
         }
     }
 
+    /// Audio tracks whose input should be open: every armed one (to be heard)
+    /// and the selected one (for its input meter).
+    fn wanted_input_tracks(&self) -> Vec<u64> {
+        self.project
+            .tracks
+            .iter()
+            .filter(|track| {
+                track.kind == TrackKind::Audio
+                    && (track.armed || self.selected_track == Some(track.id))
+            })
+            .map(|track| track.id)
+            .collect()
+    }
+
     fn poll_track_input(&mut self, ctx: &egui::Context) {
-        if self.recorder.is_some() {
+        let recording_track = self.recorder.as_ref().map(|recording| recording.track_id);
+        let wanted = self.wanted_input_tracks();
+        // Close inputs nobody needs any more (disarmed and deselected).
+        self.input_probes.retain(|id, _| wanted.contains(id));
+        if wanted.is_empty() {
             return;
         }
-        let Some(track_id) = self.selected_track.filter(|id| {
-            self.project.tracks.iter().any(|track| track.id == *id && track.kind == TrackKind::Audio)
-        }) else {
-            self.input_probe = None;
-            return;
-        };
         ctx.request_repaint_after(Duration::from_millis(50));
         self.capture_device_cache();
-        let mut probe = self.input_probe.take();
-        let Ok((source, channels)) = self.track_capture_settings(Some(track_id)) else {
-            return;
-        };
-        if let Some(current) = probe.as_mut().filter(|probe| {
-            probe.matches(source, channels, self.sample_rate)
-        }) {
-            current.track_id = track_id;
-            if let Ok(input) = &mut current.input {
-                if let Err(error) = input.poll_ready() {
-                    current.input = Err(error);
-                    current.attempted_at = Instant::now();
+        for track_id in wanted {
+            // The recorder owns the stream of the track it is recording.
+            if Some(track_id) == recording_track {
+                continue;
+            }
+            let Ok((source, channels)) = self.track_capture_settings(Some(track_id)) else {
+                continue;
+            };
+            let source = source.clone();
+            let mut probe = self.input_probes.remove(&track_id);
+            if let Some(current) = probe.as_mut().filter(|probe| {
+                probe.matches(&source, channels, self.sample_rate)
+            }) {
+                if let Ok(input) = &mut current.input {
+                    if let Err(error) = input.poll_ready() {
+                        current.input = Err(error);
+                        current.attempted_at = Instant::now();
+                    }
+                    self.input_probes.insert(track_id, probe.unwrap());
+                    continue;
                 }
-                self.input_probe = probe;
-                return;
+                if current.attempted_at.elapsed() < INPUT_DISCOVERY_INTERVAL {
+                    self.input_probes.insert(track_id, probe.unwrap());
+                    continue;
+                }
             }
-            if current.attempted_at.elapsed() < INPUT_DISCOVERY_INTERVAL {
-                self.input_probe = probe;
-                return;
-            }
+            // Retire the old connection before opening a new one, even if the
+            // user is moving quickly between inputs.
+            drop(probe);
+            let monitor = Arc::clone(
+                self.track_monitors
+                    .entry(track_id)
+                    .or_insert_with(|| Arc::new(RecordingMonitor::new())),
+            );
+            self.input_probes.insert(track_id, InputProbe {
+                source_id: source.id.clone(),
+                channels,
+                rate: self.sample_rate,
+                input: CaptureInput::open(&source, channels, self.sample_rate, monitor),
+                attempted_at: Instant::now(),
+            });
         }
-        // Retire the old connection before opening a new one, even if the
-        // user is moving quickly between inputs with the Devices panel open.
-        drop(probe);
-        self.input_probe = Some(InputProbe {
-            track_id,
-            source_id: source.id.clone(),
-            channels,
-            rate: self.sample_rate,
-            input: CaptureInput::open(
-                source, channels, self.sample_rate, Arc::new(RecordingMonitor::new()),
-            ),
-            attempted_at: Instant::now(),
-        });
+    }
+
+    /// Arm or disarm a track. Arming an audio track means you hear its input
+    /// through its channel right away: the monitor node is already in the
+    /// graph, so this is a gain ramp, with no restart of playback.
+    fn toggle_arm(&mut self, track_id: u64) {
+        toggle_track_arm(&mut self.project.tracks, track_id);
+        self.dirty = true;
+        self.volume_changed(track_id);
+        self.ensure_input_monitoring();
+    }
+
+    fn any_audio_armed(&self) -> bool {
+        self.project
+            .tracks
+            .iter()
+            .any(|track| track.kind == TrackKind::Audio && track.armed)
+    }
+
+    /// With the transport stopped, keep an output stream running so armed
+    /// inputs are audible. Playback already renders the monitor nodes.
+    fn ensure_input_monitoring(&mut self) {
+        if self.playing || !self.any_audio_armed() {
+            return;
+        }
+        if let Some(driver) = self.driver.as_mut() {
+            let _ = driver
+                .controller()
+                .immediate(EngineCommand::SetMonitoring(true));
+            return;
+        }
+        self.start_monitor_driver();
     }
 
     fn start_recording(&mut self) {
@@ -760,7 +845,7 @@ impl Studio {
             self.error = Some(format!("Free an Arrangement clip slot before recording (limit {MAX_CLIPS})"));
             return;
         }
-        self.capture_device_cache();
+        self.capture_devices_now();
         let (source, channels) = match self.track_capture_settings(self.selected_track) {
             Ok((source, channels)) => (source.clone(), channels),
             Err(error) => {
@@ -792,32 +877,24 @@ impl Studio {
             path = directory.join(format!("Take-{timestamp}-{track_id}-{suffix}.wav"));
             suffix += 1;
         }
-        let input = self.input_probe.take().filter(|probe| probe.matches(&source, channels, self.sample_rate));
+        let input = self.input_probes.remove(&track_id)
+            .filter(|probe| probe.matches(&source, channels, self.sample_rate));
         let probe_rate = input.as_ref().map(|probe| probe.rate);
         let input = input.and_then(|probe| probe.input.ok());
-        // An opt-in monitor uses this same pinned stream. Metering alone
-        // leaves the graph untouched and discards unarmed capture frames.
-        let monitor = input.as_ref().map(|input| Arc::clone(&input.monitor))
-            .unwrap_or_else(|| Arc::new(RecordingMonitor::new()));
+        // The take uses the same pinned stream that feeds the track's monitor
+        // ring, so an armed track keeps being heard while it records.
+        let monitor = Arc::clone(
+            self.track_monitors
+                .entry(track_id)
+                .or_insert_with(|| Arc::new(RecordingMonitor::new())),
+        );
         self.view = View::Arrangement;
-        if self.input_monitor_enabled {
-            self.pending_monitor = Some((track_id, Arc::clone(&monitor)));
-            if self.playing {
-                self.restart_for_edit();
-                if !self.playing {
-                    self.pending_monitor = None;
-                    self.error = Some("Cannot route the selected input monitor before recording".into());
-                    return;
-                }
-            }
-        }
         let started_transport = !self.playing;
         // Start the song clock before arming capture so the WAV never includes
         // samples taken before Play.
         if started_transport {
             self.start_playback();
             if !self.playing {
-                self.pending_monitor = None;
                 self.error = Some("Cannot start the transport for audio recording".into());
                 return;
             }
@@ -833,7 +910,6 @@ impl Studio {
         });
         match recording {
             Ok(parts) => {
-                self.pending_monitor = None;
                 if let Some(track) = self.project.track_mut(track_id) {
                     // Resolve Auto once a take actually opens. Future takes on
                     // this track then refuse an accidental silent substitution.
@@ -873,7 +949,7 @@ impl Studio {
                     path: path.clone(), track_id, start_frame, arm_frame,
                     armed_ns,
                     clock: parts.clock,
-                    output_delay_frames, monitor,
+                    output_delay_frames,
                     preview: parts.preview, alignment,
                     progress_frames: 0, progress_at: std::time::Instant::now(),
                 });
@@ -891,7 +967,6 @@ impl Studio {
                 );
             }
             Err(error) => {
-                self.pending_monitor = None;
                 if started_transport {
                     self.pause_playback();
                 }
@@ -1097,7 +1172,7 @@ impl Studio {
             // created and armed by `start_recording`).
             if let Some(target) = record_target_track(&self.project.tracks, self.selected_track) {
                 if !self.project.track_mut(target).is_some_and(|track| track.armed) {
-                    toggle_track_arm(&mut self.project.tracks, target);
+                    self.toggle_arm(target);
                 }
                 if self.selected_track != Some(target) {
                     self.selected_track = Some(target);
@@ -1111,7 +1186,7 @@ impl Studio {
                 self.start_recording();
                 if let Some(id) = self.recorder.as_ref().map(|recording| recording.track_id)
                     && !self.project.track_mut(id).is_some_and(|track| track.armed) {
-                    toggle_track_arm(&mut self.project.tracks, id);
+                    self.toggle_arm(id);
                 }
             }
         }
@@ -1234,7 +1309,9 @@ mod recorder_tests {
             pulseaudio::RecordSink::write(&mut sink, &bytes);
             assert_eq!(f32::from_bits(clock.meter_peak.load(Ordering::Relaxed)), expected_peak);
             assert_ne!(clock.last_buffer_ns.load(Ordering::Acquire), u64::MAX);
-            assert_eq!(monitor.next_index(), 0);
+            // Maturity 6: the monitor ring is fed before the take arms, so an
+            // armed track is heard at once. The WAV queue still waits for arm.
+            assert_eq!(monitor.next_index(), 2);
             assert_eq!(clock.accepted_frames.load(Ordering::Acquire), 0);
             assert!(consumer.pop().is_err());
 
@@ -1638,7 +1715,7 @@ mod recorder_tests {
         builder.route(1, MASTER_ID, 1.0);
         let export = base.join("export.wav");
         let export_frames = clip_frame + frames;
-        let peak = render_mix_to_wav(builder.build().unwrap(), &[], export_frames, &export, rate)
+        let peak = render_mix_to_wav(builder.build().unwrap(), &ArrangementSchedule::default(), export_frames, &export, rate)
             .unwrap();
         assert!(peak > 0.5, "exported take peak {peak}");
         let mut exported = hound::WavReader::open(&export).unwrap();
@@ -1834,4 +1911,88 @@ pub fn probe_synthetic_recording() -> Result<(), String> {
     let _ = fs::remove_file(&path);
     let _ = fs::remove_file(&partial);
     result
+}
+
+#[cfg(test)]
+mod monitoring_tests {
+    use super::*;
+
+    fn studio() -> Studio {
+        let ctx = eg_test_context();
+        let creation = eframe::CreationContext::_new_kittest(ctx);
+        let mut studio = Studio::new(&creation, None);
+        studio.project.tracks.clear();
+        studio
+    }
+
+    fn feed(studio: &Studio, track: u64, level: f32, frames: usize) {
+        let ring = &studio.track_monitors[&track];
+        for _ in 0..frames {
+            ring.write(StereoFrame { left: level, right: level });
+        }
+    }
+
+    /// Render with the transport stopped (the monitor stream), feeding both
+    /// rings as a capture callback would.
+    fn stopped_peak(studio: &mut Studio, tracks: &[(u64, f32)]) -> f32 {
+        let mut graph = studio.compiled_graph().unwrap();
+        let mut peak = 0.0_f32;
+        for frame in 0..512_u64 {
+            for &(track, level) in tracks {
+                feed(studio, track, level, 1);
+            }
+            let out = graph.render_midi_frame(frame);
+            peak = peak.max(out.left.abs());
+        }
+        peak
+    }
+
+    #[test]
+    fn arming_monitors_through_the_channel_without_touching_the_transport() {
+        let mut studio = studio();
+        studio.add_audio_track();
+        let first = studio.selected_track.unwrap();
+        studio.add_audio_track();
+        let second = studio.selected_track.unwrap();
+        let playing = studio.playing;
+        let playhead = studio.playhead_frame;
+
+        // Disarmed: the monitor nodes exist but are silent.
+        assert_eq!(stopped_peak(&mut studio, &[(first, 0.2), (second, 0.1)]), 0.0);
+
+        studio.toggle_arm(first);
+        assert_eq!(studio.playing, playing, "arming never starts or stops playback");
+        assert_eq!(studio.playhead_frame, playhead, "arming never moves the playhead");
+        let one = stopped_peak(&mut studio, &[(first, 0.2), (second, 0.1)]);
+        assert!((one - 0.2).abs() < 0.01, "armed input heard at unity: {one}");
+
+        studio.toggle_arm(second);
+        let both = stopped_peak(&mut studio, &[(first, 0.2), (second, 0.1)]);
+        assert!((both - 0.3).abs() < 0.01, "two armed inputs heard at once: {both}");
+
+        // The channel's fader applies to what you monitor.
+        studio.project.track_mut(first).unwrap().volume = 0.5;
+        let faded = stopped_peak(&mut studio, &[(first, 0.2), (second, 0.0)]);
+        assert!((faded - 0.1).abs() < 0.01, "monitor follows the fader: {faded}");
+
+        studio.toggle_arm(first);
+        studio.toggle_arm(second);
+        assert_eq!(stopped_peak(&mut studio, &[(first, 0.2), (second, 0.1)]), 0.0);
+    }
+
+    #[test]
+    fn monitoring_has_no_prompt_checkbox_or_setting() {
+        let sources = [
+            include_str!("studio.rs"),
+            include_str!("studio_devices.rs"),
+            include_str!("studio_recording.rs"),
+            include_str!("studio_views.rs"),
+        ];
+        let needle = concat!("input_monitor", "_enabled");
+        let label = concat!("Monitor input", " during recording");
+        for source in sources {
+            assert!(!source.contains(needle), "monitoring must not be a setting");
+            assert!(!source.contains(label), "monitoring must not be a checkbox");
+        }
+    }
 }

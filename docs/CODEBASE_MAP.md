@@ -43,8 +43,6 @@
 | `crates/daw-ui/src/main.rs` | eframe initialization / CLI smoke probe |
 | `crates/daw-ui/src/studio.rs` | Main app state, project I/O, graph compile, transport and MIDI editor |
 | `crates/daw-ui/src/studio_views.rs` | Transport, arrangement, Session grid |
-| `crates/daw-parser/src/lib.rs` | Interchange placeholder only |
-| `crates/daw-host-client/src/lib.rs` | IPC placeholder only |
 | `crates/daw-plugin-host/src/main.rs` | Placeholder worker executable |
 
 **Concurrent work:** At the time of audit, an untracked `crates/daw-ui/src/studio_browser.rs` existed in the live main worktree and was included by concurrently modified `studio.rs`. That browser is not part of snapshot `f578b9a`; integrate through a reviewed commit.

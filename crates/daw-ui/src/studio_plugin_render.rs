@@ -115,7 +115,9 @@ impl Studio {
                 };
                 let mut events = Vec::new();
                 for note in &midi.notes {
-                    if note.muted || note.start.ticks() >= clip.duration.ticks() {
+                    // Notes hidden by a trim (before the clip start or past its
+                    // end) stay silent, as in playback.
+                    if note.muted || !(0..clip.duration.ticks()).contains(&note.start.ticks()) {
                         continue;
                     }
                     events.push(serde_json::json!({
@@ -199,6 +201,33 @@ impl Studio {
                     self.status = "Plug-in render failed; original clips untouched".into();
                 }
             }
+        }
+    }
+
+    /// Worker state of a track's live insert: bypassed, missing, failed,
+    /// running (with fallback blocks) or idle.
+    fn live_insert_status(&self, ui: &mut egui::Ui, id: u64, saved: &ClapLiveInsert, midi_track: bool) {
+        if !saved.enabled {
+            ui.weak("Bypassed");
+        } else if !saved.bundle.exists() {
+            ui.colored_label(SUNSET, "Assigned bundle missing");
+        } else if let Some(error) = self.live_plugin_errors.get(&id) {
+            ui.colored_label(SUNSET, "Plug-in activation failed").help("ERROR", error);
+        } else if self.driver.is_none() {
+            ui.weak("Assigned · engine idle");
+        } else if let Some(runtimes) = self.live_plugin_runtimes.get(&id) {
+            let stopped = runtimes.iter().filter(|runtime| runtime.bridge.is_finished()).count();
+            let missed: u64 = runtimes.iter()
+                .map(|runtime| runtime.missed_blocks.load(Ordering::Relaxed)).sum();
+            if stopped == 0 {
+                ui.small(format!("Worker active · {missed} fallback blocks"));
+            } else {
+                ui.colored_label(SUNSET, format!("{stopped} plug-in worker(s) stopped · {missed} fallback blocks"));
+            }
+            ui.weak(if midi_track { "Fallback: silence" } else { "Fallback: dry audio" });
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        } else {
+            ui.weak("Assigned · worker is idle");
         }
     }
 
@@ -301,7 +330,7 @@ impl Studio {
         let midi_track = track_id.is_some_and(|id| self.project.tracks.iter()
             .any(|track| track.id == id && track.kind == TrackKind::Midi));
         let saved = track_id.and_then(|id| self.project.tracks.iter()
-            .find(|track| track.id == id)).and_then(|track| track.live_clap.as_ref());
+            .find(|track| track.id == id)).and_then(|track| track.live_clap());
         let selected_class = self.plugin_classes.iter()
             .find(|class| Some(&class.id) == self.selected_class_id.as_ref());
         let class_fits = selected_class.is_some_and(|class| class.supports_track(midi_track));
@@ -342,28 +371,7 @@ impl Studio {
                     .help("POWER", "Bypass or enable the plug-in. Its settings are kept.").clicked() {
                     live_action = Some("toggle");
                 }
-                if !saved.enabled {
-                    ui.weak("Bypassed");
-                } else if !saved.bundle.exists() {
-                    ui.colored_label(SUNSET, "Assigned bundle missing");
-                } else if let Some(error) = self.live_plugin_errors.get(&id) {
-                    ui.colored_label(SUNSET, "Plug-in activation failed").help("ERROR", error);
-                } else if self.driver.is_none() {
-                    ui.weak("Assigned · engine idle");
-                } else if let Some(runtimes) = self.live_plugin_runtimes.get(&id) {
-                    let stopped = runtimes.iter().filter(|runtime| runtime.bridge.is_finished()).count();
-                    let missed: u64 = runtimes.iter()
-                        .map(|runtime| runtime.missed_blocks.load(Ordering::Relaxed)).sum();
-                    if stopped == 0 {
-                        ui.small(format!("Worker active · {missed} fallback blocks"));
-                    } else {
-                        ui.colored_label(SUNSET, format!("{stopped} plug-in worker(s) stopped · {missed} fallback blocks"));
-                    }
-                    ui.weak(if midi_track { "Fallback: silence" } else { "Fallback: dry audio" });
-                    ui.ctx().request_repaint_after(Duration::from_millis(250));
-                } else {
-                    ui.weak("Assigned · worker is idle");
-                }
+                self.live_insert_status(ui, id, saved, midi_track);
                 ui.small(if saved.state.is_some() { "Project contains native state" } else { "No native state saved" });
             } else {
                 ui.weak(if midi_track { "No live CLAP/VST3 instrument on selected MIDI track" }
@@ -382,7 +390,8 @@ impl Studio {
                 });
                 if let Some((bundle, class_id)) = choice
                     && let Some(track) = self.project.track_mut(id) {
-                        track.live_clap = Some(ClapLiveInsert {
+                        track.live_inserts.clear();
+                        track.live_inserts.push(ClapLiveInsert {
                             bundle, class_id, enabled: true, state: None,
                         });
                         self.live_plugin_errors.remove(&id);
@@ -399,7 +408,7 @@ impl Studio {
                 if saved.is_some_and(|insert| insert.enabled) {
                     self.capture_live_plugin_states(Some(id));
                 }
-                if let Some(insert) = self.project.track_mut(id).and_then(|t| t.live_clap.as_mut()) {
+                if let Some(insert) = self.project.track_mut(id).and_then(|t| t.live_clap_mut()) {
                     insert.enabled = !insert.enabled;
                     self.dirty = true;
                     self.restart_for_edit();
@@ -407,7 +416,7 @@ impl Studio {
             }
             (Some("remove"), Some(id)) => {
                 if let Some(track) = self.project.track_mut(id) {
-                    track.live_clap = None;
+                    track.live_inserts.clear();
                     self.live_plugin_errors.remove(&id);
                     self.dirty = true;
                     self.status = "Live plugin effect removed".into();

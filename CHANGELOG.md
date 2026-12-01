@@ -1,5 +1,71 @@
 # Changelog
 
+## 1 December 2026: Several plug-ins on one track (maturity 3, first stage)
+
+- Audio tracks and groups can now hold several CLAP or VST3 plug-ins in a row. Each plug-in you add goes after the last, and the CHANNEL tab shows one card per plug-in with its own power and Remove buttons. A MIDI track still has one plug-in instrument; a new one replaces it.
+- Project files now carry format version 2. Projects saved before this open normally: the old single plug-in becomes the first item of the list with its saved state. A project saved by this version is read-only in older Rusty builds, which tell you so.
+- Plug-in editor windows, parameters, automation and exporting through plug-ins are still to come.
+
+## 1 December 2026: Live MIDI on time (maturity 2, third stage)
+
+- Notes from a hardware MIDI keyboard now go straight from the keyboard to the audio engine, stamped with the time you pressed the key, and play exactly one audio buffer later. Before, they waited for the next window redraw and the next buffer, so timing wobbled by about 5 ms; now it is steady to about 0.04 ms (test with noisy audio callbacks).
+- Recorded MIDI uses the same stamps, so recorded notes sit where you played them, even when the window is busy.
+
+## 1 December 2026: Export matches playback, smooth loops, tight sidechain (maturity 2, second stage)
+
+- WAV export now runs through the same audio engine as playback, so what you export is sample-for-sample what you hear: volume and pan automation, controller lanes and swing are all in the file. The 30-minute limit is gone (the file is written to disk as it renders; the only limit is the WAV format's 4 GB), and a 5-minute 40-track song exports in about half the time it took before on 4 cores.
+- When the loop wraps in the middle of an audio clip, the last 5 ms before the loop end now crossfade into the loop start instead of cutting, so there is no click at the seam.
+- A compressor keyed by another track stays on time when either track has plug-ins that add latency: the key signal is delayed to line up with the track it ducks.
+
+## 1 December 2026: Notes play from inside the audio engine (maturity 2, first stage)
+
+- Arrangement notes, controller lanes and automation are now played by the audio engine itself, on the exact sample, instead of being sent ahead from the window's redraw loop. Dragging the window, a slow dialog or a busy UI can no longer make notes late, drop them or leave them stuck, and there is no longer a limit of about 500 events a second.
+- Editing automation or swing while the song plays no longer restarts the sound: the change takes over at the playhead and notes that are still held keep sounding.
+- If the audio engine ever has to drop a command (for example a flood of live MIDI), the status bar shows DROPPED with a count instead of losing it silently.
+
+## 1 December 2026: Multi-core rendering (maturity 1, fourth stage)
+
+- Tracks now render on several CPU cores at once. Big projects use about a third of the CPU time on a 4-core machine (80 tracks with EQ and a compressor: 35% of one core before, 12% now). The sound is bit-identical.
+- Multi-core turns on only when the system grants the extra audio threads real-time priority, as it does for the main audio thread. `RUSTIE_RENDER_THREADS=0` turns it off.
+
+## 1 December 2026: Block rendering (maturity 1, third stage)
+
+- The engine renders up to 128 frames at a time, track by track, instead of every track one frame at a time. The sound is unchanged (bit-identical in tests), and CPU use is about the same or slightly lower. This prepares rendering on several CPU cores.
+
+## 1 December 2026: Bigger projects (maturity 1, second stage)
+
+- The 48-clip and 48-track limits are gone from the Arrangement: projects now hold up to 4,096 clips and 128 tracks. The Session view keeps its 48-clip limit for now.
+- Each audio track plays all its clips through one engine node, so a track's effects run once rather than once per clip. Effects now treat the track as one stream, so a compressor reacts to the whole track, as in other DAWs.
+
+## 30 November 2026: Edits no longer stop playback (maturity 1, first stage)
+
+- While the Arrangement plays, adding or moving clips, adding tracks, adding or removing effects, undo and redo no longer stop and restart playback. The sound crossfades to the edited version in about 5 ms and the playhead keeps going.
+- Held notes are struck again from the edit point, and effect tails restart; live plug-ins still restart on each edit. Session playback and recording keep the old behaviour for now.
+
+## 30 November 2026: Workflow and UI (maturity 6)
+
+- Arm an audio track and you hear its input straight away, through the track's own effects, fader and pan, whether the song is stopped or playing. There is no monitoring checkbox any more. Arming no longer stops or restarts playback, and several audio tracks can be armed and heard at once (a MIDI track's arm stays one at a time).
+- Every audio track has a small input drop-down right on the track (Arrangement header, Mixer strip, Session header and the empty-track panel), listing each input and channel, for example `AIR 192|6 · In 1`, plus Auto. A saved input that is not connected shows in red. Input discovery now runs in the background, so opening the menu never waits on the sound server.
+- The Library moved to the right. Clicking an effect, instrument or plug-in adds it to the selected track; dragging works too. CLAP and VST3 plug-ins insert in one click (a small picker appears only when a bundle has several fitting parts).
+- The bottom panel's DEVICE and FX CHAIN tabs are now one CHANNEL tab that shows only what is on the track, in signal order. The ADD DEVICE row and the plug-in section are gone from it.
+- New Plug-ins menu in the top bar: Rescan, Insert plug-in on selected track, Render selected clip through a plug-in, and Plug-in folders and scan report. Audio / MIDI devices is in the View menu, and F3 still works.
+- Old projects open unchanged.
+
+## 30 November 2026: Safer saves and faster undo (maturity 5)
+
+- Project files now carry a format version. Every older project opens through a migration step, and a project saved by a newer Rusty opens read-only with a message instead of losing data; Save won't overwrite it (Save As makes a copy).
+- Save and autosave write on a background thread, so the window no longer pauses while a big project saves. Autosaves are compact and the last 5 are kept; File → Recover this project's autosave… lists them with their age.
+- Undo history shares unchanged tracks between steps: on an 80-track test project 64 undo steps use about 1 MB instead of 92 MB, an undo takes about 0.2 ms instead of 1.3 ms, and idle frames do no history work. The history is limited by memory (256 MB) instead of 64 steps.
+- Old projects load unchanged.
+
+## 30 November 2026: Audio devices and reliability (maturity 4)
+
+- An XRUN counter in the status bar shows dropouts (click to reset). Pick the buffer size in Audio / MIDI devices: 32 to 2048 frames, with the delay in ms; only the stream restarts.
+- Unplugging the audio interface stops playback straight away with a clear message, keeps the take recorded so far, and Rusty notices when it is plugged back in.
+- An internal error in the audio engine no longer kills sound silently: Rusty goes quiet, says so, and offers RESTART AUDIO.
+- Pressing Play no longer asks PulseAudio for its rate first (that could take up to 2 seconds); the rate is read in the background.
+- Files at a different sample rate are converted with a much cleaner band-limited resampler, and switching between 44.1 and 48 kHz and back no longer decodes everything again.
+
 ## 29 November 2026: Velocity editor, controller lanes and MIDI files
 
 - New VELOCITY lane under the piano roll, with a resizable height. Drag a stem to set one note, or drag through the stems with DRAW on to paint. Shift-drag draws a ramp, and Alt-drag on a note in the grid sets its velocity with a VEL readout. Notes in a chord spread apart so each stem can be grabbed.

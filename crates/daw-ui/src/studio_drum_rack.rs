@@ -297,6 +297,8 @@ fn chassis_title(ui: &mut egui::Ui, name: &str, subtitle: &str, lit: bool) {
     ui.label(egui::RichText::new(subtitle).font(eg_mono(9.0)).color(CHASSIS_DIM));
 }
 
+const PAD_SWING_HELP: &str = "Swing for this pad only: 50% is straight, 66% a triplet feel. Other pads keep their own timing. Above 50% it replaces the clip or project groove for this pad; at 50% the pad follows it. Grid: which notes get delayed.";
+
 /// Small flat key on the light chassis with an ember LED when `on`.
 fn chassis_key(ui: &mut egui::Ui, label: &str, on: bool, width: f32) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click());
@@ -439,6 +441,9 @@ struct DrumRackUi {
     lit_until: [f64; DRUM_PADS],
     /// Pad note held by a pointer press, as (graph node, note).
     pressed: Option<(u32, u8)>,
+    /// A pad swing edit waits for the pointer to lift before the note
+    /// schedule is rebuilt, so a knob drag refreshes playback once.
+    swing_refresh: bool,
 }
 
 /// Which native device the selected MIDI track carries.
@@ -555,7 +560,7 @@ impl Studio {
         if let Some(track) = self.project.track_mut(track_id) {
             track.instrument = Some(instrument);
             // A live CLAP/VST3 instrument would silence the native device.
-            if let Some(insert) = track.live_clap.as_mut()
+            if let Some(insert) = track.live_clap_mut()
                 && insert.enabled
             {
                 insert.enabled = false;
@@ -565,7 +570,7 @@ impl Studio {
         self.sampler_handles.remove(&track_id);
         self.selected_track = Some(track_id);
         self.drum_ui = DrumRackUi::default();
-        self.detail = Detail::Device;
+        self.detail = Detail::Channel;
         self.dirty = true;
         self.soundfont_rebuild_pending = true;
         self.status = format!("{} loaded on the track", device.name);
@@ -807,6 +812,9 @@ impl Studio {
                     if info.muted {
                         tags.push_str(" M");
                     }
+                    if info.swing_percent > daw_core::groove::SWING_STRAIGHT {
+                        tags.push_str(" S");
+                    }
                     match status {
                         Some(NativeSampleStatus::Failed(_)) => {
                             painter.text(body.right_bottom() + Vec2::new(-6.0, -5.0),
@@ -873,6 +881,32 @@ impl Studio {
                         knob_changed |= chassis_knob(ui, ("pad-pan", selected), "PAN", &mut edited.pan,
                             -1.0..=1.0, 0.0, |v| if v.abs() < 0.01 { "C".into() } else if v < 0.0 { format!("L{:.0}", -v * 100.0) } else { format!("R{:.0}", v * 100.0) },
                             "Stereo position of this pad.");
+                        let swing = ui.scope(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                let changed = chassis_knob(ui, ("pad-swing", selected), "SWING",
+                                    &mut edited.swing_percent, daw_core::groove::SWING_STRAIGHT..=daw_core::groove::SWING_MAX,
+                                    daw_core::groove::SWING_STRAIGHT,
+                                    |v| if v <= daw_core::groove::SWING_STRAIGHT + 0.05 { "STRAIGHT".into() } else { format!("{v:.0}%") },
+                                    PAD_SWING_HELP);
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                    ui.add_space(6.0);
+                                    for grid in [daw_core::GrooveGrid::Sixteenth, daw_core::GrooveGrid::Eighth] {
+                                        if chassis_key(ui, grid.label(), edited.swing_grid == grid, 40.0)
+                                            .help("PAD SWING GRID", format!("Swing this pad on the {} grid: every second {} note is delayed.", grid.label(), grid.label()))
+                                            .clicked()
+                                        {
+                                            edited.swing_grid = grid;
+                                            knob_changed = true;
+                                        }
+                                    }
+                                });
+                                changed
+                            }).inner
+                        });
+                        knob_changed |= swing.inner;
+                        help_at(ui, swing.response.rect, "PAD SWING", PAD_SWING_HELP);
                     });
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new("CHOKE").font(eg_mono(8.5)).color(CHASSIS_DIM));
@@ -930,6 +964,12 @@ impl Studio {
         {
             self.stop_audition_note(held);
         }
+        let old_pad = &rack.pads[selected];
+        if knob_changed
+            && (edited.swing_percent != old_pad.swing_percent || edited.swing_grid != old_pad.swing_grid)
+        {
+            self.drum_ui.swing_refresh = true;
+        }
         if knob_changed {
             let pad = selected;
             self.edit_drum_rack(track_id, false, |rack| {
@@ -938,7 +978,12 @@ impl Studio {
                 }
             });
         }
-        if let Some(pad) = toggle_mute {
+        if self.drum_ui.swing_refresh && !ui.input(|input| input.pointer.any_down()) {
+            // Pad swing moves notes: rebuild the schedule like a groove edit.
+            self.drum_ui.swing_refresh = false;
+            self.groove_changed();
+        }
+                if let Some(pad) = toggle_mute {
             self.edit_drum_rack(track_id, false, |rack| {
                 if let Some(slot) = rack.pads.get_mut(pad) {
                     slot.muted = !slot.muted;
@@ -1012,7 +1057,7 @@ mod drum_rack_ui_tests {
         let mut studio = Studio::with_sample_rate(48_000);
         studio.load_native_device(None, DRUM_RACK_BANK);
         let track_id = studio.selected_track.unwrap();
-        assert_eq!(studio.detail, Detail::Device);
+        assert_eq!(studio.detail, Detail::Channel);
         assert_eq!(studio.native_kind(track_id), Some(NativeKind::DrumRack));
         // A missing file on pad 16 must not fail the graph.
         studio.edit_drum_rack(track_id, true, |rack| {
@@ -1047,9 +1092,9 @@ mod drum_rack_ui_tests {
             duration: MusicalTime::from_ticks(PPQ / 4),
         });
         let graph = studio.compiled_graph_with_live(false).unwrap();
-        let events = studio.compiled_midi_events();
+        let schedule = studio.compiled_arrangement_schedule();
         let file = std::env::temp_dir().join(format!("rusty-drum-export-{}.wav", std::process::id()));
-        let peak = render_mix_to_wav(graph, &events, 24_000, &file, 48_000).unwrap();
+        let peak = render_mix_to_wav(graph, &schedule, 24_000, &file, 48_000).unwrap();
         let _ = fs::remove_file(file);
         assert!(peak > 0.1, "kick should be audible, peak {peak}");
     }
@@ -1061,9 +1106,9 @@ mod drum_rack_ui_tests {
         let track_id = studio.selected_track.unwrap();
         let _ = studio.compiled_graph_with_live(false);
         let selection = studio.editor_selection();
-        studio.history.observe(&studio.project, selection.clone(), false);
+        studio.history.observe(&mut studio.project, selection.clone(), false);
         studio.edit_drum_rack(track_id, false, |rack| rack.pads[0].gain = 0.25);
-        studio.history.observe(&studio.project, selection, false);
+        studio.history.observe(&mut studio.project, selection, false);
         assert_eq!(studio.drum_rack_handles[&track_id].params().pads[0].gain, 0.25);
         studio.history_step(false);
         assert_eq!(studio.drum_rack_handles[&track_id].params().pads[0].gain, 1.0);

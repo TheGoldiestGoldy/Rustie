@@ -15,7 +15,17 @@ zbus = "5.12"
 rustysynth = "1.3.8"
 hound = "3.5.1"
 
+# Band-limited resampling of imported files (MIT).
+rubato = "0.16.2"
+# Opt-in debugging aid: with `--features rt-guard` the audio callback runs
+# inside assert_no_alloc and reports any allocation (BSD-2-Clause).
+assert_no_alloc = { version = "1.1.2", optional = true, default-features = false, features = ["warn_debug", "warn_release"] }
+
+[features]
+rt-guard = ["dep:assert_no_alloc"]
+
 
 [dev-dependencies]
-assert_no_alloc = "1.1.2"
+# Without `disable_release`, so rt_no_alloc also runs in release builds.
+assert_no_alloc = { version = "1.1.2", default-features = false }
 serde_json = "1"

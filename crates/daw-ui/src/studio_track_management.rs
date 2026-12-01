@@ -13,6 +13,10 @@ enum TrackAction {
     Ungroup(u64),
     AddAutomation(u64, daw_core::AutomationTarget),
     Remove(u64),
+    CopyChannel(u64),
+    DuplicateChannel(u64),
+    /// Paste the channel clipboard as a new channel below this track.
+    PasteChannel(u64),
 }
 
 fn track_context_menu(
@@ -21,8 +25,11 @@ fn track_context_menu(
     kind: TrackKind,
     current_group: Option<u64>,
     groups: &[(u64, String)],
+    can_paste: bool,
     action: &mut Option<TrackAction>,
 ) {
+    channel_clipboard_menu(ui, track_id, kind, can_paste, action);
+    ui.separator();
     if ui.button("Rename track…").clicked() {
         *action = Some(TrackAction::BeginRename(track_id));
         ui.close();
@@ -109,7 +116,12 @@ fn empty_track_context_menu(ui: &mut egui::Ui, action: &mut Option<TrackAction>)
 
 impl Studio {
     fn apply_track_action(&mut self, action: TrackAction) {
+        // Using a channel's menu puts the channel in focus for Ctrl+C/V/D.
+        self.edit_focus = EditFocus::Channel;
         match action {
+            TrackAction::CopyChannel(id) => self.copy_channel(id),
+            TrackAction::DuplicateChannel(id) => self.duplicate_channel(id),
+            TrackAction::PasteChannel(id) => self.paste_channel(Some(id)),
             TrackAction::AddMidi => self.add_midi_track(),
             TrackAction::AddAutomation(id, target) => self.add_automation_lane(id, target),
             TrackAction::AddAudio => self.add_audio_track(),
@@ -131,8 +143,8 @@ impl Studio {
                 }
             }
             TrackAction::NewGroup(member) => {
-                if self.project.tracks.len() >= 48 {
-                    self.error = Some("Maximum 48 tracks and groups".into());
+                if self.project.tracks.len() >= MAX_TRACKS {
+                    self.error = Some(format!("Maximum {MAX_TRACKS} tracks and groups"));
                     return;
                 }
                 let id = self.next_id;
@@ -284,12 +296,14 @@ impl Studio {
         let mut changed = false;
         let mut select = None;
         let meters = self.track_meters.clone();
-        let master_meter = self.master_meter;
+        let master_meters = (self.master_meter_left, self.master_meter_right);
         let mut action = None;
         let groups = self.project.tracks.iter()
             .filter(|t| t.kind == TrackKind::Group)
             .map(|t| (t.id, t.name.clone())).collect::<Vec<_>>();
         let selected = self.selected_track;
+        let can_paste = self.channel_clipboard.is_some();
+        let mut open_channel = None;
         let input_meter = self.visible_input_meter();
         let recording = self.recorder.as_ref().map(|take| {
             (take.track_id, recording_elapsed(take.progress_frames, self.sample_rate))
@@ -301,6 +315,9 @@ impl Studio {
         // A console has tall, separate channel strips. In a narrow window,
         // the strips scroll horizontally *without* squeezing their contents.
         let mut strip_drop: Option<(u64, LibraryItem)> = None;
+        let input_devices = self.input_devices_snapshot();
+        let recording_track = self.recorder.as_ref().map(|take| take.track_id);
+        let mut input_pick: Option<(u64, InputChoice)> = None;
         egui::ScrollArea::both()
             .id_salt("mixer_channel_strips")
             .scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR |
@@ -340,15 +357,24 @@ impl Studio {
                                     } else { label.clone() };
                                     let name = ui.add_sized([115.0, 28.0],
                                         egui::Button::new(egui::RichText::new(short)
-                                            .font(eg_ui(11.5)).color(EG_BONE))
-                                            .fill(EG_GRAPHITE)).help("CHANNEL", format!("{label}. Right-click for track actions."));
+                                            .font(eg_ui(11.5)).color(if selected == Some(id) {
+                                                EG_EMBER
+                                            } else { EG_BONE }))
+                                            .fill(EG_GRAPHITE)).help("CHANNEL", format!(
+                                                "{label}. Double-click opens its channel. Right-click for track actions."));
                                     if name.clicked() { select = Some(id); }
+                                    if name.double_clicked() { open_channel = Some(id); }
                                     name.context_menu(|ui| track_context_menu(
-                                        ui, id, kind, group_id, &groups, &mut action));
+                                        ui, id, kind, group_id, &groups, can_paste, &mut action));
                                     ui.label(egui::RichText::new(if is_group { "GROUP BUS" }
                                         else if kind == TrackKind::Midi { "INSTRUMENT" }
                                         else { "AUDIO" }).font(eg_mono(8.5)).color(EG_ASH));
                                     if kind == TrackKind::Audio {
+                                        let view = TrackInputView::of(track);
+                                        if let Some(choice) = input_dropdown(ui, ("mixer-input", id),
+                                            &view, input_devices.as_ref(), recording_track != Some(id)) {
+                                            input_pick = Some((id, choice));
+                                        }
                                         let (meter_rect, _) = ui.allocate_exact_size(Vec2::new(109.0, 20.0), Sense::hover());
                                         let elapsed = recording.as_ref().filter(|(track, _)| *track == id)
                                             .map(|(_, elapsed)| elapsed.as_str());
@@ -430,8 +456,13 @@ impl Studio {
                                 let meter_height = fader_height + 14.0;
                                 let (r, resp) = ui.allocate_exact_size(
                                     Vec2::new(18.0, meter_height), Sense::hover());
-                                eg_segment_meter(ui.painter(), r, master_meter, 32, true);
-                                resp.help("MASTER PEAK", "Peak level of the master output.");
+                                // Two bars, left and right channel.
+                                let half = Vec2::new((r.width() - 2.0) / 2.0, r.height());
+                                eg_segment_meter(ui.painter(), Rect::from_min_size(r.min, half),
+                                    master_meters.0, 32, true);
+                                eg_segment_meter(ui.painter(), Rect::from_min_size(
+                                    r.min + Vec2::new(half.x + 2.0, 0.0), half), master_meters.1, 32, true);
+                                resp.help("MASTER PEAK", "Peak level of the master output, left and right.");
                                 ui.label(egui::RichText::new(if peak > 0.0 {
                                     format!("{:.1} dB", 20.0 * peak.log10())
                                 } else { "-INF".to_string() })
@@ -443,10 +474,15 @@ impl Studio {
                         });
                 });
             });
-        if let Some(id) = select { self.selected_track = Some(id); }
+        if let Some(id) = select {
+            self.selected_track = Some(id);
+            self.edit_focus = EditFocus::Channel;
+        }
+        if let Some(id) = open_channel { self.open_channel(id); }
         if changed { self.volume_changed(self.selected_track.unwrap_or(0)); }
         if let Some(action) = action { self.apply_track_action(action); }
         if let Some((id, item)) = strip_drop { self.apply_library_drop(Some(id), item); }
+        if let Some((id, choice)) = input_pick { self.apply_track_input(id, choice); }
     }
 
 }

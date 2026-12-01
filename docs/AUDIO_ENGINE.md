@@ -28,13 +28,72 @@ UI / control thread
 ## Implemented foundations
 
 - Lock-free `rtrb` single producer/single consumer command queue capacity **1,024**.
-- Fixed pending staging capacity **1,024** commands, **64** simultaneous linear gain ramps.
+- Fixed pending staging capacity **1,024** commands (UI actions, live MIDI and Session events; Arrangement events use the sequencer instead), **64** simultaneous linear gain ramps. Overflow of either queue shows as DROPPED in the status bar.
 - Node routing graph with up to **64** nodes and declared latency delay buffers; calculated PDC does **not** prove correct external plugin latency handling.
 - Simple built-in 16-voice sine synth; not a production sample/synthesis engine.
 - PCM output through CPAL 0.18.2; enumerates native **ALSA**, **PulseAudio**, **JACK** hosts where present.
-- Driver validates 44.1, 48 and 96 kHz requests; configured frame requests 64..2048, JACK buffer governed by server.
+- Driver validates 44.1, 48 and 96 kHz requests; buffer sizes 32..2048 frames, chosen in Audio / MIDI devices (32, 64, 128, 256, 512, 1024, 2048; saved in `~/.config/rustie/audio-buffer-frames`). JACK and PipeWire-JACK buffers are governed by the server. Changing the size restarts only the stream.
 - Atomic callback count, rendered/project frames, command overflows, generated peak, block peak, *predicted callback-to-output delay*.
 - Linux real-time scheduling negotiation outside the callback, using existing scheduling permissions/RTKit fallback.
+
+## Multi-core rendering (maturity 1, fourth stage)
+
+Blocks render level by level. A node's level is one more than the deepest node it reads (audio routes and sidechain keys), so the nodes of a level are independent: typically every track is level 0, groups and returns level 1, and the master last. Block rendering pulls inputs (each node sums its incoming routes and keys from earlier nodes' output blocks), so two nodes of one level never write the same memory. Each route's delay line belongs to its destination.
+
+`parallel::RenderPool` runs worker threads at real-time priority (`SCHED_FIFO` or RTKit). For a level with at least two nodes, the audio thread publishes it with one atomic store and an unpark, renders nodes itself alongside the workers (each node is claimed by a compare-exchange on a generation-tagged counter), and spins until the level is done. Workers spin for 60 µs after a level so the next level of the same block finds them awake, then park. Nothing on the audio thread allocates or locks (`rt_no_alloc.rs`). Results are bit-identical to single-core rendering (`tests/parallel_render.rs`).
+
+Workers: one fewer than the CPU cores, at most 7, none on dual-cores. `RUSTIE_RENDER_THREADS=N` overrides it (0 = single-core). If any worker cannot get real-time priority, the pool is not used, because a preempted worker would stall the audio thread. `DriverInfo::render_workers` reports the count.
+
+## Block rendering (maturity 1, third stage)
+
+`RenderEngine::process_interleaved` renders in blocks of up to `MAX_BLOCK` (128) frames. A block ends just before the next queued command and at the Arrangement loop end, so every command still lands on its exact frame. Inside a block, `AudioGraph::render_block` runs node by node: each node renders all its frames before the next node starts, which keeps that node's DSP state in cache. The output is bit-identical to rendering frame by frame (`block_rendering_is_bit_identical_to_frame_rendering`). While a gain or pan ramp or a live-swap crossfade runs, the engine falls back to one frame at a time.
+
+The DSP inside each node is still per-sample. The point of this stage is the structure: each node's block is a unit of work that a later stage can hand to worker threads.
+
+## Tracks as nodes (maturity 1, second stage)
+
+In the Arrangement, each audio track compiles to one engine node whose source is a `Source::ClipLane`: the track's clips sorted by start, with a running maximum of clip ends so finished clips are skipped in amortised constant time and overlapping clips are summed. The track's effects run once per track instead of once per clip, so a clip no longer costs a node or an effect chain. MIDI tracks were already one node per track. Session clips keep one node each (48 at most), because each owns a launch voice.
+
+Limits: 128 tracks and 4,096 Arrangement clips per project (`daw_core::session::MAX_TRACKS`, `MAX_ARRANGEMENT_CLIPS`), and 512 graph nodes (`MAX_NODES`, equal to `NodePeaks::CAPACITY`).
+
+## Live edits (maturity 1, first stage)
+
+While the Arrangement plays, an edit no longer stops the transport. The UI compiles a new graph and sends it with `Controller::replace_graph_live(graph, revision)`. The callback adopts it without stopping, crossfades from the old graph over `LIVE_SWAP_FADE_FRAMES` (256 frames, about 5 ms), keeps play state, position, loop and queued commands (same epoch, node ids keep their meaning), drops queued arrangement events, and rebases the arrangement clock at the swap frame (`EngineTelemetry::live_swap_frame`, revision published as the arrangement seek revision). The new graph carries its own arrangement sequencer (below), which chases held notes and automation at that frame. The old graph returns through the `retired` ring after the fade. No allocation on the audio thread (`rt_no_alloc.rs`).
+
+Not yet incremental: all nodes are rebuilt, so instrument voices and effect tails restart at the swap, and live plug-in workers are respawned. Session playback, recording, and backend changes keep the full restart (`Studio::restart_stream`).
+
+## Arrangement sequencer (maturity 2)
+
+Arrangement notes, controller lanes and automation play from inside the engine. The UI compiles an `ArrangementSchedule` (every event at its project frame, plus the automation curves and setup commands) and wraps it in an `ArrangementSequencer` (`crates/daw-engine/src/sequencer.rs`), which travels inside the `AudioGraph` it plays (`AudioGraph::set_sequencer`). The callback dispatches each event at its exact frame: before every block it dispatches what is due, and it cuts the block at the next event. There is no lookahead window, the UI thread's frame rate no longer affects timing, and arrangement events never pass through the 1,024-slot pending store.
+
+Chase (seek, play from stop, loop wrap, graph adoption) restores controller and note state from the nearest checkpoint (one every 1,024 events, built on the control thread) and replays at most 1,024 events, then sends setup commands, each moved controller's value, each automation curve's value plus a ramp to its next point, and NoteOn for held notes. At a loop wrap the sequencer first releases the notes it started. Everything on the audio thread is allocation-free (`rt_no_alloc.rs`).
+
+An edit that changes only the schedule (automation, groove) sends a new sequencer with `Controller::replace_sequencer` instead of a new graph. The callback hands over note by note (`ArrangementSequencer::take_over`): notes held in both keep sounding, others are released or struck. Sequencers carry a revision, and the engine never trades one for an older one, so a live graph swap compiled before an automation edit cannot bring back the old schedule. Old sequencers come back to the control thread through their own retire ring.
+
+## Offline export (maturity 2, second stage)
+
+`daw_engine::render_offline` (`crates/daw-engine/src/offline.rs`) renders a graph through a fresh `RenderEngine` with the same block path as playback: its sequencer, automation ramps, controller lanes, loop seam and the output clamp. It plays from frame 0, applies setup commands first (export mutes the metronome), and hands the caller interleaved chunks of at most `OFFLINE_BLOCK` (1,024) frames, so `render_mix_to_wav` streams to the WAV writer and memory stays bounded. Worker threads come from `RenderPool::start_offline`: normal priority, never real-time, so an export cannot starve live playback. The output is bit-identical to a playback capture whatever the buffer sizes (test `export_is_sample_identical_to_playback_and_carries_automation`). `examples/export_bench.rs` times a 5-minute 40-track song.
+
+## Loop seam (maturity 2, second stage)
+
+With an arrangement loop set, every clip lane gets a `LoopSeam` (`graph.rs`): over the last `frames` before the loop end it crossfades linearly from the clip's own audio into the audio that leads up to the loop start, so at the wrap the output already matches what follows. The default is `LOOP_SEAM_MS` (5 ms); `EngineCommand::SetLoopCrossfade { frames }` changes it and 0 restores the hard cut. Lanes outside the window are unchanged. Instruments and effect tails are not crossfaded.
+
+## Sidechain latency compensation (maturity 2, second stage)
+
+A node's input latency is the latest arrival among its audio inputs and its key routes. Audio inputs that arrive earlier go through the existing edge delays; when a key is the latest, the node's own source is delayed too (`source_delays`). Each key route has its own delay line (`key_delays`, parallel to `key_incoming`) padded to the destination's input latency, so a key behind a 512-sample plug-in ducks on the same frame of the mix as with no latency, and a fast key waits for a slow destination. Both the per-frame and block paths use the same lines.
+
+## Live MIDI timestamps (maturity 2, third stage)
+
+The MIDI input thread stamps every message with `live_clock_ns` (monotonic), routes it to the selected MIDI track (`LiveMidiRouter` in `studio_midi_input.rs`: NoteOff to the node holding the note, sustain-off to the node that got sustain-on) and pushes it through `Controller::live_midi_sender` into a 1,024-slot ring, bypassing the UI. Each callback updates a smoothed clock (`LiveClock`, `live_midi.rs`: weight 1/128 per callback, reset when more than two buffers off) and places each event at its stamp plus one buffer, through the pending store, so it plays on its exact frame. The clock is published to the UI under a sequence lock (`EngineTelemetry::live_clock`); recordings store `project_frame_at(stamp)`. A full ring counts as a queue overflow (DROPPED). The on-screen keyboard still uses `immediate`.
+
+## Stream health (maturity 4)
+
+- **Xruns.** `EngineTelemetry::health` (`daw-engine/src/health.rs`) counts cpal `Xrun` stream errors and callbacks that arrive more than 1.5 buffers + 2 ms after the previous one (one count per missed buffer). The status bar shows `XRUN n` (click to reset); the UI logs each new batch to stderr with the time, buffer size and rate.
+- **Panic guard.** The callback body runs inside `catch_unwind`. After a panic the stream outputs silence, the flag is set, and the status bar shows RESTART AUDIO. The two known non-test panics on the audio path (`SoundFontInstrument` retirement push, live MIDI kind decode) were removed. The panic payload is leaked rather than freed on the audio thread; the default panic hook still formats its message on that thread.
+- **Device loss.** cpal `DeviceNotAvailable`, `HostUnavailable` and `StreamInvalidated` errors mark the device as lost. The UI stops playback at once (no 2 s stall), keeps any take recorded so far, and probes the device list every 2 s off the UI thread; when the device returns, the message clears (and the MIDI monitor stream reopens). Input loss during a take was already handled by the capture clock.
+- **Sample rate.** Play no longer runs `pactl`. A background probe reads the server rate every 2 s while stopped (PulseAudio backend), and the loading screen's reading seeds it. The stall watchdog still asks directly.
+- **Resampling.** Imported files whose rate differs from the session are converted with rubato's FFT resampler (THD+N of a 1 kHz sine 44.1 → 48 kHz: −134.7 dB; the old linear interpolation measured −62.4 dB). Decoded media at the previous rate is kept, so switching 44.1 ↔ 48 kHz and back does not decode again.
+- **Allocation guard.** `tests/rt_no_alloc.rs` runs in debug and release (`assert_no_alloc` without `disable_release`); CI runs `cargo test -p daw-engine --release --test rt_no_alloc`. `cargo run -p daw-ui --features rt-guard` installs the guard in the app and prints a warning when the callback allocates.
 
 ## Non-RT / unsafe operations
 

@@ -60,29 +60,10 @@ fn scan_sample_files(roots: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>) {
     (found, midi)
 }
 
-/// Bundle discovery in the standard CLAP/VST3/LV2/VST folders and CLAP_PATH.
-fn scan_plugin_bundles() -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    for (format_dir, extension) in [("clap", "clap"), ("vst3", "vst3"), ("lv2", "lv2"), ("vst", "so")] {
-        let roots = [home.join(format!(".{format_dir}")), Path::new("/usr/lib").join(format_dir),
-            Path::new("/usr/local/lib").join(format_dir)];
-        for root in roots { discover_plugin_bundles(&root, extension, &mut found); }
-    }
-    if let Some(paths) = std::env::var_os("CLAP_PATH") {
-        for root in std::env::split_paths(&paths).filter(|p| !p.as_os_str().is_empty()) {
-            discover_plugin_bundles(&root, "clap", &mut found);
-        }
-    }
-    found.sort();
-    found.dedup();
-    found
-}
-
 impl Studio {
     fn refresh_library(&mut self) {
         (self.sample_paths, self.midi_paths) = scan_sample_files(&self.sample_roots);
-        self.plugin_paths = scan_plugin_bundles();
+        self.plugin_paths = scan_plugin_roots(&plugin_scan_roots(&self.settings.plugin_folders));
         self.browser_ready = true;
     }
 
@@ -101,7 +82,7 @@ impl Studio {
         let mut import_midi: Option<PathBuf> = None;
         let query = self.search.trim().to_lowercase();
 
-        egui::SidePanel::left("studio_browser")
+        egui::SidePanel::right("studio_browser")
             .frame(egui::Frame::default()
                 .fill(EG_VOID)
                 .stroke(Stroke::new(1.0_f32, EG_LINE))
@@ -120,11 +101,13 @@ impl Studio {
                         if ui.small_button("↻").help("RESCAN", "Look again for new samples and plug-ins.").clicked() {
                             refresh = true;
                         }
-                        if ui.small_button("›").help("WIDER", "Make the Library wider.").clicked() {
-                            self.browser_width = (self.browser_width + 24.0).min(350.0);
-                        }
-                        if ui.small_button("‹").help("NARROWER", "Make the Library narrower.").clicked() {
+                        // The Library sits on the right: ‹ grows it into
+                        // the arrangement, › shrinks it toward the edge.
+                        if ui.small_button("›").help("NARROWER", "Make the Library narrower.").clicked() {
                             self.browser_width = (self.browser_width - 24.0).max(220.0);
+                        }
+                        if ui.small_button("‹").help("WIDER", "Make the Library wider.").clicked() {
+                            self.browser_width = (self.browser_width + 24.0).min(350.0);
                         }
                     });
                 });
@@ -273,9 +256,9 @@ impl Studio {
                             for path in matches.by_ref().take(200) {
                                 let label = path.file_stem().unwrap_or_default().to_string_lossy();
                                 let (format, hint, usable) = match path.extension().and_then(|e| e.to_str()) {
-                                    Some("clap") => ("CLAP", "Inspect classes for a live insert or offline render", true),
-                                    Some("vst3") => ("VST3", "Inspect the VST3 bundle for a live insert or offline render", true),
-                                    Some("so") => ("VST2", "Render a selected audio or MIDI clip to WAV", true),
+                                    Some("clap") => ("CLAP", "Click to insert it on the selected track", true),
+                                    Some("vst3") => ("VST3", "Click to insert it on the selected track", true),
+                                    Some("so") => ("VST2", "Click to render the selected clip through it", true),
                                     _ => ("LV2", "Bundle discovered. This format cannot be loaded by this host.", false),
                                 };
                                 let row = eg_list_row(ui, EgGlyph::Square, &label, format, false, usable)
@@ -393,9 +376,7 @@ impl Studio {
         if let Some(path) = open_in_sampler { self.open_in_sampler(path); }
         if let Some(path) = import_midi { self.import_midi_file(&path, None); }
         if let Some(path) = select_plugin {
-            self.select_plugin_bundle(path);
-            self.detail = Detail::Fx;
-
+            self.request_plugin_insert(path);
         }
         if let Some(path) = import { self.import_audio(path); }
     }
@@ -438,8 +419,9 @@ mod browser_geometry_tests {
                     ..Default::default()
                 }, |ctx| {
                     studio.studio_browser(ctx);
-                    let boundary = ctx.available_rect().left();
-                    assert!((studio.browser_width - boundary).abs() <= 2.0, "sidebar edge {boundary}");
+                    // Maturity 6: the Library is on the right side.
+                    let boundary = ctx.available_rect().right();
+                    assert!((width - studio.browser_width - boundary).abs() <= 2.0, "sidebar edge {boundary}");
                     assert_eq!(*first.get_or_insert(boundary), boundary);
                 });
             }

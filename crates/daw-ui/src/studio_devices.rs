@@ -46,7 +46,7 @@ impl Studio {
             track.effects.push(BuiltinEffect::new(kind));
             self.dirty = true;
             self.fx_rebuild_pending = true;
-            self.detail = Detail::Fx;
+            self.detail = Detail::Channel;
         } else if self.selected_track.is_none() {
             self.status = "Select a track first, or drag the effect onto one".into();
         } else if self.recorder.is_none() && self.midi_take.is_none() {
@@ -84,6 +84,14 @@ impl Studio {
     }
 
     fn draw_hardware_controls(&mut self, ui: &mut egui::Ui) {
+        self.audio_output_controls(ui);
+        ui.add_space(8.0);
+        self.draw_hardware_inputs(ui);
+    }
+
+    /// Recording input of the armed or selected Audio track and the MIDI
+    /// input device. Also shown in Settings > DEVICES.
+    fn draw_hardware_inputs(&mut self, ui: &mut egui::Ui) {
         let recording_active = self.recorder.is_some();
         ui.label(
             egui::RichText::new("AUDIO RECORDING")
@@ -267,14 +275,7 @@ impl Studio {
             ui.weak("Select an Audio track to choose its input. Arm it with ● in its header, then press REC.");
         }
 
-        let monitor = ui.add_enabled(
-            !recording_active,
-            egui::Checkbox::new(
-                &mut self.input_monitor_enabled,
-                "Monitor input during recording",
-            ),
-        );
-        monitor.help("MONITOR", "Hear the input through the mixer while recording.");
+        ui.weak("Arming a track (●) is all it takes to hear its input through the channel.");
         if let Some(recording) = self.recorder.as_ref() {
             ui.colored_label(
                 RECORDING_RED,
@@ -329,37 +330,11 @@ impl Studio {
         };
         let count = track.effects.len();
         if track.kind == TrackKind::Midi
-            && track
-                .live_clap
-                .as_ref()
-                .is_some_and(|insert| insert.enabled)
+            && track.live_clap().is_some_and(|insert| insert.enabled)
         {
             ui.weak(
                 "These effects precede the live instrument. Use a group for effects on its output.",
             );
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                egui::RichText::new("ADD DEVICE")
-                    .size(10.0)
-                    .color(STUDIO_DIM),
-            );
-            for kind in BUILTIN_EFFECTS {
-                if ui
-                    .add_enabled(self.can_add_effect(), egui::Button::new(kind.label()))
-                    .help("ADD DEVICE", effect_description(kind))
-                    .on_disabled_hover_text(
-                        "Select a track with fewer than eight inserts and finish any active take.",
-                    )
-                    .clicked()
-                {
-                    self.add_builtin_effect(kind);
-                }
-            }
-        });
-        ui.separator();
-        if count == 0 {
-            ui.weak("No built-in effects on this track.");
         }
         let mut changed = false;
         let mut operation: Option<(usize, &'static str)> = None;

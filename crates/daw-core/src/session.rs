@@ -6,6 +6,12 @@ use serde::{Deserialize, Serialize};
 use crate::{ClipKind, Project, TrackKind};
 
 pub const MAX_SESSION_CLIPS: usize = 48;
+/// Tracks per project. Each Arrangement track is one engine node (plus one
+/// for a live plug-in), well inside the engine's 512-node graph.
+pub const MAX_TRACKS: usize = 128;
+/// Arrangement clips per project. Clips share their track's engine node, so
+/// this bounds memory and editing cost, not the audio graph.
+pub const MAX_ARRANGEMENT_CLIPS: usize = 4096;
 pub const MAX_SCENES: usize = 48;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -51,7 +57,7 @@ impl Project {
             }
         }
         let count: usize = self.tracks.iter().map(|t| t.clips.len()).sum();
-        if count > 48 || self.tracks.len() > 48 {
+        if count > MAX_ARRANGEMENT_CLIPS || self.tracks.len() > MAX_TRACKS {
             return Err("project exceeds track or arrangement clip limit");
         }
         if self.session.is_none() {

@@ -1,9 +1,11 @@
 //! Fails immediately if render code allocates *or frees* inside the guarded RT section.
 //! Tests the engine callback body, not the implementation inside ALSA/JACK/CPAL.
+//! Runs in debug and release builds (`assert_no_alloc` is used without its
+//! `disable_release` default, so release builds abort on allocation too).
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use daw_engine::{
     DrumRackInstrument, DrumRackParams, DrumRackShared, EngineCommand, GraphBuilder, Instrument,
-    Lnf1Instrument, Lnf1ParamId, Lnf1ParamStore, Lnf1Params, NodeSpec, SamplerInstrument,
+    LaneClip, Lnf1Instrument, Lnf1ParamId, Lnf1ParamStore, Lnf1Params, NodeSpec, SamplerInstrument,
     SamplerParams, SamplerShared, ScheduledCommand, Source, StereoFrame, create_engine,
 };
 
@@ -102,6 +104,76 @@ fn loaded_buffers_are_read_without_allocation() {
 }
 
 #[test]
+fn clip_lane_renders_seeks_and_loops_without_allocation() {
+    let frames: std::sync::Arc<[StereoFrame]> = vec![
+        StereoFrame {
+            left: 0.25,
+            right: -0.25
+        };
+        512
+    ]
+    .into();
+    let clips = (0..400_u64)
+        .map(|i| LaneClip {
+            frames: std::sync::Arc::clone(&frames),
+            start_frame: i * 64,
+            end_frame: i * 64 + 96,
+            source_offset_frames: 0,
+            gain: 1.0,
+            fade_in_frames: 8,
+            fade_out_frames: 8,
+        })
+        .collect();
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(NodeSpec::audio(1, Source::clip_lane(clips)))
+        .add_node(NodeSpec::master(2))
+        .route(1, 2, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller.immediate(EngineCommand::Play).unwrap();
+    controller
+        .schedule(ScheduledCommand {
+            at_engine_frame: 1_000,
+            command: EngineCommand::Seek { project_frame: 64 },
+        })
+        .unwrap();
+    let mut output = [0.0_f32; 512];
+    assert_no_alloc(|| {
+        for _ in 0..8 {
+            engine.process_interleaved(&mut output, 2);
+        }
+    });
+    assert!(output.iter().any(|sample| *sample != 0.0));
+}
+
+#[test]
+fn multi_core_block_rendering_is_allocation_free_on_the_audio_thread() {
+    let mut builder = GraphBuilder::new(48_000);
+    for id in 1..=12_u32 {
+        builder
+            .add_node(NodeSpec::audio(
+                id,
+                Source::Tone {
+                    frequency_hz: 100.0 * id as f32,
+                    phase: 0.0,
+                },
+            ))
+            .route(id, 99, 0.1);
+    }
+    builder.add_node(NodeSpec::master(99));
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    engine.set_render_pool(daw_engine::parallel::RenderPool::start(2, false));
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut output = [0.0_f32; 512];
+    assert_no_alloc(|| {
+        for _ in 0..16 {
+            engine.process_interleaved(&mut output, 2);
+        }
+    });
+    assert!(output.iter().any(|sample| *sample != 0.0));
+}
+
+#[test]
 fn live_input_monitor_and_metronome_render_without_allocations() {
     use daw_engine::monitor::RecordingMonitor;
     use std::sync::Arc;
@@ -145,6 +217,100 @@ fn live_input_monitor_and_metronome_render_without_allocations() {
         }
     });
     assert!(peak > 0.001);
+}
+
+#[test]
+fn two_armed_monitors_render_while_stopped_and_arm_ramps_without_allocations() {
+    use daw_engine::monitor::RecordingMonitor;
+    use std::sync::Arc;
+
+    // Two armed audio tracks, each with its own input ring, heard with the
+    // transport stopped (monitoring on). Arm/disarm is a gain ramp only.
+    let first = Arc::new(RecordingMonitor::new());
+    let second = Arc::new(RecordingMonitor::new());
+    let mut builder = GraphBuilder::new(48_000);
+    for (id, monitor) in [(1, &first), (2, &second)] {
+        let mut node = NodeSpec::audio(
+            id,
+            Source::LiveInput {
+                monitor: Arc::clone(monitor),
+                cursor: 0,
+            },
+        );
+        node.gain = 0.0; // disarmed until the ramp below
+        builder.add_node(node);
+    }
+    builder.add_node(NodeSpec::master(3));
+    builder.route(1, 3, 1.0).route(2, 3, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller
+        .immediate(EngineCommand::SetMonitoring(true))
+        .unwrap();
+    for node in [1, 2] {
+        controller
+            .immediate(EngineCommand::RampGain {
+                node,
+                target_gain: 1.0,
+                duration_frames: 128,
+            })
+            .unwrap();
+    }
+    let mut output = [0.0_f32; 256];
+    let mut peak = 0.0_f32;
+    assert_no_alloc(|| {
+        for _ in 0..64 {
+            for _ in 0..128 {
+                first.write(StereoFrame {
+                    left: 0.2,
+                    right: 0.2,
+                });
+                second.write(StereoFrame {
+                    left: 0.1,
+                    right: 0.1,
+                });
+            }
+            engine.process_interleaved(&mut output, 2);
+            for sample in &output {
+                peak = peak.max(sample.abs());
+            }
+        }
+    });
+    assert!(
+        peak > 0.25,
+        "both inputs reach master while stopped: {peak}"
+    );
+    controller
+        .immediate(EngineCommand::RampGain {
+            node: 1,
+            target_gain: 0.0,
+            duration_frames: 128,
+        })
+        .unwrap();
+    controller
+        .immediate(EngineCommand::RampGain {
+            node: 2,
+            target_gain: 0.0,
+            duration_frames: 128,
+        })
+        .unwrap();
+    let mut tail = 0.0_f32;
+    assert_no_alloc(|| {
+        for block in 0..16 {
+            for _ in 0..128 {
+                first.write(StereoFrame {
+                    left: 0.2,
+                    right: 0.2,
+                });
+            }
+            engine.process_interleaved(&mut output, 2);
+            if block > 2 {
+                for sample in &output {
+                    tail = tail.max(sample.abs());
+                }
+            }
+        }
+    });
+    assert!(tail < 1e-6, "disarmed monitors are silent: {tail}");
 }
 
 #[test]
@@ -776,6 +942,7 @@ fn swung_session_midi_loops_without_allocating() {
         &clip,
         Some(0),
         plan.as_ref(),
+        None,
         &map,
     ));
     let mut builder = GraphBuilder::new(rate);
@@ -927,4 +1094,250 @@ fn multisampler_notes_pedal_and_release_triggers_are_allocation_free() {
         inst.all_notes_off();
         inst.reset();
     });
+}
+
+#[test]
+fn live_graph_swap_adoption_crossfade_and_retirement_do_not_allocate() {
+    let tone = |gain: f32| {
+        let mut builder = GraphBuilder::new(48_000);
+        let mut node = NodeSpec::audio(
+            1,
+            Source::Tone {
+                frequency_hz: 330.0,
+                phase: 0.0,
+            },
+        );
+        node.gain = gain;
+        builder.add_node(node).add_node(NodeSpec::master(2));
+        builder.route(1, 2, 1.0);
+        builder.build().unwrap()
+    };
+    let (mut controller, mut engine) = create_engine(tone(0.5));
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut output = [0.0_f32; 256];
+    engine.process_interleaved(&mut output, 2);
+    assert!(controller.replace_graph_live(tone(0.3), 1).is_ok());
+    assert_no_alloc(|| {
+        // Adoption, a full crossfade and the retirement push.
+        for _ in 0..8 {
+            engine.process_interleaved(&mut output, 2);
+        }
+    });
+    assert_eq!(controller.collect_retired(), 1);
+}
+
+#[test]
+fn guarded_callbacks_xrun_accounting_and_the_silent_panic_path_do_not_allocate() {
+    use daw_engine::{StreamHealth, XrunDetector};
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(NodeSpec::audio(
+            1,
+            Source::Tone {
+                frequency_hz: 440.0,
+                phase: 0.0,
+            },
+        ))
+        .add_node(NodeSpec::master(2));
+    builder.route(1, 2, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller.immediate(EngineCommand::Play).unwrap();
+    let health = StreamHealth::default();
+    let mut detector = XrunDetector::default();
+    let mut output = [0.0_f32; 256];
+    assert_no_alloc(|| {
+        let mut now = 0_u64;
+        for step in 0..200_u64 {
+            now += if step % 50 == 49 {
+                20_000_000
+            } else {
+                2_666_666
+            };
+            let missed = detector.on_callback(now, 128, 48_000);
+            if missed > 0 {
+                health
+                    .xruns
+                    .fetch_add(missed, std::sync::atomic::Ordering::Relaxed);
+            }
+            health.record_stream_error(false);
+            health.guarded_process(&mut engine, &mut output, 2);
+        }
+        // After a panic the guard only writes silence.
+        health
+            .panicked
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        health.guarded_process(&mut engine, &mut output, 2);
+    });
+    assert!(output.iter().all(|sample| *sample == 0.0));
+    assert!(health.xruns.load(std::sync::atomic::Ordering::Relaxed) > 200);
+}
+
+#[test]
+fn arrangement_sequencer_dispatch_chase_wrap_and_replacement_do_not_allocate() {
+    use daw_engine::{ArrangementSchedule, ArrangementSequencer, AutomationCurve, AutomationParam};
+    let build = |revision: u64, offset: u64| {
+        // Over three checkpoints of notes and controller moves, plus a gain
+        // curve, so chase replays from a checkpoint and ramps.
+        let mut events = Vec::new();
+        for i in 0..1_600_u64 {
+            let at = offset + i * 300;
+            let note = 48 + (i % 24) as u8;
+            events.push((
+                at,
+                EngineCommand::NoteOn {
+                    node: 2,
+                    note,
+                    velocity: 90,
+                },
+            ));
+            events.push((at + 900, EngineCommand::NoteOff { node: 2, note }));
+            events.push((
+                at + 10,
+                EngineCommand::ControlChange {
+                    node: 2,
+                    channel: 0,
+                    controller: 1,
+                    value: (i % 128) as u8,
+                },
+            ));
+        }
+        let curve = AutomationCurve {
+            node: 2,
+            param: AutomationParam::Gain,
+            points: vec![(0, 1.0), (240_000, 0.2), (480_000, 0.8)],
+        };
+        ArrangementSequencer::new(&ArrangementSchedule::new(events, vec![curve]))
+            .with_revision(revision)
+    };
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(NodeSpec::midi(2))
+        .add_node(NodeSpec::master(9));
+    builder.route(2, 9, 1.0);
+    let mut graph = builder.build().unwrap();
+    graph.set_sequencer(build(1, 0));
+    let (mut controller, mut engine) = create_engine(graph);
+    controller
+        .immediate(EngineCommand::SetArrangementLoop {
+            start: 100_000,
+            end: 104_000,
+            enabled: true,
+        })
+        .unwrap();
+    controller.seek_arrangement(0, 1).unwrap();
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut output = [0.0_f32; 512];
+    assert_no_alloc(|| {
+        for _ in 0..40 {
+            engine.process_interleaved(&mut output, 2);
+        }
+    });
+    // Chase from a late checkpoint, then several loop wraps.
+    controller.seek_arrangement(99_000, 2).unwrap();
+    assert_no_alloc(|| {
+        for _ in 0..80 {
+            engine.process_interleaved(&mut output, 2);
+        }
+    });
+    // A sequencer-only replacement: release, chase and retirement.
+    assert!(controller.replace_sequencer(build(2, 37)).is_ok());
+    assert_no_alloc(|| {
+        for _ in 0..20 {
+            engine.process_interleaved(&mut output, 2);
+        }
+    });
+    controller.collect_retired();
+}
+
+#[test]
+fn loop_wrap_crossfade_on_clip_lanes_does_not_allocate() {
+    let wave: std::sync::Arc<[StereoFrame]> = (0..8_000)
+        .map(|i| StereoFrame {
+            left: (i as f32 * 0.01).sin(),
+            right: (i as f32 * 0.013).sin(),
+        })
+        .collect();
+    let clips = (0..4)
+        .map(|i| LaneClip {
+            frames: wave.clone(),
+            start_frame: i * 2_000,
+            end_frame: i * 2_000 + 3_000,
+            source_offset_frames: 0,
+            gain: 0.5,
+            fade_in_frames: 32,
+            fade_out_frames: 32,
+        })
+        .collect();
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(NodeSpec::audio(1, Source::clip_lane(clips)))
+        .add_node(NodeSpec::master(9));
+    builder.route(1, 9, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller
+        .immediate(EngineCommand::SetArrangementLoop {
+            start: 1_500,
+            end: 6_100,
+            enabled: true,
+        })
+        .unwrap();
+    controller.seek_arrangement(1_000, 1).unwrap();
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut output = [0.0_f32; 512];
+    assert_no_alloc(|| {
+        for _ in 0..200 {
+            engine.process_interleaved(&mut output, 2);
+        }
+    });
+    controller
+        .immediate(EngineCommand::SetLoopCrossfade { frames: 960 })
+        .unwrap();
+    assert_no_alloc(|| {
+        for _ in 0..200 {
+            engine.process_interleaved(&mut output, 2);
+        }
+    });
+}
+
+#[test]
+fn timestamped_live_midi_and_the_live_clock_do_not_allocate() {
+    use daw_engine::{TimedLiveMidi, live_plugin::LiveMidiMessage};
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(NodeSpec::midi(2))
+        .add_node(NodeSpec::master(9))
+        .route(2, 9, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller
+        .immediate(EngineCommand::SetMonitoring(true))
+        .unwrap();
+    let sender = controller.live_midi_sender();
+    let telemetry = std::sync::Arc::clone(controller.telemetry());
+    let mut output = [0.0_f32; 512];
+    let period_ns = 256 * 1_000_000_000 / 48_000;
+    for k in 0..200_u64 {
+        // The MIDI thread's pushes happen outside the callback.
+        for i in 0..4 {
+            let message = if (k + i) % 2 == 0 {
+                LiveMidiMessage::NoteOn(48 + (i as u8) * 3, 100)
+            } else {
+                LiveMidiMessage::NoteOff(48 + (i as u8) * 3)
+            };
+            assert!(sender.send(TimedLiveMidi {
+                time_ns: 1_000_000_000 + k * period_ns + i * period_ns / 5,
+                node: 2,
+                channel: 0,
+                message,
+            }));
+        }
+        let now = 1_000_000_000 + (k + 1) * period_ns + (k % 7) * 50_000;
+        assert_no_alloc(|| engine.process_interleaved_at(&mut output, 2, now));
+    }
+    assert!(telemetry.live_clock().is_some());
+    assert_eq!(
+        telemetry
+            .pending_overflows
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
 }

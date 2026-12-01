@@ -3,9 +3,7 @@ resolver = "2"
 members = [
     "crates/daw-core",
     "crates/daw-engine",
-    "crates/daw-parser",
     "crates/daw-plugin-host",
-    "crates/daw-host-client",
     "crates/daw-ui",
 ]
 

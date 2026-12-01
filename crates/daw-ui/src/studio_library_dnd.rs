@@ -147,10 +147,7 @@ impl Studio {
             LibraryItem::Effect(kind) => {
                 self.add_builtin_effect(kind);
             }
-            LibraryItem::Plugin(path) => {
-                self.select_plugin_bundle(path);
-                self.detail = Detail::Fx;
-            }
+            LibraryItem::Plugin(path) => self.request_plugin_insert(path),
             LibraryItem::Sample(path) => {
                 if target.is_none() {
                     self.selected_track = None;
@@ -222,7 +219,7 @@ mod library_dnd_tests {
         assert_eq!(track.effects.len(), 1);
         assert_eq!(track.effects[0].kind, BuiltinEffectKind::Compressor);
         assert_eq!(studio.selected_track, Some(target));
-        assert_eq!(studio.detail, Detail::Fx, "the FX chain tab shows the new device");
+        assert_eq!(studio.detail, Detail::Channel, "the CHANNEL tab shows the new device");
         assert!(studio.project.tracks[0].effects.is_empty(), "not the previously selected track");
     }
 

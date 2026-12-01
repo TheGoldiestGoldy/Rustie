@@ -53,10 +53,10 @@ impl Studio {
         };
         let target = target.filter(|id| self.project.tracks.iter()
             .any(|t| t.id == *id && t.kind == TrackKind::Midi));
-        let room = MAX_CLIPS.saturating_sub(self.visible_clip_count())
-            .min(48_usize.saturating_sub(self.project.tracks.len()) + usize::from(target.is_some()));
+        let room = self.visible_clip_limit().saturating_sub(self.visible_clip_count())
+            .min(MAX_TRACKS.saturating_sub(self.project.tracks.len()) + usize::from(target.is_some()));
         if room == 0 {
-            self.error = Some(format!("Prototype limit: at most {MAX_CLIPS} clips"));
+            self.error = Some(format!("Limit: at most {} clips and {MAX_TRACKS} tracks", self.visible_clip_limit()));
             return;
         }
         let bar = self.bar_ticks().max(1);

@@ -1,5 +1,9 @@
 mod studio;
 
+#[cfg(feature = "rt-guard")]
+#[global_allocator]
+static RT_GUARD: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
+
 /// This string is embedded at compile time, not inferred from a later source checkout.
 pub(crate) const RUSTY_DISPLAY_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"), "-dev");
 pub(crate) const RUSTY_BUILD_SHA: &str = env!("RUSTY_BUILD_SHA");
@@ -54,7 +58,7 @@ fn check_project_file(path: &std::path::Path) -> Result<(), String> {
     }
     if project.tracks.is_empty()
         || arrangement_clips + session_clips == 0
-        || project.tracks.len() > 48
+        || project.tracks.len() > daw_core::session::MAX_TRACKS
     {
         return Err("Project has no playable clips or exceeds the prototype's limits".into());
     }
