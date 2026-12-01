@@ -260,8 +260,7 @@ pub fn inspect(plugin_path: &Path) -> Result<(), String> {
         .map_err(|e| format!("Load VST3: {e}"))?;
     let info = plugin.info();
     println!(
-        "format=vst3\tpath={}\tname={}\tvendor={}\tversion={}\tcategory={}\tuid={}\taudio_in={}\taudio_out={}\tmidi_in={}\tmidi_out={}\tgui={}\tlatency_samples={}\ttail_samples={}",
-        info.path.display(),
+        "format=vst3\tname={}\tvendor={}\tversion={}\tcategory={}\tuid={}\taudio_in={}\taudio_out={}\tmidi_in={}\tmidi_out={}\tgui={}\tlatency_samples={}\ttail_samples={}",
         info.name,
         info.vendor,
         info.version,
