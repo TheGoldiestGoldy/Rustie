@@ -3,7 +3,7 @@
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use daw_engine::{
     DrumRackInstrument, DrumRackParams, DrumRackShared, EngineCommand, GraphBuilder, Instrument,
-    Lnf1Instrument, Lnf1ParamId, Lnf1ParamStore, Lnf1Params, NodeSpec, SamplerInstrument,
+    LaneClip, Lnf1Instrument, Lnf1ParamId, Lnf1ParamStore, Lnf1Params, NodeSpec, SamplerInstrument,
     SamplerParams, SamplerShared, ScheduledCommand, Source, StereoFrame, create_engine,
 };
 
@@ -99,6 +99,76 @@ fn loaded_buffers_are_read_without_allocation() {
     let mut output = [0.0_f32; 256];
     assert_no_alloc(|| engine.process_interleaved(&mut output, 2));
     assert_eq!(output[0], 0.25);
+}
+
+#[test]
+fn clip_lane_renders_seeks_and_loops_without_allocation() {
+    let frames: std::sync::Arc<[StereoFrame]> = vec![
+        StereoFrame {
+            left: 0.25,
+            right: -0.25
+        };
+        512
+    ]
+    .into();
+    let clips = (0..400_u64)
+        .map(|i| LaneClip {
+            frames: std::sync::Arc::clone(&frames),
+            start_frame: i * 64,
+            end_frame: i * 64 + 96,
+            source_offset_frames: 0,
+            gain: 1.0,
+            fade_in_frames: 8,
+            fade_out_frames: 8,
+        })
+        .collect();
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(NodeSpec::audio(1, Source::clip_lane(clips)))
+        .add_node(NodeSpec::master(2))
+        .route(1, 2, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller.immediate(EngineCommand::Play).unwrap();
+    controller
+        .schedule(ScheduledCommand {
+            at_engine_frame: 1_000,
+            command: EngineCommand::Seek { project_frame: 64 },
+        })
+        .unwrap();
+    let mut output = [0.0_f32; 512];
+    assert_no_alloc(|| {
+        for _ in 0..8 {
+            engine.process_interleaved(&mut output, 2);
+        }
+    });
+    assert!(output.iter().any(|sample| *sample != 0.0));
+}
+
+#[test]
+fn multi_core_block_rendering_is_allocation_free_on_the_audio_thread() {
+    let mut builder = GraphBuilder::new(48_000);
+    for id in 1..=12_u32 {
+        builder
+            .add_node(NodeSpec::audio(
+                id,
+                Source::Tone {
+                    frequency_hz: 100.0 * id as f32,
+                    phase: 0.0,
+                },
+            ))
+            .route(id, 99, 0.1);
+    }
+    builder.add_node(NodeSpec::master(99));
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    engine.set_render_pool(daw_engine::parallel::RenderPool::start(2, false));
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut output = [0.0_f32; 512];
+    assert_no_alloc(|| {
+        for _ in 0..16 {
+            engine.process_interleaved(&mut output, 2);
+        }
+    });
+    assert!(output.iter().any(|sample| *sample != 0.0));
 }
 
 #[test]
@@ -881,4 +951,34 @@ fn controller_lanes_bend_and_mod_render_and_reset_without_allocating() {
     for _ in 0..200 {
         assert_no_alloc(|| engine.process_interleaved(&mut block, 2));
     }
+}
+
+#[test]
+fn live_graph_swap_adoption_crossfade_and_retirement_do_not_allocate() {
+    let tone = |gain: f32| {
+        let mut builder = GraphBuilder::new(48_000);
+        let mut node = NodeSpec::audio(
+            1,
+            Source::Tone {
+                frequency_hz: 330.0,
+                phase: 0.0,
+            },
+        );
+        node.gain = gain;
+        builder.add_node(node).add_node(NodeSpec::master(2));
+        builder.route(1, 2, 1.0);
+        builder.build().unwrap()
+    };
+    let (mut controller, mut engine) = create_engine(tone(0.5));
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut output = [0.0_f32; 256];
+    engine.process_interleaved(&mut output, 2);
+    assert!(controller.replace_graph_live(tone(0.3), 1).is_ok());
+    assert_no_alloc(|| {
+        // Adoption, a full crossfade and the retirement push.
+        for _ in 0..8 {
+            engine.process_interleaved(&mut output, 2);
+        }
+    });
+    assert_eq!(controller.collect_retired(), 1);
 }
