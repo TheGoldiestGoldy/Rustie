@@ -14,3 +14,4 @@
 
 [Release decision](BETA1_RELEASE_DECISION.md) · [Current follow-ups](PROJECT_STATUS.md) · [Verification](VERIFICATION.md)
 - Edits during Arrangement playback swap the engine live, but every node is rebuilt: held notes are re-struck from the edit point, reverb and delay tails restart, and live plug-ins restart (a short dropout on plug-in tracks). Edits during Session playback or recording still restart playback.
+- Projects hold up to 128 tracks and 4,096 Arrangement clips; the Session view still holds 48 clips. Rendering is still one sample at a time on one core, so a heavy effect chain on every one of 128 tracks can overload slower machines.

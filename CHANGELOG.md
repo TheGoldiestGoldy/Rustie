@@ -1,5 +1,10 @@
 # Changelog
 
+## 1 December 2026: Bigger projects (maturity 1, second stage)
+
+- The 48-clip and 48-track limits are gone from the Arrangement: projects now hold up to 4,096 clips and 128 tracks. The Session view keeps its 48-clip limit for now.
+- Each audio track plays all its clips through one engine node, so a track's effects run once rather than once per clip. A reverb or delay tail now carries across clip boundaries instead of each clip having its own.
+
 ## 30 November 2026: Edits no longer stop playback (maturity 1, first stage)
 
 - While the Arrangement plays, adding or moving clips, adding tracks, adding or removing effects, undo and redo no longer stop and restart playback. The sound crossfades to the edited version in about 5 ms and the playhead keeps going.

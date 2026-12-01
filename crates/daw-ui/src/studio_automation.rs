@@ -431,12 +431,7 @@ impl Studio {
     fn automation_nodes(track: &Track) -> Vec<u32> {
         match track.kind {
             TrackKind::Midi => Self::track_midi_node(track.id).ok().into_iter().collect(),
-            TrackKind::Audio => track
-                .clips
-                .iter()
-                .filter(|clip| matches!(clip.kind, ClipKind::Audio(_)))
-                .filter_map(|clip| Self::clip_audio_node(clip.id).ok())
-                .collect(),
+            TrackKind::Audio => Self::track_audio_node(track.id).ok().into_iter().collect(),
             TrackKind::Group => Self::group_node(track.id).ok().into_iter().collect(),
             TrackKind::Return | TrackKind::Master => Vec::new(),
         }

@@ -7,8 +7,9 @@ use crate::live_plugin::LiveMidiMessage;
 use crate::monitor::RecordingMonitor;
 use std::f32::consts::TAU;
 
-// 48 arrangement/session clips plus MIDI monitor nodes, buses and master.
-const MAX_NODES: usize = 128;
+// Tracks (one node each in the Arrangement), session clips, plug-in buses,
+// groups, returns and master. Matches `NodePeaks::CAPACITY`, so every node is metered.
+const MAX_NODES: usize = 512;
 const MAX_VOICES: usize = 16;
 const MAX_DELAY_SAMPLES: usize = 262_144;
 
@@ -94,6 +95,10 @@ pub enum Source {
         fade_in_frames: u64,
         fade_out_frames: u64,
     },
+    /// Every Arrangement clip of one audio track, played by a single node so
+    /// the track's effects run once (not once per clip) and a project's clip
+    /// count no longer adds graph nodes. Build with [`Source::clip_lane`].
+    ClipLane(ClipLane),
     /// Session-mode playback with zero allocation in the audio callback.
     /// Short samples are silent for the remainder of a quantized loop.
     LoopedSamples {
@@ -121,6 +126,127 @@ pub enum Source {
     SoundFont {
         instrument: Box<dyn Instrument>,
     },
+}
+
+/// One clip of a [`ClipLane`]: the same fields as `Source::TrimmedSamples`.
+#[derive(Debug, Clone)]
+pub struct LaneClip {
+    pub frames: std::sync::Arc<[StereoFrame]>,
+    pub start_frame: u64,
+    pub end_frame: u64,
+    pub source_offset_frames: u64,
+    pub gain: f32,
+    pub fade_in_frames: u64,
+    pub fade_out_frames: u64,
+}
+
+impl LaneClip {
+    fn sample(&self, position: u64) -> StereoFrame {
+        trimmed_sample(
+            &self.frames,
+            position,
+            self.start_frame,
+            self.end_frame,
+            self.source_offset_frames,
+            self.gain,
+            self.fade_in_frames,
+            self.fade_out_frames,
+        )
+    }
+}
+
+/// Clips sorted by start, with a running maximum of their ends so the render
+/// thread skips finished clips in amortised constant time. Overlapping clips
+/// are summed, as separate clip nodes were.
+#[derive(Debug)]
+pub struct ClipLane {
+    clips: Box<[LaneClip]>,
+    /// `max_end[i]` = latest end among `clips[..=i]`.
+    max_end: Box<[u64]>,
+    /// First clip that may still sound at the last rendered position.
+    cursor: usize,
+    last_position: u64,
+}
+
+impl ClipLane {
+    fn new(mut clips: Vec<LaneClip>) -> Self {
+        clips.sort_by_key(|clip| clip.start_frame);
+        let mut latest = 0;
+        let max_end = clips
+            .iter()
+            .map(|clip| {
+                latest = latest.max(clip.end_frame);
+                latest
+            })
+            .collect();
+        Self {
+            clips: clips.into(),
+            max_end,
+            cursor: 0,
+            last_position: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.clips.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.clips.is_empty()
+    }
+
+    fn sample(&mut self, position: u64) -> StereoFrame {
+        if position < self.last_position {
+            self.cursor = 0; // Seek or loop back: rescan once.
+        }
+        self.last_position = position;
+        while self.cursor < self.clips.len() && self.max_end[self.cursor] <= position {
+            self.cursor += 1;
+        }
+        let mut out = StereoFrame::ZERO;
+        for clip in &self.clips[self.cursor..] {
+            if clip.start_frame > position {
+                break;
+            }
+            if position < clip.end_frame {
+                out.add(clip.sample(position));
+            }
+        }
+        out
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn trimmed_sample(
+    frames: &[StereoFrame],
+    position: u64,
+    start_frame: u64,
+    end_frame: u64,
+    source_offset_frames: u64,
+    gain: f32,
+    fade_in_frames: u64,
+    fade_out_frames: u64,
+) -> StereoFrame {
+    if position >= end_frame {
+        return StereoFrame::ZERO;
+    }
+    let Some(relative) = position.checked_sub(start_frame) else {
+        return StereoFrame::ZERO;
+    };
+    let factor = envelope_gain(
+        gain,
+        relative,
+        end_frame.saturating_sub(start_frame),
+        fade_in_frames,
+        fade_out_frames,
+    );
+    relative
+        .checked_add(source_offset_frames)
+        .and_then(|offset| usize::try_from(offset).ok())
+        .and_then(|offset| frames.get(offset))
+        .copied()
+        .unwrap_or(StereoFrame::ZERO)
+        .scaled(factor)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -154,6 +280,11 @@ fn envelope_gain(
 }
 
 impl Source {
+    /// One node's worth of Arrangement clips (see [`ClipLane`]).
+    pub fn clip_lane(clips: Vec<LaneClip>) -> Self {
+        Self::ClipLane(ClipLane::new(clips))
+    }
+
     pub fn midi_sine() -> Self {
         Self::MidiSine {
             voices: Box::new([MidiVoice(Voice::SILENT); MAX_VOICES]),
@@ -235,28 +366,17 @@ impl Source {
                 gain,
                 fade_in_frames,
                 fade_out_frames,
-            } => {
-                if position >= *end_frame {
-                    StereoFrame::ZERO
-                } else if let Some(relative) = position.checked_sub(*start_frame) {
-                    let factor = envelope_gain(
-                        *gain,
-                        relative,
-                        end_frame.saturating_sub(*start_frame),
-                        *fade_in_frames,
-                        *fade_out_frames,
-                    );
-                    relative
-                        .checked_add(*source_offset_frames)
-                        .and_then(|offset| usize::try_from(offset).ok())
-                        .and_then(|offset| frames.get(offset))
-                        .copied()
-                        .unwrap_or(StereoFrame::ZERO)
-                        .scaled(factor)
-                } else {
-                    StereoFrame::ZERO
-                }
-            }
+            } => trimmed_sample(
+                frames,
+                position,
+                *start_frame,
+                *end_frame,
+                *source_offset_frames,
+                *gain,
+                *fade_in_frames,
+                *fade_out_frames,
+            ),
+            Self::ClipLane(lane) => lane.sample(position),
             Self::LoopedSamples {
                 frames,
                 start_frame,
@@ -1126,6 +1246,66 @@ impl GraphBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ramp_clip(start: u64, end: u64, offset: u64) -> LaneClip {
+        LaneClip {
+            frames: (0..64)
+                .map(|i| StereoFrame {
+                    left: i as f32,
+                    right: -(i as f32),
+                })
+                .collect::<Vec<_>>()
+                .into(),
+            start_frame: start,
+            end_frame: end,
+            source_offset_frames: offset,
+            gain: 1.0,
+            fade_in_frames: 0,
+            fade_out_frames: 4,
+        }
+    }
+
+    fn trimmed(clip: &LaneClip) -> Source {
+        Source::TrimmedSamples {
+            frames: std::sync::Arc::clone(&clip.frames),
+            start_frame: clip.start_frame,
+            end_frame: clip.end_frame,
+            source_offset_frames: clip.source_offset_frames,
+            gain: clip.gain,
+            fade_in_frames: clip.fade_in_frames,
+            fade_out_frames: clip.fade_out_frames,
+        }
+    }
+
+    #[test]
+    fn clip_lane_equals_the_sum_of_separate_clip_sources_across_seeks() {
+        // Unsorted, overlapping, one long clip spanning later short ones, and a gap.
+        let clips = vec![
+            ramp_clip(30, 40, 2),
+            ramp_clip(0, 60, 0),
+            ramp_clip(10, 20, 5),
+            ramp_clip(15, 18, 0),
+            ramp_clip(70, 90, 1),
+        ];
+        let mut separate: Vec<Source> = clips.iter().map(trimmed).collect();
+        let mut lane = Source::clip_lane(clips);
+        // Forward, then a loop back, then a jump forward past several clips.
+        let positions = (0..100).chain(12..50).chain(75..95).chain(0..5);
+        for position in positions {
+            let mut expected = StereoFrame::ZERO;
+            for source in &mut separate {
+                expected.add(source.sample(position, 48_000));
+            }
+            assert_eq!(lane.sample(position, 48_000), expected, "frame {position}");
+        }
+    }
+
+    #[test]
+    fn empty_clip_lane_is_silent() {
+        let mut lane = Source::clip_lane(Vec::new());
+        assert_eq!(lane.sample(0, 48_000), StereoFrame::ZERO);
+        assert_eq!(lane.sample(1_000, 48_000), StereoFrame::ZERO);
+    }
 
     fn tone_graph() -> AudioGraph {
         let mut b = GraphBuilder::new(48_000);

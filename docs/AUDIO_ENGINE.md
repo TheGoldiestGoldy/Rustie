@@ -36,6 +36,12 @@ UI / control thread
 - Atomic callback count, rendered/project frames, command overflows, generated peak, block peak, *predicted callback-to-output delay*.
 - Linux real-time scheduling negotiation outside the callback, using existing scheduling permissions/RTKit fallback.
 
+## Tracks as nodes (maturity 1, second stage)
+
+In the Arrangement, each audio track compiles to one engine node whose source is a `Source::ClipLane`: the track's clips sorted by start, with a running maximum of clip ends so finished clips are skipped in amortised constant time and overlapping clips are summed. The track's effects run once per track instead of once per clip, so a clip no longer costs a node or an effect chain. MIDI tracks were already one node per track. Session clips keep one node each (48 at most), because each owns a launch voice.
+
+Limits: 128 tracks and 4,096 Arrangement clips per project (`daw_core::session::MAX_TRACKS`, `MAX_ARRANGEMENT_CLIPS`), and 512 graph nodes (`MAX_NODES`, equal to `NodePeaks::CAPACITY`).
+
 ## Live edits (maturity 1, first stage)
 
 While the Arrangement plays, an edit no longer stops the transport. The UI compiles a new graph and sends it with `Controller::replace_graph_live(graph, revision)`. The callback adopts it without stopping, crossfades from the old graph over `LIVE_SWAP_FADE_FRAMES` (256 frames, about 5 ms), keeps play state, position, loop and queued commands (same epoch, node ids keep their meaning), drops queued arrangement events, and rebases the arrangement clock at the swap frame (`EngineTelemetry::live_swap_frame`, revision published as the arrangement seek revision). The UI then reschedules MIDI from that frame, chasing held notes and automation. The old graph returns through the `retired` ring after the fade. No allocation on the audio thread (`rt_no_alloc.rs`).
