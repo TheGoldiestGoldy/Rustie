@@ -181,6 +181,8 @@ pub struct EngineTelemetry {
     /// Project frame at which the latest live graph swap was adopted; the
     /// timeline was rebased there (see `Controller::replace_graph_live`).
     pub live_swap_frame: AtomicU64,
+    /// Xruns, device loss and the panic flag (see `health.rs`).
+    pub health: crate::health::StreamHealth,
 }
 
 pub struct Controller {

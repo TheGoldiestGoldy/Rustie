@@ -247,19 +247,14 @@ impl Studio {
         }
         self.midi_reset_routing();
         if self.backend == Backend::PulseAudio {
-            let rate = Self::negotiate_sample_rate();
+            let rate = self.play_sample_rate();
             if rate != self.sample_rate {
-                self.sample_rate = rate;
-                self.media.clear();
+                self.switch_sample_rate(rate);
             }
         }
         let compiled = self.compiled_graph();
         let Some(graph) = self.apply_error(compiled) else { return };
-        let config = DriverConfig {
-            sample_rate: self.sample_rate,
-            backend_preference: self.backend,
-            ..DriverConfig::default()
-        };
+        let config = self.driver_config();
         let acquired = self.acquire_driver(graph, &config);
         let Some(mut driver) = self.apply_error(acquired) else {
             return;

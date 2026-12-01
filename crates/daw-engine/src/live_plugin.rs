@@ -76,7 +76,9 @@ impl LiveMidiEvent {
             5 => LiveMidiMessage::ChannelPanic,
             6 => LiveMidiMessage::ControlChange(self.note, self.velocity),
             7 => LiveMidiMessage::ChannelPressure(self.velocity),
-            _ => unreachable!("invalid live MIDI message kind"),
+            // Only this module encodes `kind`; an unknown value is treated
+            // as all-notes-off rather than a panic on the audio thread.
+            _ => LiveMidiMessage::Panic,
         }
     }
 }

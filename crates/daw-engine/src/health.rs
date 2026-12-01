@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Audio stream health: xrun counting, device loss and the panic guard.
+//!
+//! Everything here is called from the audio callback and only touches
+//! atomics and plain integers: no allocation, locks, logging or I/O. The UI
+//! reads the counters and does the logging.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+use crate::engine::RenderEngine;
+
+/// Shared between the audio callback, the cpal error callback and the UI.
+#[derive(Debug, Default)]
+pub struct StreamHealth {
+    /// Underruns and overruns from every source below, since the last reset.
+    pub xruns: AtomicU64,
+    /// Callbacks that arrived much later than one buffer after the previous
+    /// one (the device ran dry in between).
+    pub timing_gaps: AtomicU64,
+    /// Errors cpal reported for the stream (ALSA -EPIPE, JACK xruns, ...).
+    pub stream_errors: AtomicU64,
+    /// The output device disappeared (unplugged, server gone).
+    pub device_lost: AtomicBool,
+    /// A panic was caught inside the render callback; the stream now
+    /// outputs silence until it is restarted.
+    pub panicked: AtomicBool,
+    /// Frames in the most recent callback, for the xrun log.
+    pub last_buffer_frames: AtomicU32,
+}
+
+impl StreamHealth {
+    pub fn record_xrun(&self) {
+        self.xruns.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Called from cpal's error callback (not the render callback).
+    pub fn record_stream_error(&self, device_lost: bool) {
+        self.stream_errors.fetch_add(1, Ordering::Relaxed);
+        if device_lost {
+            self.device_lost.store(true, Ordering::Release);
+        } else {
+            self.record_xrun();
+        }
+    }
+
+    pub fn reset_xruns(&self) {
+        self.xruns.store(0, Ordering::Relaxed);
+        self.timing_gaps.store(0, Ordering::Relaxed);
+    }
+
+    /// Render one callback, catching any panic. After a panic the stream
+    /// keeps running but outputs silence, so the process stays alive and
+    /// the UI can offer a restart.
+    pub fn guarded_process(&self, processor: &mut RenderEngine, data: &mut [f32], channels: usize) {
+        if self.panicked.load(Ordering::Relaxed) {
+            data.fill(0.0);
+            return;
+        }
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            processor.process_interleaved(data, channels);
+        }));
+        if let Err(payload) = result {
+            data.fill(0.0);
+            self.panicked.store(true, Ordering::Release);
+            // The payload was allocated by `panic!` itself. Dropping it here
+            // would free on the audio thread; keep it alive instead (one
+            // small leak per engine failure, which also ends the stream).
+            std::mem::forget(payload);
+        }
+    }
+}
+
+/// Detects callbacks that arrive late enough that the device must have run
+/// out of samples. Pure arithmetic on nanosecond timestamps, so it can be
+/// tested without a sound card.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct XrunDetector {
+    last_ns: Option<u64>,
+    last_frames: u32,
+}
+
+impl XrunDetector {
+    /// A callback for `frames` frames started at `now_ns`. Returns how many
+    /// buffers were missed since the previous callback (0 when on time).
+    pub fn on_callback(&mut self, now_ns: u64, frames: u32, sample_rate: u32) -> u64 {
+        let missed = match self.last_ns {
+            Some(last) if self.last_frames > 0 && sample_rate > 0 => {
+                let buffer_ns =
+                    u64::from(self.last_frames) * 1_000_000_000 / u64::from(sample_rate);
+                let interval = now_ns.saturating_sub(last);
+                // Callbacks jitter; a gap counts only past 1.5 buffers plus
+                // 2 ms of scheduler slack, then one xrun per buffer missed.
+                let allowed = buffer_ns + buffer_ns / 2 + 2_000_000;
+                if interval > allowed {
+                    ((interval - buffer_ns) / buffer_ns.max(1)).max(1)
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        };
+        self.last_ns = Some(now_ns);
+        self.last_frames = frames;
+        missed
+    }
+
+    /// Forget the previous callback (stream restarted or paused).
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Monotonic nanoseconds for the detector. `CLOCK_MONOTONIC` through the
+/// vDSO: no allocation, no syscall on Linux in practice.
+pub fn monotonic_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid, writable timespec and CLOCK_MONOTONIC is
+    // always available on Linux.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    (ts.tv_sec as u64) * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+/// Whether a cpal stream error means the device is gone rather than a
+/// glitch.
+pub fn is_device_lost(error: &cpal::Error) -> bool {
+    matches!(
+        error.kind(),
+        cpal::ErrorKind::DeviceNotAvailable
+            | cpal::ErrorKind::HostUnavailable
+            | cpal::ErrorKind::StreamInvalidated
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn on_time_callbacks_are_not_xruns_and_skipped_ones_are_counted() {
+        let mut detector = XrunDetector::default();
+        let rate = 48_000;
+        let buffer_ns = 128 * 1_000_000_000 / 48_000; // 2.67 ms
+        let mut now = 1_000_000;
+        assert_eq!(detector.on_callback(now, 128, rate), 0, "first callback");
+        for _ in 0..100 {
+            now += buffer_ns + 300_000; // jitter
+            assert_eq!(detector.on_callback(now, 128, rate), 0);
+        }
+        // The fake driver skips 3 callbacks.
+        now += 4 * buffer_ns;
+        assert_eq!(detector.on_callback(now, 128, rate), 3);
+        now += buffer_ns;
+        assert_eq!(detector.on_callback(now, 128, rate), 0);
+        detector.reset();
+        assert_eq!(
+            detector.on_callback(now + 10 * buffer_ns, 128, rate),
+            0,
+            "after a restart"
+        );
+    }
+
+    #[test]
+    fn stream_errors_count_as_xruns_unless_the_device_is_gone() {
+        let health = StreamHealth::default();
+        health.record_stream_error(false);
+        assert_eq!(health.xruns.load(Ordering::Relaxed), 1);
+        health.record_stream_error(true);
+        assert!(health.device_lost.load(Ordering::Relaxed));
+        assert_eq!(health.xruns.load(Ordering::Relaxed), 1);
+        health.reset_xruns();
+        assert_eq!(health.xruns.load(Ordering::Relaxed), 0);
+    }
+}

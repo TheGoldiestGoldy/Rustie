@@ -2,10 +2,11 @@
 
 ## Current project persistence
 
-The egui app saves/loads the `daw_core::model::Project` struct as human-readable **JSON**, using `serde_json`. This is the current prototype format; it has no explicit magic/schema version or migration layer. Supported fields in current code:
+The egui app saves/loads the `daw_core::model::Project` struct as human-readable **JSON**, using `serde_json`. Since 30 November 2026 every file carries a top-level `schema_version` and loads through a migration chain (below). The field list here is a summary; the authoritative list of saved keys is `crates/daw-core/tests/fixtures/projects/schema-v1-keys.txt`. Main fields:
 
 ```text
 Project
+  schema_version
   name
   tempo_map
   time_signature
@@ -20,11 +21,31 @@ Project
 
 **Caveats:** Audio files are linked to external paths; bytes/caches are not embedded. A saved project cannot be assumed portable across machines. The `warped` model flag does **not** mean there is an implemented warp renderer. Hardware/plugin/mixer-rack state is not persisted. Do not hand-edit arbitrary files unless you validate expected fields. Older project files relied on serde defaults for `muted` and `solo`.
 
+## Schema versions and migrations
+
+- `schema_version` is a whole number at the top of the document. Files written before 30 November 2026 have none and are **version 0**. This build writes **version 1** (`daw_core::CURRENT_SCHEMA_VERSION`).
+- Loading (`daw_core::load_project_bytes`): a current file deserializes directly. Any other file is parsed to a JSON tree, run through `migrate(value, from)` one step at a time (`v0_to_v1`, `v1_to_v2`, ...), then deserialized. Version 0 → 1 changes no shape; it makes two old fix-ups explicit: a blank `record_input`/`record_input_id` means automatic input, and a missing `name` becomes "Untitled".
+- A file from a **newer** Rusty (higher `schema_version`) opens read-only with a message: fields this build knows load, the rest are ignored, and **Save refuses to overwrite that file**. Save As writes a copy in this build's format.
+- Saving always writes the current version (`ProjectSnapshot::to_json` / `project_to_json`). Downgrading to an older format is not supported.
+
+### Rules for model changes (every agent)
+
+1. Adding a field **with a serde default** needs no migration. Run `cargo test -p daw-core --test project_fixtures -- --ignored regenerate` to update the current fixture and key list, and commit both.
+2. **Renaming or removing** a field, or **changing what a value means** (units, ranges, enum meaning), needs: a bumped `CURRENT_SCHEMA_VERSION`, a `vN_to_vN+1` function in `crates/daw-core/src/migrate.rs` that rewrites old documents, a copy of the previous current fixture kept as `vN-<name>.slate.json`, and the regenerated current fixture and key list.
+3. `renaming_or_removing_a_saved_field_needs_a_migration` fails when a saved key disappears without these steps, and `every_fixture_opens_saves_and_reopens_identically` opens every fixture, saves it and compares the reopened project.
+
+Fixtures in `crates/daw-core/tests/fixtures/projects/`: `v1-current` (every saved field: groups, mute/solo, effects with sidechain, input routing and channels, live plug-in state, drum rack, sampler, LNF-1, native params, automation, controller lanes, clip groove, Session slots, loop, tempo change, scale) and version 0 shapes derived from it: `v0-pre-group`, `v0-pre-input-channels`, `v0-pre-plugin-state`, `v0-wave1` (no loop, Session, groove or controller lanes) and `v0-blank-input-no-name`. They were generated from the model, not saved by old app builds.
+
+## Saving, autosave and recovery
+
+- Save and autosave take a `ProjectSnapshot` on the UI thread (tracks are shared through `Arc`; only tracks changed since the last undo check are copied) and serialize and write it on a background thread. Writes stay atomic: temporary file, `sync_all`, `rename`. Quitting waits for a running save.
+- The main save is pretty JSON (readable diffs, about 23 ms and 10.6 MB for an 80-track, 50,000-note test project in a release build). Autosaves are compact JSON (about 6 ms and 3.6 MB for the same project).
+- Autosaves go to `~/.local/share/rustie/autosaves/<name>-<hash>/autosave-<unix seconds>.slate.json`, at most once a minute while there are unsaved edits, and the newest 5 are kept. File → Recover lists them (and the single autosave file older builds wrote) with their age.
+
 ### Portable project proposal (NOT IMPLEMENTED)
 
-- A versioned envelope with `format_id`, `schema_version`, `app_version`, `project`, `asset_manifest`.
+- An envelope with `format_id`, `app_version`, `project`, `asset_manifest` around the versioned document.
 - Relative media paths with checksums, optional copy-on-save to an assets directory and missing-file relinking.
-- Atomic save via temp file + fsync + rename; recovery files and backward migration tests.
 - Stable object UUIDs or clearly documented allocator with migration handling, clip/track/device references.
 - Explicit plugin state manifests and persistence only after plugin host safety is established.
 
@@ -42,5 +63,5 @@ Project
 2. Preserve IDs, clip offsets, mute/solo, velocity and scale override.
 3. Gracefully flag missing audio and offer relink.
 4. Reject malformed JSON, duplicates and excessive track/clip counts without corrupting open state.
-5. Test new schema migrations against older generated fixtures.
+5. Done: schema migrations are tested against generated fixtures (`project_fixtures.rs`). Add real files saved by released builds as they appear.
 6. Security limits for untrusted paths, XML bombs and overlong documents before implementing interchange.

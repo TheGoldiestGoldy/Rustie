@@ -10,6 +10,10 @@ use crate::time::{MusicalTime, Tempo, TempoMap, TimeSignature};
 /// Data-only model. These types are not the audio-thread's processing graph.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Project {
+    /// File format version (see `migrate.rs`). Files from before versioning
+    /// have none and read as 0; saving always writes the current version.
+    #[serde(default)]
+    pub schema_version: u32,
     pub name: String,
     pub tempo_map: TempoMap,
     pub time_signature: TimeSignature,
@@ -62,6 +66,7 @@ fn default_metronome_volume() -> f32 {
 impl Project {
     pub fn new(name: impl Into<String>, initial_tempo: Tempo) -> Self {
         Self {
+            schema_version: crate::migrate::CURRENT_SCHEMA_VERSION,
             name: name.into(),
             tempo_map: TempoMap::new(initial_tempo),
             time_signature: TimeSignature::default(),

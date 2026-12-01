@@ -1,5 +1,9 @@
 mod studio;
 
+#[cfg(feature = "rt-guard")]
+#[global_allocator]
+static RT_GUARD: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
+
 /// This string is embedded at compile time, not inferred from a later source checkout.
 pub(crate) const RUSTY_DISPLAY_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"), "-dev");
 pub(crate) const RUSTY_BUILD_SHA: &str = env!("RUSTY_BUILD_SHA");
