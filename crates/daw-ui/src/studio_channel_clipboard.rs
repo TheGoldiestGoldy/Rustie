@@ -142,14 +142,14 @@ impl Studio {
         self.status = format!("{name}: channel");
     }
 
-    /// The track as it is now, with the running plug-in's latest state.
+    /// The track as it is now, with the running plug-ins' latest state.
     /// The source keeps its saved state, so copying is not a project edit.
     fn channel_snapshot(&mut self, id: u64) -> Option<Track> {
-        let saved = self.project.tracks.iter().find(|track| track.id == id)?.live_clap.clone();
+        let saved = self.project.tracks.iter().find(|track| track.id == id)?.live_inserts.clone();
         self.capture_live_plugin_states(Some(id));
         let track = self.project.tracks.iter().find(|track| track.id == id)?.clone();
         if let Some(source) = self.project.track_mut(id) {
-            source.live_clap = saved;
+            source.live_inserts = saved;
         }
         Some(track)
     }
@@ -354,12 +354,12 @@ mod channel_clipboard_tests {
         eq.gains_db[3] = 4.5;
         track.effects.push(eq);
         track.instrument = Some(BuiltinInstrument::drum_rack(default_drum_rack()));
-        track.live_clap = Some(ClapLiveInsert {
+        track.live_inserts = vec![ClapLiveInsert {
             bundle: PathBuf::from("/usr/lib/clap/X.clap"),
             class_id: "x".into(),
             enabled: false,
             state: None,
-        });
+        }];
         let mut lane = daw_core::AutomationLane::new(daw_core::AutomationTarget::Volume);
         lane.set_point(MusicalTime::from_ticks(PPQ), 0.5);
         track.automation.push(lane);
@@ -406,7 +406,7 @@ mod channel_clipboard_tests {
         assert_eq!(copy.solo, source.solo);
         assert_eq!(copy.effects, source.effects);
         assert_eq!(copy.instrument, source.instrument);
-        assert_eq!(copy.live_clap, source.live_clap);
+        assert_eq!(copy.live_inserts, source.live_inserts);
         assert_eq!(copy.automation, source.automation);
         assert_eq!(copy.clips.len(), source.clips.len());
         assert_eq!(copy.session_slots.len(), source.session_slots.len());
