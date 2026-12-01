@@ -180,3 +180,76 @@ mod session_lane_tests {
         const { assert!(MAX_SCENES == 1_024 && MAX_SESSION_SLOTS == 8_192) };
     }
 }
+
+// Old projects with Session content render as before (marathon 08). The
+// checksums were measured on main before the lane refactor.
+#[cfg(test)]
+mod session_golden_tests {
+    use super::*;
+
+    fn checksum(studio: &mut Studio, frames: u64) -> (f64, i64) {
+        let mut graph = studio.compiled_graph_with_live(false).unwrap();
+        let (mut energy, mut hash) = (0.0_f64, 0_i64);
+        for frame in 0..frames {
+            let out = graph.render_frame(frame);
+            energy += f64::from(out.left.abs() + out.right.abs());
+            let q = (f64::from(out.left) * 1e5).round() as i64;
+            hash = hash.wrapping_mul(31).wrapping_add(q);
+        }
+        (energy, hash)
+    }
+
+    #[test]
+    fn session_fixture_renders_like_before_the_lane_refactor() {
+        let bytes = include_bytes!("../../daw-core/tests/fixtures/projects/v2-current.slate.json");
+        let mut project = daw_core::load_project_bytes(bytes).unwrap().project;
+        project.prepare_session().unwrap();
+        let dir = std::env::temp_dir().join(format!("rusty-golden-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("ramp.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut writer = hound::WavWriter::create(&wav, spec).unwrap();
+        for i in 0..30_000 {
+            writer.write_sample((i as f32 * 0.01).sin() * 0.3).unwrap();
+        }
+        writer.finalize().unwrap();
+        // Drop the Arrangement audio clip (its file is not shipped) and give
+        // the audio track a Session loop instead.
+        let audio = project.tracks.iter_mut().find(|t| t.id == 6).unwrap();
+        audio.clips.clear();
+        audio.session_slots.insert(
+            2,
+            Clip {
+                id: 600,
+                start: MusicalTime::ZERO,
+                duration: MusicalTime::from_ticks(daw_core::time::PPQ),
+                kind: ClipKind::Audio(AudioClip {
+                    source: wav.clone(),
+                    warped: false,
+                    source_offset_frames: 0,
+                    gain: 0.8,
+                    fade_in_ms: 0,
+                    fade_out_ms: 0,
+                }),
+                scale_override: None,
+                groove: None,
+            },
+        );
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = project;
+        studio.next_id = 1_000;
+        studio.view = View::Session;
+        studio.session_active.insert(2, 21);
+        studio.session_active.insert(6, 600);
+        let (energy, hash) = checksum(&mut studio, 96_000);
+        let _ = std::fs::remove_dir_all(dir);
+        // Measured on main at a358e25 with per-clip nodes.
+        assert!((energy - 81.668_646).abs() < 1e-4, "{energy}");
+        assert_eq!(hash, 726_271_414_180_361_771);
+    }
+}
