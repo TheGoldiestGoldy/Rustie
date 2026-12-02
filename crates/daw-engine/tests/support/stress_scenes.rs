@@ -213,6 +213,7 @@ fn source(track: u32, assets: &Assets) -> (NodeSpec, bool) {
                 gain: 1.0,
                 fade_in_frames: 64,
                 fade_out_frames: 64,
+                play: daw_engine::ClipPlayback::NORMAL,
             };
             (NodeSpec::audio(id, Source::clip_lane(vec![clip])), false)
         }
@@ -506,6 +507,7 @@ pub fn session_graph(tracks: u32, assets: &Assets) -> AudioGraph {
                     gain: 1.0,
                     fade_in_frames: 32,
                     fade_out_frames: 32,
+                    play: daw_engine::ClipPlayback::NORMAL,
                 })
             });
         }

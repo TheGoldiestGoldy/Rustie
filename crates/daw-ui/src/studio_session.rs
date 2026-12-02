@@ -120,7 +120,7 @@ impl Studio {
                 source_offset_frames: 0,
                 gain: 1.0,
                 fade_in_ms: 0,
-                fade_out_ms: 0,
+                fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
             }),
             scale_override: None,
             groove: None,
@@ -524,7 +524,8 @@ impl Studio {
                             clip_response.context_menu(|ui| clip_context_menu(
                                 ui, ClipMenuTarget { track: id, clip: clip.id, kind: track.kind,
                                     parent: track.group_id, can_split: false,
-                                    can_paste_channel: can_paste }, &groups,
+                                    can_paste_channel: can_paste,
+                                    audio_reversed: audio_reversed(&clip.kind) }, &groups,
                                 &mut track_action, &mut clip_action));
                             if ui.put(Rect::from_min_size(Pos2::new(slot.right() - 39.0,
                                 slot.top() + 18.0), Vec2::new(32.0, 30.0)),

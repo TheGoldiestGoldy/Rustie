@@ -91,8 +91,11 @@ impl InstrumentSources<'_> {
                     // triggers a rebuild. Offline renders wait for every pad.
                     self.native_samples.set_rate(self.sample_rate);
                     let samples = core::array::from_fn(|index| {
-                        let sample = state.pads.get(index)?.sample.as_ref()?;
-                        self.native_samples.frames(sample, !enable_live)
+                        let pad = state.pads.get(index)?;
+                        let frames = self
+                            .native_samples
+                            .frames(pad.sample.as_ref()?, !enable_live)?;
+                        Some(pad_region_frames(frames, pad.region, self.sample_rate))
                     });
                     Some(Source::SoundFont {
                         instrument: Box::new(DrumRackInstrument::new(

@@ -1390,6 +1390,13 @@ impl Studio {
                             band.left_center() + Vec2::new(6.0, 0.5),
                             egui::Align2::LEFT_CENTER,
                             clip_title.to_uppercase(), eg_mono(9.5), EG_VOID);
+                        if let ClipKind::Audio(a) = &clip.kind
+                            && let Some(tag) = audio_clip_tag(a)
+                        {
+                            painter.with_clip_rect(band.intersect(painter.clip_rect())).text(
+                                band.right_center() - Vec2::new(6.0, -0.5),
+                                egui::Align2::RIGHT_CENTER, tag, eg_mono(9.0), EG_VOID);
+                        }
                         match &clip.kind {
                             ClipKind::Audio(a) => {
                                 if let Some(audio) = self.media.get(&a.source) {
@@ -1409,12 +1416,15 @@ impl Studio {
                                         let f_out = a.fade_out_ms as u64 * self.sample_rate as u64 / 1000;
                                         for col in 0..cols {
                                             let sample_x = clip_rect.left() + col as f32 * clip_rect.width() / cols as f32;
-                                            let Some(source_frame) = audio_preview_source_frame(
-                                                sample_x, content_x, a.source_offset_frames,
-                                                frames_per_pixel, source_frames) else { continue };
+                                            let Some(source_frame) = audio_clip_preview_source_frame(
+                                                a, sample_x, content_x, frames_per_pixel,
+                                                length_frames, source_frames) else { continue };
                                             let index = ((source_frame as u128 * peaks.len() as u128)
                                                 / source_frames.max(1) as u128) as usize;
-                                            let relative = source_frame as i64 - a.source_offset_frames as i64;
+                                            // Timeline frames from the clip start (a
+                                            // repitched clip reads source faster/slower).
+                                            let relative = (f64::from(sample_x - content_x)
+                                                * frames_per_pixel).floor() as i64;
                                             let fade = if (0..length_frames as i64).contains(&relative) {
                                                 let relative = relative as u64;
                                                 let fade_in = if f_in==0 {1.0} else {(relative as f32 / f_in as f32).min(1.0)};
@@ -1543,7 +1553,8 @@ impl Studio {
                         response.context_menu(|ui| {
                             clip_context_menu(
                                 ui, ClipMenuTarget { track: id, clip: clip.id, kind,
-                                    parent, can_split: true, can_paste_channel: can_paste }, &groups,
+                                    parent, can_split: true, can_paste_channel: can_paste,
+                                    audio_reversed: audio_reversed(&clip.kind) }, &groups,
                                 &mut track_action, &mut clip_action);
                             grid_menu(ui, grid_now, snap_now, &mut grid_choice);
                         });

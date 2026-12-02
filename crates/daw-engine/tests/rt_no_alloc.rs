@@ -198,6 +198,112 @@ fn loaded_buffers_are_read_without_allocation() {
 }
 
 #[test]
+fn reversed_and_pitched_clip_lanes_render_without_allocation() {
+    let frames: std::sync::Arc<[StereoFrame]> = (0..4096)
+        .map(|i| StereoFrame {
+            left: (i as f32 * 0.01).sin(),
+            right: (i as f32 * 0.013).cos(),
+        })
+        .collect::<Vec<_>>()
+        .into();
+    let plays = [
+        daw_engine::ClipPlayback::new(true, 1.0),
+        daw_engine::ClipPlayback::new(false, 2.0_f64.powf(7.0 / 12.0)),
+        daw_engine::ClipPlayback::new(true, 0.5),
+        daw_engine::ClipPlayback::new(true, 2.0),
+    ];
+    let clips = plays
+        .iter()
+        .enumerate()
+        .map(|(i, play)| LaneClip {
+            frames: std::sync::Arc::clone(&frames),
+            start_frame: i as u64 * 1_000,
+            end_frame: i as u64 * 1_000 + 3_000,
+            source_offset_frames: 100,
+            gain: 1.0,
+            fade_in_frames: 16,
+            fade_out_frames: 16,
+            play: *play,
+        })
+        .collect();
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(NodeSpec::audio(1, Source::clip_lane(clips)))
+        .add_node(NodeSpec::master(2))
+        .route(1, 2, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller.immediate(EngineCommand::Play).unwrap();
+    controller
+        .schedule(ScheduledCommand {
+            at_engine_frame: 1_500,
+            command: EngineCommand::Seek { project_frame: 200 },
+        })
+        .unwrap();
+    let mut output = [0.0_f32; 1024];
+    let mut heard = false;
+    for _ in 0..16 {
+        assert_no_alloc(|| engine.process_interleaved(&mut output, 2));
+        heard |= output.iter().any(|sample| *sample != 0.0);
+    }
+    assert!(heard);
+}
+
+#[test]
+fn reversed_session_loop_renders_without_allocation() {
+    use daw_core::{Clip, ClipKind, MusicalTime, PPQ, Tempo, TempoMap};
+    use daw_engine::session::{SessionClock, SessionLane, SessionVoice};
+    use std::sync::Arc;
+
+    let map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
+    let rate = 48_000;
+    let clock = Arc::new(SessionClock::new(&map, rate).unwrap());
+    let clip = Clip {
+        id: 10,
+        start: MusicalTime::ZERO,
+        duration: MusicalTime::from_ticks(PPQ),
+        kind: ClipKind::Audio(daw_core::AudioClip {
+            reversed: true,
+            ..daw_core::AudioClip::new("synthetic".into())
+        }),
+        scale_override: None,
+        groove: None,
+    };
+    let looped = Source::LoopedSamples {
+        frames: (0..40_000)
+            .map(|i| StereoFrame {
+                left: (i as f32 * 0.02).sin(),
+                right: (i as f32 * 0.02).sin(),
+            })
+            .collect::<Vec<_>>()
+            .into(),
+        start_frame: 0,
+        loop_frames: 24_000,
+        source_offset_frames: 0,
+        gain: 1.0,
+        fade_in_frames: 32,
+        fade_out_frames: 32,
+        play: daw_engine::ClipPlayback::new(true, 1.0),
+    };
+    let mut node = NodeSpec::audio(10, Source::Silence);
+    node.session = Some(SessionLane::new(
+        clock,
+        0,
+        vec![SessionVoice::new(&clip).with_audio(looped)],
+        Some((10, 0)),
+    ));
+    let mut builder = GraphBuilder::new(rate);
+    builder
+        .add_node(node)
+        .add_node(NodeSpec::master(99))
+        .route(10, 99, 1.0);
+    let (mut ui, mut engine) = create_engine(builder.build().unwrap());
+    ui.immediate(EngineCommand::Play).unwrap();
+    let mut output = vec![0.0; 60_000];
+    assert_no_alloc(|| engine.process_interleaved(&mut output, 1));
+    assert!(output.iter().any(|sample| sample.abs() > 0.01));
+}
+
+#[test]
 fn clip_lane_renders_seeks_and_loops_without_allocation() {
     let frames: std::sync::Arc<[StereoFrame]> = vec![
         StereoFrame {
@@ -216,6 +322,7 @@ fn clip_lane_renders_seeks_and_loops_without_allocation() {
             gain: 1.0,
             fade_in_frames: 8,
             fade_out_frames: 8,
+            play: daw_engine::ClipPlayback::NORMAL,
         })
         .collect();
     let mut builder = GraphBuilder::new(48_000);
@@ -865,6 +972,9 @@ fn session_audio_loop_reanchors_at_absolute_ticks_across_tempo_change() {
             gain: 1.0,
             fade_in_ms: 0,
             fade_out_ms: 0,
+            reversed: false,
+            pitch_semitones: 0.0,
+            fine_cents: 0.0,
         }),
         scale_override: None,
         groove: None,
@@ -884,6 +994,7 @@ fn session_audio_loop_reanchors_at_absolute_ticks_across_tempo_change() {
         gain: 1.0,
         fade_in_frames: 32,
         fade_out_frames: 32,
+        play: daw_engine::ClipPlayback::NORMAL,
     };
     let mut node = NodeSpec::audio(10, Source::Silence);
     node.session = Some(SessionLane::new(
@@ -1675,6 +1786,7 @@ fn loop_wrap_crossfade_on_clip_lanes_does_not_allocate() {
             gain: 0.5,
             fade_in_frames: 32,
             fade_out_frames: 32,
+            play: daw_engine::ClipPlayback::NORMAL,
         })
         .collect();
     let mut builder = GraphBuilder::new(48_000);

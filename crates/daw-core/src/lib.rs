@@ -33,7 +33,8 @@ pub use controllers::{
     pitch_bend_range_rpn,
 };
 pub use drum_rack::{
-    DRUM_FIRST_NOTE, DRUM_PADS, DRUM_RACK_BANK, DrumPad, DrumRackState, SAMPLER_BANK, SampleRef,
+    DRUM_FIRST_NOTE, DRUM_PADS, DRUM_RACK_BANK, DrumPad, DrumRackState, PadRegion, SAMPLER_BANK,
+    SampleRef,
 };
 pub use groove::{
     ClipGroove, GrooveGrid, GroovePlan, GrooveSettings, GrooveTemplate, GroovedNote, PitchGrooves,

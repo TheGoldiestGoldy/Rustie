@@ -92,7 +92,7 @@ mod studio_stress_tests {
                         source_offset_frames: 0,
                         gain: 1.0,
                         fade_in_ms: 2,
-                        fade_out_ms: 2,
+                        fade_out_ms: 2, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
                     })
                 } else {
                     ClipKind::Midi(MidiClip::new(

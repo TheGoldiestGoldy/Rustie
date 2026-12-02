@@ -193,6 +193,19 @@ impl NativeSampleCache {
     }
 }
 
+/// The span of a pad's decoded sample it plays: a sliced pad copies just its
+/// region of the shared buffer; an unsliced pad shares the whole buffer.
+fn pad_region_frames(
+    frames: Arc<[StereoFrame]>,
+    region: Option<daw_core::PadRegion>,
+    rate: u32,
+) -> Arc<[StereoFrame]> {
+    match region {
+        Some(region) => Arc::from(&frames[region.frame_range(rate, frames.len())]),
+        None => frames,
+    }
+}
+
 /// Every sample a project's native devices reference.
 fn project_native_samples(project: &Project) -> Vec<SampleRef> {
     let mut samples = Vec::new();
@@ -841,13 +854,20 @@ impl Studio {
                         drum_pad_name(&rack, selected).to_uppercase(), info.note, midi_note_name(info.note));
                     ui.label(egui::RichText::new(title).font(eg_mono(10.0)).color(EG_CHASSIS_INK));
                     let (lcd, lcd_response) = ui.allocate_exact_size(Vec2::new(318.0, 62.0), Sense::hover());
-                    let peaks = info.sample.as_ref()
-                        .and_then(|sample| self.native_samples.ready(sample))
-                        .map(|ready| Arc::clone(&ready.peaks));
+                    let ready_sample = info.sample.as_ref()
+                        .and_then(|sample| self.native_samples.ready(sample));
+                    // A sliced pad shows and measures only its own span.
+                    let span = ready_sample.map(|ready| info.region.map_or(0..ready.frames.len(),
+                        |region| region.frame_range(self.sample_rate, ready.frames.len())));
+                    let peaks = match (ready_sample, &span, info.region) {
+                        (Some(ready), Some(span), Some(_)) =>
+                            Some(native_sample_peaks(&ready.frames[span.clone()])),
+                        (Some(ready), _, None) => Some(Arc::clone(&ready.peaks)),
+                        _ => None,
+                    };
                     // A decay shorter than the sample dims what it cuts off.
-                    let length_s = info.sample.as_ref()
-                        .and_then(|sample| self.native_samples.ready(sample))
-                        .map(|ready| ready.frames.len() as f32 / self.sample_rate.max(1) as f32
+                    let length_s = span.as_ref()
+                        .map(|span| span.len() as f32 / self.sample_rate.max(1) as f32
                             / 2.0_f32.powf(info.tune_st / 12.0));
                     let dim_after = length_s
                         .filter(|_| info.decay_s > 0.0)
@@ -998,6 +1018,7 @@ impl Studio {
             self.edit_drum_rack(track_id, true, |rack| {
                 if let Some(slot) = rack.pads.get_mut(pad) {
                     slot.sample = sample;
+                    slot.region = None;
                 }
                 rack.kit = None;
             });

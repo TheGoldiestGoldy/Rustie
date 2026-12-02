@@ -815,6 +815,9 @@ mod tests {
                 gain: 1.0,
                 fade_in_ms: 0,
                 fade_out_ms: 0,
+                reversed: false,
+                pitch_semitones: 0.0,
+                fine_cents: 0.0,
             }),
             scale_override: None,
             groove: None,
@@ -834,6 +837,7 @@ mod tests {
             gain: 1.0,
             fade_in_frames: 0,
             fade_out_frames: 0,
+            play: crate::graph::ClipPlayback::NORMAL,
         })
     }
 
