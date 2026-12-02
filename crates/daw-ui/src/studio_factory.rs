@@ -793,11 +793,6 @@ impl Studio {
         if self.factory.previewer.poll() {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
-        if let Some(error) = &self.factory.previewer.error
-            && !self.factory.previewer.is_active()
-        {
-            self.status = format!("Preview: {error}");
-        }
         let used = project_multisamplers(&self.project);
         for sfz in &used {
             self.multi_samples.request(sfz);
@@ -968,11 +963,15 @@ impl Studio {
                         self.factory.previewer.set_loop(looping);
                         ui.ctx().request_repaint();
                     }
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(&track.name).size(11.0).color(EG_BONE))
+                    let name_color = if self.factory.previewer.error.is_some() { EG_REC } else { EG_BONE };
+                    let name = ui.add(
+                        egui::Label::new(egui::RichText::new(&track.name).size(11.0).color(name_color))
                             .truncate(),
-                    )
-                    .on_hover_text(&track.id);
+                    );
+                    match &self.factory.previewer.error {
+                        Some(error) => name.on_hover_text(error),
+                        None => name.on_hover_text(&track.id),
+                    };
                     let mut volume = self.factory.volume;
                     if ui
                         .add_sized(
