@@ -731,6 +731,56 @@ pub struct AudioClip {
     pub fade_in_ms: u32,
     #[serde(default)]
     pub fade_out_ms: u32,
+    /// Plays the clip's source range backwards (non-destructive). Fades still
+    /// apply in timeline direction.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reversed: bool,
+    /// Varispeed repitch in semitones, -24..=24. Changes speed and length.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub pitch_semitones: f32,
+    /// Varispeed fine tune in cents, -50..=50.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub fine_cents: f32,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+impl AudioClip {
+    pub const PITCH_RANGE_ST: f32 = 24.0;
+    pub const FINE_RANGE_CENTS: f32 = 50.0;
+
+    /// A plain clip of `source`: unity gain, no fades, not reversed, no pitch.
+    pub fn new(source: PathBuf) -> Self {
+        Self {
+            source,
+            warped: false,
+            source_offset_frames: 0,
+            gain: 1.0,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
+            reversed: false,
+            pitch_semitones: 0.0,
+            fine_cents: 0.0,
+        }
+    }
+
+    /// Source frames consumed per timeline frame: 2^((st + cents/100)/12).
+    /// Always finite and within the clamped repitch range.
+    pub fn playback_rate(&self) -> f64 {
+        let st = if self.pitch_semitones.is_finite() {
+            f64::from(self.pitch_semitones).clamp(-24.0, 24.0)
+        } else {
+            0.0
+        };
+        let cents = if self.fine_cents.is_finite() {
+            f64::from(self.fine_cents).clamp(-50.0, 50.0)
+        } else {
+            0.0
+        };
+        2.0_f64.powf((st + cents / 100.0) / 12.0)
+    }
 }
 
 fn audio_unity_gain() -> f32 {
@@ -1215,5 +1265,41 @@ mod live_clap_persistence_tests {
             .map(|i| i.class_id.as_str())
             .collect();
         assert_eq!(ids, ["a", "b"]);
+    }
+
+    #[test]
+    fn audio_clip_reverse_and_pitch_round_trip_and_old_clips_load_plain() {
+        let old: AudioClip = serde_json::from_str(r#"{"source":"a.wav","warped":false}"#).unwrap();
+        assert!(!old.reversed);
+        assert_eq!((old.pitch_semitones, old.fine_cents), (0.0, 0.0));
+        assert_eq!(old.playback_rate(), 1.0);
+        // Defaults are not written, so unchanged clips keep their saved shape.
+        let text = serde_json::to_string(&old).unwrap();
+        assert!(!text.contains("reversed") && !text.contains("pitch") && !text.contains("fine"));
+        let clip = AudioClip {
+            reversed: true,
+            pitch_semitones: -7.0,
+            fine_cents: 12.5,
+            ..AudioClip::new("a.wav".into())
+        };
+        let back: AudioClip = serde_json::from_str(&serde_json::to_string(&clip).unwrap()).unwrap();
+        assert_eq!(back, clip);
+    }
+
+    #[test]
+    fn audio_clip_playback_rate_follows_semitones_and_cents() {
+        let at = |st: f32, cents: f32| {
+            AudioClip {
+                pitch_semitones: st,
+                fine_cents: cents,
+                ..AudioClip::new("a.wav".into())
+            }
+            .playback_rate()
+        };
+        assert!((at(12.0, 0.0) - 2.0).abs() < 1e-12);
+        assert!((at(-12.0, 0.0) - 0.5).abs() < 1e-12);
+        assert!((at(0.0, 50.0) - 2.0_f64.powf(0.5 / 12.0)).abs() < 1e-12);
+        assert!((at(100.0, 0.0) - 4.0).abs() < 1e-12, "clamped to +24");
+        assert_eq!(at(f32::NAN, f32::INFINITY), 1.0);
     }
 }

@@ -39,8 +39,8 @@ pub use engine::{
     ScheduledCommand, ScopeRing, create_engine,
 };
 pub use graph::{
-    AudioGraph, ClipLane, GraphBuilder, GraphError, LaneClip, MAX_BLOCK, NodeKind, NodeSpec, Route,
-    Source, StereoFrame,
+    AudioGraph, ClipLane, ClipPlayback, GraphBuilder, GraphError, LaneClip, MAX_BLOCK, NodeKind,
+    NodeSpec, Route, Source, StereoFrame,
 };
 pub use health::{StreamHealth, XrunDetector};
 pub use instruments::{

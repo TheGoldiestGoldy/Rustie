@@ -960,6 +960,9 @@ impl Studio {
                 gain: 1.0,
                 fade_in_ms: 0,
                 fade_out_ms: 0,
+                reversed: false,
+                pitch_semitones: 0.0,
+                fine_cents: 0.0,
             }),
             scale_override: None,
             groove: None,
@@ -1615,6 +1618,10 @@ impl Studio {
                                     / 1000,
                                 fade_out_frames: audio.fade_out_ms as u64 * self.sample_rate as u64
                                     / 1000,
+                                play: daw_engine::ClipPlayback::new(
+                                    audio.reversed,
+                                    audio.playback_rate(),
+                                ),
                             });
                         }
                         let id = Self::track_audio_node(track.id)?;
@@ -1661,6 +1668,10 @@ impl Studio {
                             frames: Arc::clone(&prepared.samples),
                             start_frame: self.playhead_frame,
                             loop_frames,
+                            play: daw_engine::ClipPlayback::new(
+                                audio.reversed,
+                                audio.playback_rate(),
+                            ),
                         };
                         voices
                             .push(daw_engine::session::SessionVoice::new(clip).with_audio(source));

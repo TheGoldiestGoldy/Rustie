@@ -65,6 +65,7 @@ fn session_graph() -> daw_engine::AudioGraph {
                     gain: 0.8,
                     fade_in_frames: 32,
                     fade_out_frames: 32,
+                    play: daw_engine::ClipPlayback::NORMAL,
                 })
                 .collect();
             NodeSpec::audio(track, Source::clip_lane(clips))

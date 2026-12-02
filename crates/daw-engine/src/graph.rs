@@ -61,6 +61,38 @@ impl Voice {
     };
 }
 
+/// How a clip reads its source: backwards and/or at a varispeed rate.
+/// `rate` is source frames consumed per output frame (2 = an octave up).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClipPlayback {
+    pub reversed: bool,
+    pub rate: f64,
+}
+
+impl ClipPlayback {
+    /// Forward at the source speed.
+    pub const NORMAL: Self = Self {
+        reversed: false,
+        rate: 1.0,
+    };
+
+    /// Build from the clip's saved settings; a bad rate falls back to 1.
+    pub fn new(reversed: bool, rate: f64) -> Self {
+        Self {
+            reversed,
+            rate: if rate.is_finite() && rate > 0.0 {
+                rate
+            } else {
+                1.0
+            },
+        }
+    }
+
+    fn is_plain(self) -> bool {
+        !self.reversed && self.rate == 1.0
+    }
+}
+
 #[derive(Debug)]
 pub enum Source {
     Silence,
@@ -98,6 +130,7 @@ pub enum Source {
         gain: f32,
         fade_in_frames: u64,
         fade_out_frames: u64,
+        play: ClipPlayback,
     },
     /// Every Arrangement clip of one audio track, played by a single node so
     /// the track's effects run once (not once per clip) and a project's clip
@@ -113,6 +146,7 @@ pub enum Source {
         gain: f32,
         fade_in_frames: u64,
         fade_out_frames: u64,
+        play: ClipPlayback,
     },
     /// Fixed 16-voice sine synth for MIDI engine verification (not a plugin replacement).
     MidiSine {
@@ -142,6 +176,7 @@ pub struct LaneClip {
     pub gain: f32,
     pub fade_in_frames: u64,
     pub fade_out_frames: u64,
+    pub play: ClipPlayback,
 }
 
 impl LaneClip {
@@ -155,6 +190,7 @@ impl LaneClip {
             self.gain,
             self.fade_in_frames,
             self.fade_out_frames,
+            self.play,
         )
     }
 }
@@ -273,6 +309,48 @@ impl ClipLane {
     }
 }
 
+/// One frame of a clip's source at timeline offset `relative`. Plain clips
+/// index the buffer directly. Reversed or repitched clips read the visible
+/// source region (`timeline_len * rate` frames from `source_offset`, cut at
+/// the source end) backwards and/or at a fractional rate with 4-point
+/// Hermite interpolation. No allocation; index maths only.
+#[inline]
+fn read_clip_frame(
+    frames: &[StereoFrame],
+    source_offset: u64,
+    relative: u64,
+    timeline_len: u64,
+    play: ClipPlayback,
+) -> StereoFrame {
+    if play.is_plain() {
+        return relative
+            .checked_add(source_offset)
+            .and_then(|offset| usize::try_from(offset).ok())
+            .and_then(|offset| frames.get(offset))
+            .copied()
+            .unwrap_or(StereoFrame::ZERO);
+    }
+    let available = (frames.len() as u64).saturating_sub(source_offset) as f64;
+    let region = (timeline_len as f64 * play.rate).min(available);
+    let travelled = relative as f64 * play.rate;
+    let within = if play.reversed {
+        region - 1.0 - travelled
+    } else {
+        travelled
+    };
+    if within < 0.0 || travelled >= region {
+        return StereoFrame::ZERO;
+    }
+    let position = source_offset as f64 + within;
+    if play.rate == 1.0 {
+        return frames
+            .get(position as usize)
+            .copied()
+            .unwrap_or(StereoFrame::ZERO);
+    }
+    crate::drum_rack::read_interpolated(frames, position)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn trimmed_sample(
     frames: &[StereoFrame],
@@ -283,6 +361,7 @@ fn trimmed_sample(
     gain: f32,
     fade_in_frames: u64,
     fade_out_frames: u64,
+    play: ClipPlayback,
 ) -> StereoFrame {
     if position >= end_frame {
         return StereoFrame::ZERO;
@@ -290,20 +369,9 @@ fn trimmed_sample(
     let Some(relative) = position.checked_sub(start_frame) else {
         return StereoFrame::ZERO;
     };
-    let factor = envelope_gain(
-        gain,
-        relative,
-        end_frame.saturating_sub(start_frame),
-        fade_in_frames,
-        fade_out_frames,
-    );
-    relative
-        .checked_add(source_offset_frames)
-        .and_then(|offset| usize::try_from(offset).ok())
-        .and_then(|offset| frames.get(offset))
-        .copied()
-        .unwrap_or(StereoFrame::ZERO)
-        .scaled(factor)
+    let length = end_frame.saturating_sub(start_frame);
+    let factor = envelope_gain(gain, relative, length, fade_in_frames, fade_out_frames);
+    read_clip_frame(frames, source_offset_frames, relative, length, play).scaled(factor)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -423,6 +491,7 @@ impl Source {
                 gain,
                 fade_in_frames,
                 fade_out_frames,
+                play,
             } => trimmed_sample(
                 frames,
                 position,
@@ -432,6 +501,7 @@ impl Source {
                 *gain,
                 *fade_in_frames,
                 *fade_out_frames,
+                *play,
             ),
             Self::ClipLane(lane) => lane.sample(position),
             Self::LoopedSamples {
@@ -442,23 +512,22 @@ impl Source {
                 gain,
                 fade_in_frames,
                 fade_out_frames,
+                play,
             } => match position.checked_sub(*start_frame) {
                 Some(offset) if *loop_frames > 0 => {
                     let local = offset % *loop_frames;
+                    let playable = ((frames.len() as u64).saturating_sub(*source_offset_frames)
+                        as f64
+                        / play.rate)
+                        .ceil() as u64;
                     let factor = envelope_gain(
                         *gain,
                         local,
-                        (*loop_frames)
-                            .min((frames.len() as u64).saturating_sub(*source_offset_frames)),
+                        (*loop_frames).min(playable),
                         *fade_in_frames,
                         *fade_out_frames,
                     );
-                    local
-                        .checked_add(*source_offset_frames)
-                        .and_then(|offset| usize::try_from(offset).ok())
-                        .and_then(|offset| frames.get(offset))
-                        .copied()
-                        .unwrap_or(StereoFrame::ZERO)
+                    read_clip_frame(frames, *source_offset_frames, local, *loop_frames, *play)
                         .scaled(factor)
                 }
                 _ => StereoFrame::ZERO,
@@ -718,6 +787,8 @@ impl Source {
                     clip.gain.to_bits().hash(h);
                     clip.fade_in_frames.hash(h);
                     clip.fade_out_frames.hash(h);
+                    clip.play.reversed.hash(h);
+                    clip.play.rate.to_bits().hash(h);
                 }
             }),
             Self::MidiSine { bend_range, .. } => hash_key(|h| {
@@ -2067,6 +2138,7 @@ mod tests {
             gain: 1.0,
             fade_in_frames: 0,
             fade_out_frames: 4,
+            play: ClipPlayback::NORMAL,
         }
     }
 
@@ -2079,6 +2151,157 @@ mod tests {
             gain: clip.gain,
             fade_in_frames: clip.fade_in_frames,
             fade_out_frames: clip.fade_out_frames,
+            play: ClipPlayback::NORMAL,
+        }
+    }
+
+    fn sine_frames(count: usize, cycles_per_frame: f64) -> std::sync::Arc<[StereoFrame]> {
+        (0..count)
+            .map(|i| {
+                let v = (std::f64::consts::TAU * cycles_per_frame * i as f64).sin() as f32 * 0.8;
+                StereoFrame { left: v, right: -v }
+            })
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    fn lane_clip(
+        frames: &std::sync::Arc<[StereoFrame]>,
+        length: u64,
+        play: ClipPlayback,
+    ) -> Source {
+        Source::clip_lane(vec![LaneClip {
+            frames: std::sync::Arc::clone(frames),
+            start_frame: 0,
+            end_frame: length,
+            source_offset_frames: 0,
+            gain: 1.0,
+            fade_in_frames: 0,
+            fade_out_frames: 0,
+            play,
+        }])
+    }
+
+    #[test]
+    fn reversed_clip_renders_the_time_reversed_source_exactly() {
+        let frames = sine_frames(1000, 0.0123);
+        let mut source = lane_clip(&frames, 1000, ClipPlayback::new(true, 1.0));
+        for position in 0..1000u64 {
+            let expected = frames[999 - position as usize];
+            assert_eq!(
+                source.sample(position, 48_000),
+                expected,
+                "frame {position}"
+            );
+        }
+        assert_eq!(source.sample(1000, 48_000), StereoFrame::ZERO);
+    }
+
+    #[test]
+    fn reversed_trimmed_clip_reverses_only_the_visible_region() {
+        let frames = sine_frames(1000, 0.0123);
+        let mut source = Source::TrimmedSamples {
+            frames: std::sync::Arc::clone(&frames),
+            start_frame: 100,
+            end_frame: 400,
+            source_offset_frames: 250,
+            gain: 1.0,
+            fade_in_frames: 0,
+            fade_out_frames: 0,
+            play: ClipPlayback::new(true, 1.0),
+        };
+        for position in 100..400u64 {
+            let expected = frames[250 + 299 - (position - 100) as usize];
+            assert_eq!(source.sample(position, 48_000), expected);
+        }
+    }
+
+    #[test]
+    fn reversed_fades_apply_in_timeline_direction() {
+        let frames: std::sync::Arc<[StereoFrame]> = vec![
+            StereoFrame {
+                left: 1.0,
+                right: 1.0
+            };
+            200
+        ]
+        .into();
+        let mut source = Source::TrimmedSamples {
+            frames,
+            start_frame: 0,
+            end_frame: 200,
+            source_offset_frames: 0,
+            gain: 1.0,
+            fade_in_frames: 100,
+            fade_out_frames: 0,
+            play: ClipPlayback::new(true, 1.0),
+        };
+        assert_eq!(source.sample(0, 48_000).left, 0.0);
+        assert!((source.sample(50, 48_000).left - 0.5).abs() < 1e-6);
+        assert_eq!(source.sample(150, 48_000).left, 1.0);
+    }
+
+    fn pitched_error_db(semitones: f64, cycles_per_frame: f64) -> f64 {
+        let rate = 2.0_f64.powf(semitones / 12.0);
+        let frames = sine_frames(4800, cycles_per_frame);
+        let length = (4800.0 / rate) as u64;
+        let mut source = lane_clip(&frames, length, ClipPlayback::new(false, rate));
+        let (mut err, mut sig) = (0.0_f64, 0.0_f64);
+        // Skip the interpolator's edge taps at both ends.
+        for position in 4..length - 4 {
+            let ideal =
+                (std::f64::consts::TAU * cycles_per_frame * rate * position as f64).sin() * 0.8;
+            let got = f64::from(source.sample(position, 48_000).left);
+            err += (got - ideal).powi(2);
+            sig += ideal.powi(2);
+        }
+        10.0 * (err / sig).log10()
+    }
+
+    #[test]
+    fn repitch_plus_and_minus_an_octave_match_an_ideal_resample() {
+        assert!(pitched_error_db(12.0, 0.004) < -60.0, "+12 st");
+        assert!(pitched_error_db(-12.0, 0.004) < -60.0, "-12 st");
+        assert!(pitched_error_db(7.0, 0.004) < -60.0, "+7 st");
+        assert!(pitched_error_db(0.25, 0.004) < -60.0, "+25 cents");
+    }
+
+    #[test]
+    fn repitch_changes_how_much_source_a_clip_consumes() {
+        // +12 st: the source ends after half the timeline length.
+        let frames = sine_frames(1000, 0.01);
+        let mut up = lane_clip(&frames, 1000, ClipPlayback::new(false, 2.0));
+        assert!(up.sample(100, 48_000).left.abs() > 0.0);
+        assert_eq!(up.sample(600, 48_000), StereoFrame::ZERO);
+        // -12 st: the clip stretches to twice the length.
+        let mut down = lane_clip(&frames, 2000, ClipPlayback::new(false, 0.5));
+        assert!(down.sample(1500, 48_000).left.abs() > 0.0);
+        assert_eq!(down.sample(2001, 48_000), StereoFrame::ZERO);
+    }
+
+    #[test]
+    fn bad_playback_rate_falls_back_to_normal_speed() {
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(ClipPlayback::new(false, bad), ClipPlayback::NORMAL);
+        }
+    }
+
+    #[test]
+    fn session_loop_can_play_reversed() {
+        let frames = sine_frames(500, 0.02);
+        let mut looped = Source::LoopedSamples {
+            frames: std::sync::Arc::clone(&frames),
+            start_frame: 0,
+            loop_frames: 500,
+            source_offset_frames: 0,
+            gain: 1.0,
+            fade_in_frames: 0,
+            fade_out_frames: 0,
+            play: ClipPlayback::new(true, 1.0),
+        };
+        for position in 0..1500u64 {
+            let local = (position % 500) as usize;
+            assert_eq!(looped.sample(position, 48_000), frames[499 - local]);
         }
     }
 
@@ -2288,6 +2511,7 @@ mod tests {
             gain: 1.0,
             fade_in_frames: 0,
             fade_out_frames: 0,
+            play: ClipPlayback::NORMAL,
         };
         assert_eq!(source.sample(3, 48_000), StereoFrame::ZERO);
         assert_eq!(source.sample(4, 48_000).left, 0.25);
@@ -2313,6 +2537,7 @@ mod tests {
             gain: 1.0,
             fade_in_frames: 0,
             fade_out_frames: 0,
+            play: ClipPlayback::NORMAL,
         };
         let mut right = Source::TrimmedSamples {
             frames: std::sync::Arc::clone(&samples),
@@ -2322,6 +2547,7 @@ mod tests {
             gain: 1.0,
             fade_in_frames: 0,
             fade_out_frames: 0,
+            play: ClipPlayback::NORMAL,
         };
         assert_eq!(left.sample(14, 48_000).left, 0.2);
         assert_eq!(left.sample(15, 48_000), StereoFrame::ZERO);
@@ -2335,6 +2561,7 @@ mod tests {
             gain: 1.0,
             fade_in_frames: 0,
             fade_out_frames: 0,
+            play: ClipPlayback::NORMAL,
         };
         assert_eq!(looped.sample(15, 48_000).left, 0.25);
         assert_eq!(looped.sample(20, 48_000).left, 0.25);
@@ -2358,6 +2585,7 @@ mod tests {
             gain: 0.5,
             fade_in_frames: 4,
             fade_out_frames: 4,
+            play: ClipPlayback::NORMAL,
         };
         assert_eq!(src.sample(9, 48_000), StereoFrame::ZERO);
         assert_eq!(src.sample(10, 48_000), StereoFrame::ZERO);
@@ -2373,6 +2601,7 @@ mod tests {
             gain: 0.5,
             fade_in_frames: 4,
             fade_out_frames: 4,
+            play: ClipPlayback::NORMAL,
         };
         assert_eq!(looped.sample(0, 48_000), StereoFrame::ZERO);
         assert_eq!(looped.sample(4, 48_000).left, 0.5);

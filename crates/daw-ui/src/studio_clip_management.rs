@@ -958,7 +958,7 @@ mod clip_edit_tests {
                 source_offset_frames: 32,
                 gain: 1.0,
                 fade_in_ms: 0,
-                fade_out_ms: 0,
+                fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
                 warped: false,
             }),
             scale_override: None,
@@ -1117,7 +1117,7 @@ mod clip_edit_tests {
                 kind: ClipKind::Audio(AudioClip {
                     source: "untouched.wav".into(), warped: false,
                     source_offset_frames: original_offset,
-                    gain: 1.0, fade_in_ms: 0, fade_out_ms: 0,
+                    gain: 1.0, fade_in_ms: 0, fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
                 }),
                 scale_override: None,
                 groove: None,
@@ -1458,7 +1458,7 @@ mod clip_edit_tests {
     fn track_compatibility_separates_audio_and_midi() {
         let audio = ClipKind::Audio(AudioClip {
             source: "a.wav".into(), warped: false, source_offset_frames: 0,
-            gain: 1.0, fade_in_ms: 0, fade_out_ms: 0,
+            gain: 1.0, fade_in_ms: 0, fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
         });
         let midi = ClipKind::Midi(MidiClip::default());
         assert!(track_kind_accepts_clip(TrackKind::Audio, &audio));

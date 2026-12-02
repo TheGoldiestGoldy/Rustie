@@ -1758,6 +1758,7 @@ mod tests {
                 gain: 1.0,
                 fade_in_frames: 0,
                 fade_out_frames: 0,
+                play: crate::graph::ClipPlayback::NORMAL,
             },
         ));
         let mut next = NodeSpec::audio(
@@ -1770,6 +1771,7 @@ mod tests {
                 gain: 1.0,
                 fade_in_frames: 0,
                 fade_out_frames: 0,
+                play: crate::graph::ClipPlayback::NORMAL,
             },
         );
         next.gain = 0.0;
