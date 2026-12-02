@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Precompiled DAG for track/return/master routing. Construct or edit ONLY off the audio thread.
 //! Every buffer, edge delay, and node is allocated before the processor starts.
 

@@ -14,6 +14,10 @@ The packs themselves and their credits are listed in [`THIRD_PARTY_CONTENT.md`](
 The list is enforced by `allowed_licenses` in `CONTENT_SOURCES.json`; the fetch tool refuses
 any source whose licence is not on it.
 
+Content already stored in this repository is separately enumerated in `repository_content` in
+`CONTENT_SOURCES.json`. `scripts/check-license-compliance.py` fails if a factory/demo audio file,
+embedded instrument table or SoundFont fixture is not covered by exactly one entry.
+
 ## Rejected
 
 - NonCommercial (NC) or NoDerivatives (ND) terms of any kind.

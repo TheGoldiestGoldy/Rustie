@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Curated built-in instrument rack catalog.
 //!
 //! These presets map to General MIDI (GM) bank/program numbers so a single

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // ALSA-backed live MIDI input. The input thread stamps each message on the
 // engine's live clock, routes it to the selected MIDI track and pushes it
 // straight into the engine (`LiveMidiRouter`), so it plays one audio buffer

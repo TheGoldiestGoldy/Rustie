@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Rusty's built-in instruments PNO-1, EPN-1, SYN-1 and FM-1 (Rust ports of
 // Paul Kellett's MIT-licensed mda Piano, ePiano, JX10 and DX10): Library rows,
 // track assignment and the Ember/Grid device panel.

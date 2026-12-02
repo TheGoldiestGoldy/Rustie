@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! LNF-1: an original, real-time-safe piano-style instrument foundation.
 //!
 //! This module deliberately does not contain Lost N' Found Piano or mda sample

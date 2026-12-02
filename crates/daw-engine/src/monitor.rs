@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Single-writer, single-reader latest-sample monitor for live input-to-output.
 // The recording callback never blocks on the audio engine. Producer and
 // consumer share only atomic numbers; they never allocate in callbacks.

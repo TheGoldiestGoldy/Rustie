@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Session intentions cross the control boundary as one fixed-size ring item.
 //! The render thread chooses the grid line when it observes that item.
 use crate::graph::{NodeSpec, Source, StereoFrame, deliver_live_midi};

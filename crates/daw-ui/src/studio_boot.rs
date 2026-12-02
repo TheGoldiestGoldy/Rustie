@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Small loading window. Rusty opens as a 420 x 140 undecorated rectangle and
 // only grows into the main window once every startup stage has really
 // finished: fonts on screen, audio engine delivering buffers, library and

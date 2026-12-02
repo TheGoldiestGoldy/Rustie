@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Non-realtime full arrangement mixdown through the playback engine
 // (`daw_engine::render_offline`), streamed to a WAV on its own thread,
 // without using an audio hardware output or changing user audio routing.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Ember/Grid design foundation: tokens, fonts, and the effect painters from
 // the approved mockup (FX-01 .. FX-09). Everything here runs on the UI thread
 // and only reads engine values that the UI already polls, so none of it can

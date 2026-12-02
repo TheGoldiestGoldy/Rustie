@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Warm output stream. Opening a PulseAudio playback stream costs up to ~2 s
 // before the server starts pulling audio (measured on 2026-11-29 with both the
 // native PulseAudio and ALSA-pulse paths, at 64/128/512 frames). Rusty used to

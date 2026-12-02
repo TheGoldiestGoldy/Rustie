@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! FM-1: Rust port of mda DX10, a two-operator FM synth.
 //!
 //! Original C++ (c) 2008 Paul Kellett, JUCE edition (c) 2021-2025 Matthijs
