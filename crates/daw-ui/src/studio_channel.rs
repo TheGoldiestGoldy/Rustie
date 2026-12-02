@@ -229,6 +229,7 @@ impl Studio {
                     "No saved state"
                 });
             });
+            self.plugin_param_section(ui, track_id, index, saved.enabled);
         });
         match action {
             Some("toggle") => {
@@ -276,6 +277,7 @@ mod channel_tests {
                 class_id: "x".into(),
                 enabled: true,
                 state: None,
+                last_touched: None,
             });
         }
         track

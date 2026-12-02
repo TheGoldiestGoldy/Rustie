@@ -936,6 +936,33 @@ fn saturated_live_plugin_midi_bridge_is_allocation_free() {
 }
 
 #[test]
+fn saturated_live_plugin_parameter_events_are_allocation_free() {
+    use daw_engine::live_plugin::{LIVE_BLOCK, live_plugin_pair};
+
+    let (mut bridge, worker) = live_plugin_pair();
+    let control = worker.control();
+    assert_no_alloc(|| {
+        for block in 0..128_u32 {
+            // UI knob changes are pushed outside the callback (they lock the
+            // UI-side producer); the callback only drains the ring.
+            for frame in 0..LIVE_BLOCK as u32 {
+                bridge.param(frame % 90, f64::from(frame) / 128.0);
+                bridge.process(StereoFrame::ZERO);
+            }
+            bridge.param(block, 2.0);
+        }
+    });
+    for id in 0..300 {
+        control.set_param(id, 0.5);
+    }
+    assert_no_alloc(|| {
+        for _ in 0..8 * LIVE_BLOCK {
+            bridge.process(StereoFrame::ZERO);
+        }
+    });
+}
+
+#[test]
 fn soundfont_swaps_and_plays_a_new_note_without_realtime_heap_activity() {
     use daw_engine::{SoundFontInstrument, build_synth};
     use std::sync::Arc;

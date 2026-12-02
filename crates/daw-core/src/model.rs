@@ -582,6 +582,10 @@ pub struct ClapLiveInsert {
     /// malformed blob never prevents the device (or project) from opening.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<PluginStateBlob>,
+    /// The plug-in parameter last moved from Rusty (touch-to-arm for
+    /// automation). The parameter values themselves live in `state`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_touched: Option<u32>,
 }
 
 fn default_enabled() -> bool {
@@ -1402,6 +1406,7 @@ mod live_clap_persistence_tests {
                 )
                 .unwrap(),
             ),
+            last_touched: None,
         });
         project.tracks.push(track);
         let text = serde_json::to_string(&project).unwrap();
@@ -1440,6 +1445,7 @@ mod live_clap_persistence_tests {
             class_id: "a".into(),
             enabled: true,
             state: None,
+            last_touched: None,
         };
         let key = insert.runtime_key(7, 0);
         let mut tweaked = insert.clone();
@@ -1479,6 +1485,7 @@ mod live_clap_persistence_tests {
                 )
                 .unwrap(),
             ),
+            last_touched: None,
         };
         track.live_inserts.push(insert.clone());
         project.tracks.push(track);

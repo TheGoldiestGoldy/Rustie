@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -374,6 +374,12 @@ pub struct Studio {
     loop_drag: Option<LoopDrag>,
     /// Automation breakpoint being dragged: (track, lane, point index).
     automation_drag: Option<(u64, usize, usize)>,
+    /// Plug-in parameter cards (studio_plugin_params.rs): the search text,
+    /// whether an idle engine may start to load a card's parameters (the app
+    /// does; headless tests do not), and the inserts already tried.
+    param_search: String,
+    plugin_autoload: bool,
+    plugin_autoload_tried: HashSet<(u64, usize)>,
     /// TAP key burst (studio_tap_tempo.rs).
     tap: TapTempo,
     dirty: bool,
@@ -543,7 +549,9 @@ impl Studio {
         install_midnight_ember_theme(&cc.egui_ctx);
         cc.egui_ctx
             .options_mut(|options| options.zoom_with_keyboard = false);
-        Self::with_sample_rate(48_000)
+        let mut studio = Self::with_sample_rate(48_000);
+        studio.plugin_autoload = true;
+        studio
     }
 
     fn with_sample_rate(sample_rate: u32) -> Self {
@@ -814,6 +822,9 @@ impl Studio {
             play_project_start: 0,
             loop_drag: None,
             automation_drag: None,
+            param_search: String::new(),
+            plugin_autoload: false,
+            plugin_autoload_tried: HashSet::new(),
             tap: TapTempo::default(),
             dirty: false,
         };
@@ -1208,6 +1219,9 @@ impl Studio {
             self.prune_effect_params();
         }
         if enable_plugins {
+            // Parameters moved since the last capture live only in the running
+            // workers; keep them in the project before those are replaced.
+            self.capture_moved_plugin_states();
             // Graph rebuild replaces every worker; old control handles would
             // address dead children and must not be reused for state capture.
             self.live_plugin_errors.clear();
@@ -2224,6 +2238,8 @@ impl Studio {
                 } else {
                     daw_core::plugin_state::FORMAT_CLAP
                 };
+                // Values moved before this capture are in the blob it returns.
+                control.take_params_dirty();
                 match control.capture_state(Duration::from_millis(1_200)) {
                     Ok(bytes) if bytes.is_empty() => {
                         // A plugin without opaque state is valid; keep the
@@ -3165,6 +3181,7 @@ include!("studio_sampler.rs");
 include!("studio_output.rs");
 include!("studio_meters.rs");
 include!("studio_automation.rs");
+include!("studio_plugin_params.rs");
 include!("studio_editing.rs");
 include!("studio_library_dnd.rs");
 include!("studio_sidechain.rs");

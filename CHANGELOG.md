@@ -10,6 +10,13 @@
 - Playback, Session and WAV export share one graph; export stays sample-identical to playback with sends, pre-fader sends, group sends and a master chain.
 - Project format version 3 (from ChatGPT/Codex's phase A): version 2 projects open with no returns, no sends and a unity master with no effects.
 
+## 2 December 2026: Plug-in parameters (launch 02A)
+
+- Each CLAP or VST3 plug-in card in the CHANNEL tab now lists the plug-in's parameters, with a search field. Continuous ones get a knob, stepped ones a step slider, and the value text comes from the plug-in itself ("-6.0 dB", "Saw"). Hidden or non-automatable parameters are listed but greyed. Double-click or right-click a knob to reset it.
+- Turning a knob changes the sound while it plays, without restarting anything. When you let go, the plug-in's state is stored in the project, so Undo takes the change back and Save keeps it. Changes the plug-in makes on its own show up in the card within a frame or two.
+- The card loads the plug-in by itself when the engine is idle, so the list is there as soon as you open it.
+- Project files gain one optional field (`last_touched` on a plug-in insert); the format version stays 2 and older projects open unchanged.
+
 ## 1 December 2026: Export through plug-ins (maturity 3, stage 03c)
 
 - Arrangement WAV export now processes every enabled CLAP/VST3 instrument and effect in the same track, group, sidechain and automation graph used by playback. Export asks running workers for their current opaque state, then restores that state into fresh isolated instances; it does not borrow or disturb the playback instances.

@@ -14,3 +14,8 @@ daw-engine = { path = "../daw-engine" }
 vst = { version = "0.4.0", features = ["disable_deprecation_warning"] }
 clack-host = "0.2.0"
 clap-sys = "0.5.0"
+
+[dev-dependencies]
+# In-tree CLAP test plug-in (GPL-3.0-or-later); built as a shared object
+# for the parameter tests.
+rusty-test-clap = { path = "tests/fixtures/rusty-test-clap" }

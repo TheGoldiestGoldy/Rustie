@@ -140,6 +140,7 @@ fn full_project() -> Project {
             PluginStateBlob::from_bytes("clap", "org.surge-synth-team.surge-xt", 48_000, b"state")
                 .unwrap(),
         ),
+        last_touched: None,
     });
 
     let mut vocal = Track::new(6, "Vocal", TrackKind::Audio);
