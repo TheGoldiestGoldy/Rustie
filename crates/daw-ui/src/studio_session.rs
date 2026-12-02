@@ -363,7 +363,8 @@ impl Studio {
                     painter.text(header.min + Vec2::new(12.0, 30.0),
                         egui::Align2::LEFT_TOP,
                         format!("{:02} {}", track_idx + 1, match track.kind {
-                            TrackKind::Midi => "MIDI", TrackKind::Group => "GROUP BUS", _ => "AUDIO",
+                            TrackKind::Midi => "MIDI", TrackKind::Group => "GROUP BUS",
+                            TrackKind::Return => "RETURN", _ => "AUDIO",
                         }),
                         eg_mono(9.0), if is_selected_track { EG_EMBER } else { EG_ASH });
                     eg_segment_meter(&painter, Rect::from_min_size(

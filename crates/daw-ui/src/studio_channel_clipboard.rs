@@ -33,9 +33,9 @@ fn channel_clipboard_menu(
     action: &mut Option<TrackAction>,
 ) {
     let copy_help = if kind == TrackKind::Group {
-        "Copy this channel with its clips, instrument, effects, plug-in settings, mixer settings and automation. Groups copy as an empty bus."
+        "Copy this channel with its clips, instrument, effects, plug-in settings, mixer settings, sends and automation. Groups copy as an empty bus."
     } else {
-        "Copy this channel with its clips, instrument, effects, plug-in settings, mixer settings and automation."
+        "Copy this channel with its clips, instrument, effects, plug-in settings, mixer settings, sends and automation."
     };
     if ui
         .add(egui::Button::new("Copy channel").shortcut_text("Ctrl+C"))
@@ -207,6 +207,10 @@ impl Studio {
             self.status = "Track limit reached".into();
             return false;
         }
+        if source.kind == TrackKind::Return && self.project.next_return_name().is_none() {
+            self.status = format!("A project has at most {} returns", daw_core::MAX_RETURNS);
+            return false;
+        }
         if self.clip_count().saturating_add(source.clips.len()) > MAX_CLIPS {
             self.error = Some(format!("Maximum {MAX_CLIPS} clips"));
             return false;
@@ -254,6 +258,13 @@ impl Studio {
         {
             copy.group_id = None;
         }
+        // Sends are copied; a send to a return that is gone is dropped.
+        copy.sends.retain(|send| {
+            self.project
+                .tracks
+                .iter()
+                .any(|track| track.id == send.return_id && track.kind == TrackKind::Return)
+        });
         // Session slots need scenes that still exist.
         let scenes = self
             .project
@@ -359,6 +370,7 @@ mod channel_clipboard_tests {
             class_id: "x".into(),
             enabled: false,
             state: None,
+            last_touched: None,
         }];
         let mut lane = daw_core::AutomationLane::new(daw_core::AutomationTarget::Volume);
         lane.set_point(MusicalTime::from_ticks(PPQ), 0.5);

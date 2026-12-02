@@ -2,6 +2,7 @@
 //! A worker thread owns child-process stdin/stdout; the callback owns ONLY
 //! the ring endpoints and does not block, allocate, lock, or invoke plugin code.
 use crate::graph::StereoFrame;
+use crate::plugin_params::{LIVE_PARAM_CAPACITY, LiveParamEvent, PluginParamTable};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::{
     Arc, Condvar, Mutex,
@@ -110,6 +111,9 @@ pub struct LiveAudioBlock {
     pub frames: [StereoFrame; LIVE_BLOCK],
     pub midi_count: u8,
     pub midi: [LiveMidiEvent; LIVE_MIDI_CAPACITY],
+    /// Sample-stamped parameter changes for this block, in offset order.
+    pub param_count: u8,
+    pub params: [LiveParamEvent; LIVE_PARAM_CAPACITY],
 }
 
 impl LiveAudioBlock {
@@ -119,9 +123,26 @@ impl LiveAudioBlock {
             frames: [StereoFrame::ZERO; LIVE_BLOCK],
             midi_count: 0,
             midi: [LiveMidiEvent::default(); LIVE_MIDI_CAPACITY],
+            param_count: 0,
+            params: [LiveParamEvent::default(); LIVE_PARAM_CAPACITY],
         }
     }
+
+    /// The parameter events this block carries.
+    pub fn param_events(&self) -> &[LiveParamEvent] {
+        &self.params[..usize::from(self.param_count).min(LIVE_PARAM_CAPACITY)]
+    }
 }
+
+/// A parameter value the UI sets on a running insert (normalized 0..=1).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LiveParamChange {
+    pub id: u32,
+    pub value: f64,
+}
+
+/// UI → audio thread parameter ring depth per insert.
+const PARAM_QUEUE: usize = 256;
 
 /// Control side of an isolated worker. It is used only by UI/worker threads —
 /// never by the audio callback — so a mutex and condition variable are safe.
@@ -133,6 +154,12 @@ pub struct LivePluginControl {
     state_slot: StateExchange,
     latency_samples: Arc<AtomicU32>,
     tail_samples: Arc<AtomicU32>,
+    /// Parameter list and current values, filled by the worker bridge.
+    params: Arc<Mutex<PluginParamTable>>,
+    /// Producer end of the insert's lock-free UI → audio parameter ring.
+    /// Only UI threads lock it; the audio callback owns the consumer.
+    param_sender: Arc<Mutex<Producer<LiveParamChange>>>,
+    refresh_request: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for LivePluginControl {
@@ -187,6 +214,53 @@ impl LivePluginControl {
         self.latency_samples.store(latency, Ordering::Relaxed);
         self.tail_samples.store(tail, Ordering::Relaxed);
     }
+
+    /// Set a parameter from the UI (normalized 0..=1). The value travels the
+    /// insert's lock-free ring to the audio thread, which stamps it into the
+    /// next plug-in block. Returns false when the ring is full.
+    pub fn set_param(&self, id: u32, value: f64) -> bool {
+        let value = if value.is_finite() {
+            value.clamp(0.0, 1.0)
+        } else {
+            return false;
+        };
+        let sent = self
+            .param_sender
+            .lock()
+            .is_ok_and(|mut ring| ring.push(LiveParamChange { id, value }).is_ok());
+        if sent && let Ok(mut table) = self.params.lock() {
+            table.set_local(id, value);
+        }
+        sent
+    }
+
+    /// Run `read` on the current parameter table (UI thread).
+    pub fn with_params<R>(&self, read: impl FnOnce(&PluginParamTable) -> R) -> Option<R> {
+        self.params.lock().ok().map(|table| read(&table))
+    }
+
+    /// Bridge side: replace or update the table.
+    pub fn update_params(&self, update: impl FnOnce(&mut PluginParamTable)) {
+        if let Ok(mut table) = self.params.lock() {
+            update(&mut table);
+        }
+    }
+
+    /// Ask the worker to report every value that moved on its own.
+    pub fn request_param_refresh(&self) {
+        self.refresh_request.store(true, Ordering::Release);
+    }
+
+    pub fn take_param_refresh(&self) -> bool {
+        self.refresh_request.swap(false, Ordering::AcqRel)
+    }
+
+    /// Whether a value moved since the last call (then clear the mark).
+    pub fn take_params_dirty(&self) -> bool {
+        self.params
+            .lock()
+            .is_ok_and(|mut table| std::mem::take(&mut table.dirty))
+    }
 }
 
 pub struct LivePluginEffect {
@@ -195,6 +269,9 @@ pub struct LivePluginEffect {
     pending_input: [StereoFrame; LIVE_BLOCK],
     pending_midi: [LiveMidiEvent; LIVE_MIDI_CAPACITY],
     pending_midi_count: u8,
+    param_input: Consumer<LiveParamChange>,
+    pending_params: [LiveParamEvent; LIVE_PARAM_CAPACITY],
+    pending_param_count: u8,
     selected_output: Option<LiveAudioBlock>,
     next_output: Option<LiveAudioBlock>,
     dry: [StereoFrame; LIVE_DELAY],
@@ -273,6 +350,55 @@ impl LivePluginEffect {
         self.pending_midi_count += 1;
     }
 
+    /// Set parameter `id` to a normalized value at the current frame. The
+    /// change reaches the plug-in at this frame's offset inside its block.
+    /// A second change of the same parameter at the same frame replaces the
+    /// first. Allocation-free; drops (and counts) events past capacity.
+    pub fn param(&mut self, id: u32, value: f64) {
+        if !value.is_finite() {
+            return;
+        }
+        let offset = (self.position % LIVE_BLOCK as u64) as u8;
+        self.push_param(LiveParamEvent {
+            offset,
+            id,
+            value: value.clamp(0.0, 1.0),
+        });
+    }
+
+    fn push_param(&mut self, event: LiveParamEvent) -> bool {
+        let count = usize::from(self.pending_param_count);
+        if let Some(existing) = self.pending_params[..count]
+            .iter_mut()
+            .find(|pending| pending.id == event.id && pending.offset == event.offset)
+        {
+            existing.value = event.value;
+            return true;
+        }
+        if count == LIVE_PARAM_CAPACITY {
+            self.missed_blocks.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        self.pending_params[count] = event;
+        self.pending_param_count += 1;
+        true
+    }
+
+    /// Move UI parameter changes into the block being assembled. Called at
+    /// the first frame of each block; leaves the rest queued when full.
+    fn drain_ui_params(&mut self) {
+        while usize::from(self.pending_param_count) < LIVE_PARAM_CAPACITY {
+            let Ok(change) = self.param_input.pop() else {
+                break;
+            };
+            self.push_param(LiveParamEvent {
+                offset: 0,
+                id: change.id,
+                value: change.value,
+            });
+        }
+    }
+
     pub fn note_on(&mut self, note: u8, velocity: u8) {
         self.midi(0, LiveMidiMessage::NoteOn(note, velocity));
     }
@@ -290,6 +416,9 @@ impl LivePluginEffect {
     /// never an unaligned immediate bypass. Late plugin blocks are discarded.
     pub fn process(&mut self, input: StereoFrame) -> StereoFrame {
         let input_index = self.position as usize % LIVE_BLOCK;
+        if input_index == 0 {
+            self.drain_ui_params();
+        }
         self.pending_input[input_index] = input;
         if input_index + 1 == LIVE_BLOCK {
             let block = LiveAudioBlock {
@@ -297,9 +426,20 @@ impl LivePluginEffect {
                 frames: self.pending_input,
                 midi_count: self.pending_midi_count,
                 midi: self.pending_midi,
+                param_count: self.pending_param_count,
+                params: self.pending_params,
             };
             self.pending_midi_count = 0;
+            self.pending_param_count = 0;
             if let Err(rtrb::PushError::Full(block)) = self.to_worker.push(block) {
+                // A lost parameter change would leave the plug-in at a stale
+                // value: carry them to frame zero of the next block.
+                for event in block.param_events() {
+                    self.push_param(LiveParamEvent {
+                        offset: 0,
+                        ..*event
+                    });
+                }
                 // Carry a panic at frame zero of the next admitted block if
                 // this block may have contained a lost note or pedal release.
                 if block.midi_count != 0 {
@@ -385,6 +525,10 @@ impl LivePluginEffect {
             .saturating_add(self.position / LIVE_BLOCK as u64 + LIVE_QUEUE_BLOCKS as u64 + 2);
         self.pending_input.fill(StereoFrame::ZERO);
         self.pending_midi_count = 0;
+        // Parameter changes still apply after a seek: at the new block start.
+        for event in &mut self.pending_params[..usize::from(self.pending_param_count)] {
+            event.offset = 0;
+        }
         self.position = 0;
         self.all_notes_off();
         self.dry.fill(StereoFrame::ZERO);
@@ -426,11 +570,15 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
     let (output_tx, output_rx) = RingBuffer::new(LIVE_QUEUE_BLOCKS);
     let stop = Arc::new(AtomicBool::new(false));
     let missed_blocks = Arc::new(AtomicU64::new(0));
+    let (param_tx, param_rx) = RingBuffer::new(PARAM_QUEUE);
     let control = LivePluginControl {
         state_request: Arc::new(AtomicBool::new(false)),
         state_slot: Arc::new((Mutex::new(None), Condvar::new())),
         latency_samples: Arc::new(AtomicU32::new(0)),
         tail_samples: Arc::new(AtomicU32::new(0)),
+        params: Arc::new(Mutex::new(PluginParamTable::default())),
+        param_sender: Arc::new(Mutex::new(param_tx)),
+        refresh_request: Arc::new(AtomicBool::new(false)),
     };
     let rt = LivePluginEffect {
         to_worker: input_tx,
@@ -438,6 +586,9 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         pending_input: [StereoFrame::ZERO; LIVE_BLOCK],
         pending_midi: [LiveMidiEvent::default(); LIVE_MIDI_CAPACITY],
         pending_midi_count: 0,
+        param_input: param_rx,
+        pending_params: [LiveParamEvent::default(); LIVE_PARAM_CAPACITY],
+        pending_param_count: 0,
         selected_output: None,
         next_output: None,
         dry: [StereoFrame::ZERO; LIVE_DELAY],
@@ -747,5 +898,78 @@ mod offline_wait_tests {
         assert_eq!(missed.load(Ordering::Relaxed), 0);
         drop(effect);
         bridge.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod live_param_tests {
+    use super::*;
+
+    #[test]
+    fn ui_and_sample_stamped_params_reach_the_block_in_place() {
+        let (mut effect, mut worker) = live_plugin_pair();
+        let control = worker.control();
+        assert!(control.set_param(4, 0.75));
+        for frame in 0..LIVE_BLOCK {
+            if frame == 37 {
+                effect.param(9, 0.5);
+                // Same frame, same parameter: the later value wins.
+                effect.param(9, 0.25);
+            }
+            effect.process(StereoFrame::ZERO);
+        }
+        let block = worker.recv().unwrap();
+        assert_eq!(
+            block.param_events(),
+            [
+                LiveParamEvent {
+                    offset: 0,
+                    id: 4,
+                    value: 0.75
+                },
+                LiveParamEvent {
+                    offset: 37,
+                    id: 9,
+                    value: 0.25
+                },
+            ]
+        );
+        // Out-of-range and non-finite values never reach a plug-in.
+        assert!(!control.set_param(1, f64::NAN));
+        effect.param(2, 4.0);
+        for _ in 0..LIVE_BLOCK {
+            effect.process(StereoFrame::ZERO);
+        }
+        assert_eq!(worker.recv().unwrap().param_events()[0].value, 1.0);
+    }
+
+    #[test]
+    fn parameter_changes_survive_a_full_queue_and_a_seek() {
+        let (mut effect, mut worker) = live_plugin_pair();
+        for _ in 0..LIVE_QUEUE_BLOCKS * LIVE_BLOCK {
+            effect.process(StereoFrame::ZERO);
+        }
+        for _ in 0..90 {
+            effect.process(StereoFrame::ZERO);
+        }
+        effect.param(3, 0.4);
+        for _ in 90..LIVE_BLOCK {
+            effect.process(StereoFrame::ZERO);
+        }
+        // That block was refused (queue full): its change is carried over.
+        while worker.recv().is_some() {}
+        effect.reset();
+        for _ in 0..LIVE_BLOCK {
+            effect.process(StereoFrame::ZERO);
+        }
+        let block = worker.recv().unwrap();
+        assert_eq!(
+            block.param_events(),
+            [LiveParamEvent {
+                offset: 0,
+                id: 3,
+                value: 0.4
+            }]
+        );
     }
 }

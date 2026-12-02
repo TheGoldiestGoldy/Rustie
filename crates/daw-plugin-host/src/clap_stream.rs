@@ -5,12 +5,17 @@
 //!                    then for instruments `count:u8` + 64 x (offset,data1,data2,channel/kind)
 //!   child -> parent: `status:u8`, 128-frame interleaved stereo f32 audio,
 //!                    then if status bit 0 is set `len:u32` + native state bytes
-//!   startup: child writes b"R" + reported latency u32 + tail u32 before blocks.
+//!   startup: child writes b"R" + reported latency u32 + tail u32 before blocks,
+//!            then the parameter list (see `daw_engine::plugin_params`).
+//!   opcode bit 1: a parameter event packet follows; bit 2: report moved values.
+//!   status bit 2: a parameter value report follows the audio (and state).
 //!
 //! opcode bit 0 asks for a state snapshot on this block. The plugin still runs
 //! only in this supervised child, never in the DAW audio callback. No stdout
 //! logging is allowed: every byte after the readiness prefix is audio/state.
-use clack_host::events::event_types::{MidiEvent, NoteChokeEvent, NoteOffEvent, NoteOnEvent};
+use clack_host::events::event_types::{
+    MidiEvent, NoteChokeEvent, NoteOffEvent, NoteOnEvent, ParamValueEvent,
+};
 use clack_host::extensions::prelude::*;
 use clack_host::factory::plugin::PluginFactory;
 use clack_host::prelude::*;
@@ -19,12 +24,19 @@ use clap_sys::{
     ext::{
         latency::{CLAP_EXT_LATENCY, clap_plugin_latency},
         note_ports::{CLAP_EXT_NOTE_PORTS, CLAP_NOTE_DIALECT_MIDI, clap_plugin_note_ports},
+        params::{
+            CLAP_EXT_PARAMS, CLAP_PARAM_IS_AUTOMATABLE, CLAP_PARAM_IS_BYPASS, CLAP_PARAM_IS_HIDDEN,
+            CLAP_PARAM_IS_READONLY, CLAP_PARAM_IS_STEPPED, clap_param_info, clap_plugin_params,
+        },
         state::{CLAP_EXT_STATE, clap_plugin_state},
         tail::{CLAP_EXT_TAIL, clap_plugin_tail},
     },
     plugin::clap_plugin,
 };
 use daw_engine::live_plugin::{LIVE_MIDI_PACKET_BYTES, LiveMidiEvent, LiveMidiMessage};
+use daw_engine::plugin_params::{
+    OPCODE_REFRESH, PluginParamInfo, PluginParamValue, flags as param_flags,
+};
 use std::{
     ffi::CStr,
     fs,
@@ -195,6 +207,158 @@ fn deliver_midi(events: &mut EventBuffer, event: LiveMidiEvent, raw_midi: bool) 
     }
 }
 
+/// Host-side view of the CLAP params extension. Main-thread calls only; this
+/// worker's single thread is both the plug-in's main and audio thread, and
+/// never calls the two at once.
+#[derive(Copy, Clone)]
+struct PluginParamsExt(RawExtension<PluginExtensionSide, clap_plugin_params>);
+
+// SAFETY: CLAP_EXT_PARAMS identifies the ABI-compatible clap_plugin_params table.
+unsafe impl Extension for PluginParamsExt {
+    const IDENTIFIERS: &[&CStr] = &[CLAP_EXT_PARAMS];
+    type ExtensionSide = PluginExtensionSide;
+
+    unsafe fn from_raw(raw: RawExtension<Self::ExtensionSide>) -> Self {
+        Self(unsafe { raw.cast() })
+    }
+}
+
+fn c_text(raw: &[std::ffi::c_char]) -> String {
+    let bytes: Vec<u8> = raw
+        .iter()
+        .take_while(|c| **c != 0)
+        .map(|c| *c as u8)
+        .collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+impl PluginParamsExt {
+    fn table(&self) -> &clap_plugin_params {
+        // SAFETY: the extension table belongs to the plug-in instance this
+        // worker owns for its whole run; it is only read, never stored past it.
+        unsafe { self.0.as_ptr().as_ref() }
+    }
+
+    /// Every parameter with its current value and text.
+    fn list(self, plugin: *const clap_plugin) -> Vec<(PluginParamInfo, PluginParamValue)> {
+        let table = self.table();
+        let (Some(count), Some(get_info)) = (table.count, table.get_info) else {
+            return Vec::new();
+        };
+        // SAFETY: `plugin` is the live instance on its main thread.
+        let count = unsafe { count(plugin) }.min(65_536);
+        let mut out = Vec::with_capacity(count as usize);
+        for index in 0..count {
+            let mut raw = std::mem::MaybeUninit::<clap_param_info>::zeroed();
+            // SAFETY: the plug-in fills the info struct; it is read only when
+            // the call reports success.
+            if !unsafe { get_info(plugin, index, raw.as_mut_ptr()) } {
+                continue;
+            }
+            // SAFETY: get_info returned true, so the struct is initialized.
+            let raw = unsafe { raw.assume_init() };
+            let mut flags = 0;
+            for (clap, ours) in [
+                (CLAP_PARAM_IS_AUTOMATABLE, param_flags::AUTOMATABLE),
+                (CLAP_PARAM_IS_STEPPED, param_flags::STEPPED),
+                (CLAP_PARAM_IS_HIDDEN, param_flags::HIDDEN),
+                (CLAP_PARAM_IS_READONLY, param_flags::READ_ONLY),
+                (CLAP_PARAM_IS_BYPASS, param_flags::BYPASS),
+            ] {
+                if raw.flags & clap != 0 {
+                    flags |= ours;
+                }
+            }
+            let stepped = flags & param_flags::STEPPED != 0;
+            let span = raw.max_value - raw.min_value;
+            let info = PluginParamInfo {
+                id: raw.id,
+                name: c_text(&raw.name),
+                module: c_text(&raw.module),
+                min: raw.min_value,
+                max: raw.max_value,
+                default: raw.default_value,
+                flags,
+                steps: if stepped && span.is_finite() && span > 0.0 {
+                    span.round().min(f64::from(u32::MAX)) as u32
+                } else {
+                    0
+                },
+            };
+            let plain = self.value(plugin, raw.id).unwrap_or(raw.default_value);
+            let value = PluginParamValue {
+                id: raw.id,
+                value: info.to_normalized(plain),
+                text: self.text(plugin, raw.id, plain),
+            };
+            out.push((info, value));
+        }
+        out
+    }
+
+    fn value(self, plugin: *const clap_plugin, id: u32) -> Option<f64> {
+        let get = self.table().get_value?;
+        let mut value = 0.0;
+        // SAFETY: live instance, main thread, valid out pointer.
+        (unsafe { get(plugin, id, &mut value) } && value.is_finite()).then_some(value)
+    }
+
+    fn text(self, plugin: *const clap_plugin, id: u32, plain: f64) -> String {
+        let Some(to_text) = self.table().value_to_text else {
+            return format!("{plain:.3}");
+        };
+        let mut buffer = [0 as std::ffi::c_char; 64];
+        // SAFETY: the buffer and its capacity are valid for the call.
+        if unsafe { to_text(plugin, id, plain, buffer.as_mut_ptr(), buffer.len() as u32) } {
+            buffer[63] = 0;
+            c_text(&buffer)
+        } else {
+            format!("{plain:.3}")
+        }
+    }
+}
+
+/// Values a block moved (set by Rusty or by the plug-in) or, on a refresh
+/// request, every value that differs from the last report.
+fn clap_param_report(
+    ext: Option<PluginParamsExt>,
+    plugin: *const clap_plugin,
+    infos: &std::collections::HashMap<u32, PluginParamInfo>,
+    touched: &[(u32, f64)],
+    refresh: bool,
+    reported: &mut crate::stream_params::Reported,
+) -> Vec<PluginParamValue> {
+    let Some(ext) = ext else {
+        return Vec::new();
+    };
+    let mut ids: Vec<(u32, Option<f64>)> = touched.iter().map(|(id, v)| (*id, Some(*v))).collect();
+    if refresh {
+        ids.extend(infos.keys().map(|id| (*id, None)));
+    }
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (id, fallback) in ids {
+        let Some(info) = infos.get(&id) else { continue };
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(plain) = ext.value(plugin, id).or(fallback) else {
+            continue;
+        };
+        let value = info.to_normalized(plain);
+        if !reported.changed(id, value) {
+            continue;
+        }
+        reported.remember(id, value);
+        out.push(PluginParamValue {
+            id,
+            value,
+            text: ext.text(plugin, id, plain),
+        });
+    }
+    out
+}
+
 /// Minimal host-side view of CLAP's optional latency extension.
 #[derive(Copy, Clone)]
 struct PluginLatencyExt(RawExtension<PluginExtensionSide, clap_plugin_latency>);
@@ -349,6 +513,7 @@ fn run_mode(
         .unwrap_or(0);
 
     let shared = plugin.plugin_shared_handle();
+    let params_ext = shared.get_extension::<PluginParamsExt>();
     let raw_midi = instrument
         && shared
             .get_extension::<PluginNotePorts>()
@@ -392,6 +557,20 @@ fn run_mode(
     output
         .flush()
         .map_err(|e| format!("Flush CLAP worker readiness: {e}"))?;
+    let param_list = params_ext
+        .map(|ext| ext.list(processor.shared_plugin_handle().as_raw()))
+        .unwrap_or_default();
+    crate::stream_params::write_list(&mut output, &param_list)?;
+    let mut reported = crate::stream_params::Reported::default();
+    for (_, value) in &param_list {
+        reported.remember(value.id, value.value);
+    }
+    let infos: std::collections::HashMap<u32, PluginParamInfo> = param_list
+        .into_iter()
+        .map(|(info, _)| (info.id, info))
+        .collect();
+    let mut param_events = Vec::with_capacity(daw_engine::plugin_params::LIVE_PARAM_CAPACITY);
+    let mut touched = Vec::new();
 
     loop {
         let mut opcode = [0_u8; 1];
@@ -437,6 +616,29 @@ fn run_mode(
             for event in LiveMidiEvent::decode_packet(&midi_bytes)? {
                 deliver_midi(&mut in_events, event?, raw_midi);
             }
+        }
+        crate::stream_params::read_events(opcode[0], &mut input, &mut param_events)?;
+        touched.clear();
+        for event in &param_events {
+            let Some(info) = infos.get(&event.id) else {
+                continue;
+            };
+            let Some(id) = clack_host::utils::ClapId::from_raw(event.id) else {
+                continue;
+            };
+            let plain = info.to_plain(event.value);
+            in_events.push(&ParamValueEvent::new(
+                u32::from(event.offset),
+                id,
+                Pckn::match_all(),
+                plain,
+            ));
+            touched.push((event.id, plain));
+        }
+        if !param_events.is_empty() {
+            // CLAP wants one list in time order; MIDI and parameter events
+            // arrive as two sorted runs.
+            in_events.sort();
         }
         if instrument {
             let ins = in_ports.with_input_buffers(std::iter::empty::<
@@ -497,7 +699,27 @@ fn run_mode(
             }
         }
 
+        for event in out_events.iter() {
+            if let Some(change) = event.as_event::<ParamValueEvent>()
+                && let Some(id) = change.param_id()
+            {
+                touched.push((id.get(), change.value()));
+            }
+        }
+        let report = clap_param_report(
+            params_ext,
+            processor.shared_plugin_handle().as_raw(),
+            &infos,
+            &touched,
+            opcode[0] & OPCODE_REFRESH != 0,
+            &mut reported,
+        );
+        let report = crate::stream_params::report_bytes(&report);
+
         let mut status = 0_u8;
+        if report.is_some() {
+            status |= crate::stream_params::STATUS;
+        }
         let mut saved_state = Vec::new();
         if opcode[0] & 1 != 0 {
             match state_ext {
@@ -530,6 +752,11 @@ fn run_mode(
             output
                 .write_all(&saved_state)
                 .map_err(|e| format!("Write live CLAP state: {e}"))?;
+        }
+        if let Some(report) = &report {
+            output
+                .write_all(report)
+                .map_err(|e| format!("Write live CLAP parameters: {e}"))?;
         }
         // StdoutLock is buffered when connected to a pipe. Without flushing
         // each fixed block the parent waits for 128 samples while this child

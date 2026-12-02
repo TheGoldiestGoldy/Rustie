@@ -885,7 +885,17 @@ pub struct Route {
     pub from: u32,
     pub to: u32,
     pub gain: f32,
+    /// Take the source's post-effects, pre-fader signal (a pre-fader send)
+    /// instead of its post-fader output.
+    pub pre_fader: bool,
 }
+
+/// Route-gain changes (`set_route_gain`) glide by at most this many dB per
+/// sample, so a send knob never clicks: 0 dB to -60 dB takes 600 samples.
+pub const ROUTE_RAMP_DB_PER_SAMPLE: f32 = 0.1;
+/// Below this linear gain (-80 dB) a ramping route jumps straight to its
+/// target, so a ramp to or from silence ends instead of creeping forever.
+const ROUTE_RAMP_FLOOR: f32 = 1.0e-4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GraphError {
@@ -977,8 +987,40 @@ impl DelayLine {
 struct Edge {
     source: usize,
     destination: usize,
+    /// Gain applied to the current sample; glides toward `target`.
     gain: f32,
+    target: f32,
+    /// Reads the source's pre-fader signal (`key_out`) instead of `node_out`.
+    pre_fader: bool,
     delay: DelayLine,
+}
+
+impl Edge {
+    /// This sample's gain, then one ramp step toward the target. The same
+    /// call in the frame and block paths keeps them bit-identical.
+    #[inline]
+    fn next_gain(&mut self) -> f32 {
+        let gain = self.gain;
+        if gain != self.target {
+            let step = 10_f32.powf(ROUTE_RAMP_DB_PER_SAMPLE / 20.0);
+            self.gain = if self.target > gain {
+                let up = if gain < ROUTE_RAMP_FLOOR {
+                    ROUTE_RAMP_FLOOR
+                } else {
+                    gain * step
+                };
+                up.min(self.target)
+            } else {
+                let down = gain / step;
+                if down < ROUTE_RAMP_FLOOR || down < self.target {
+                    self.target
+                } else {
+                    down
+                }
+            };
+        }
+        gain
+    }
 }
 
 pub struct AudioGraph {
@@ -1262,9 +1304,10 @@ impl AudioGraph {
             self.nodes.iter().position(|n| n.id == from),
             self.nodes.iter().position(|n| n.id == to),
         ) {
+            // Ramped per sample (`Edge::next_gain`): no recompile, no click.
             for &edge in &self.outgoing[a] {
                 if self.edges[edge].destination == b {
-                    self.edges[edge].gain = gain.clamp(0.0, 4.0);
+                    self.edges[edge].target = gain.clamp(0.0, 4.0);
                 }
             }
         }
@@ -1637,6 +1680,8 @@ impl AudioGraph {
                 let key = self.key_delays[destination][route].process(result);
                 self.keys[destination].frames[slot].add(key);
             }
+            // The same tap feeds pre-fader sends.
+            let pre_fader = result;
             result.left *= node.gain * if node.pan > 0.0 { 1.0 - node.pan } else { 1.0 };
             result.right *= node.gain * if node.pan < 0.0 { 1.0 + node.pan } else { 1.0 };
             self.scratch[index] = result;
@@ -1646,7 +1691,9 @@ impl AudioGraph {
             }
             for &edge_id in &self.outgoing[index] {
                 let edge = &mut self.edges[edge_id];
-                let signal = edge.delay.process(result.scaled(edge.gain));
+                let input = if edge.pre_fader { pre_fader } else { result };
+                let gain = edge.next_gain();
+                let signal = edge.delay.process(input.scaled(gain));
                 self.scratch[edge.destination].add(signal);
             }
         }
@@ -1726,8 +1773,14 @@ impl BlockJob {
                 let mut result = StereoFrame::ZERO;
                 for &edge_id in incoming {
                     let edge = &mut *self.edges.add(edge_id);
-                    let input = *self.node_out.add(edge.source * MAX_BLOCK + i);
-                    result.add(edge.delay.process(input.scaled(edge.gain)));
+                    let input = if edge.pre_fader {
+                        let block = *self.key_out_index.add(edge.source);
+                        *self.key_out.add(block * MAX_BLOCK + i)
+                    } else {
+                        *self.node_out.add(edge.source * MAX_BLOCK + i)
+                    };
+                    let gain = edge.next_gain();
+                    result.add(edge.delay.process(input.scaled(gain)));
                 }
                 let (gate, lane_audio) = if let Some(session) = &mut node.session {
                     if self.with_audio {
@@ -1824,7 +1877,24 @@ impl GraphBuilder {
     }
 
     pub fn route(&mut self, from: u32, to: u32, gain: f32) -> &mut Self {
-        self.routes.push(Route { from, to, gain });
+        self.routes.push(Route {
+            from,
+            to,
+            gain,
+            pre_fader: false,
+        });
+        self
+    }
+
+    /// Route `from`'s post-effects, pre-fader signal (the sidechain tap) to
+    /// `to`: a pre-fader send. The source's fader and pan do not touch it.
+    pub fn route_pre_fader(&mut self, from: u32, to: u32, gain: f32) -> &mut Self {
+        self.routes.push(Route {
+            from,
+            to,
+            gain,
+            pre_fader: true,
+        });
         self
     }
 
@@ -1925,7 +1995,7 @@ impl GraphBuilder {
             }
             degrees[b] += 1;
             outgoing[a].push(routes.len());
-            routes.push((a, b, route.gain));
+            routes.push((a, b, route.gain, route.pre_fader));
         }
         let mut key_pairs = vec![Vec::<(usize, usize)>::new(); count];
         let mut keys = vec![KeyInputs::default(); count];
@@ -1989,7 +2059,7 @@ impl GraphBuilder {
                 return Err(GraphError::ExcessiveLatency);
             }
             for &edge_index in &outgoing[a] {
-                let (_, b, _) = routes[edge_index];
+                let (_, b, _, _) = routes[edge_index];
                 input[b] = input[b].max(arrival[a]);
                 audio_input[b] = audio_input[b].max(arrival[a]);
             }
@@ -2002,7 +2072,7 @@ impl GraphBuilder {
             .collect();
         // Each destination is aligned to the slowest incoming path.
         let mut edges = Vec::with_capacity(routes.len());
-        for (a, b, gain) in routes {
+        for (a, b, gain, pre_fader) in routes {
             let destination_input_latency = arrival[b]
                 .checked_sub(self.nodes[b].latency_samples)
                 .ok_or(GraphError::ExcessiveLatency)?;
@@ -2014,6 +2084,8 @@ impl GraphBuilder {
                 source: a,
                 destination: b,
                 gain,
+                target: gain,
+                pre_fader,
                 delay: DelayLine::new(compensation),
             });
         }
@@ -2035,7 +2107,9 @@ impl GraphBuilder {
         let mut key_out_index = vec![NO_KEY; count];
         let mut key_sources = 0;
         for (from, list) in key_pairs.iter().enumerate() {
-            if !list.is_empty() {
+            // Pre-fader sends read the same post-effects, pre-fader block.
+            let pre_fader_source = outgoing[from].iter().any(|&edge| edges[edge].pre_fader);
+            if !list.is_empty() || pre_fader_source {
                 key_out_index[from] = key_sources;
                 key_sources += 1;
             }
@@ -2635,6 +2709,125 @@ mod tests {
         assert_eq!(g.delay_for_route(1, 3), Some(32));
         assert_eq!(g.delay_for_route(2, 3), Some(0));
         assert_eq!(g.delay_for_route(1, 2), Some(0));
+    }
+
+    #[test]
+    fn senders_with_512_samples_of_latency_arrive_aligned_at_a_return() {
+        let mut builder = GraphBuilder::new(48_000);
+        let mut slow = NodeSpec::audio(1, Source::Silence);
+        slow.latency_samples = 512;
+        builder
+            .add_node(slow)
+            .add_node(NodeSpec::audio(2, Source::Silence))
+            .add_node(NodeSpec::returns(3))
+            .add_node(NodeSpec::master(4));
+        builder.route(1, 3, 0.5).route(2, 3, 0.5).route(3, 4, 1.0);
+        let graph = builder.build().unwrap();
+        assert_eq!(graph.delay_for_route(1, 3), Some(0));
+        assert_eq!(graph.delay_for_route(2, 3), Some(512));
+    }
+
+    /// A source that plays a constant 0.5 on both channels, fader `gain`,
+    /// feeding return 2 only (not the master), so the master hears just the
+    /// send. `pre` picks a pre-fader send.
+    fn constant_send_graph(gain: f32, pre: bool) -> AudioGraph {
+        let mut source = NodeSpec::audio(
+            1,
+            Source::Samples {
+                frames: vec![
+                    StereoFrame {
+                        left: 0.5,
+                        right: 0.5
+                    };
+                    16_384
+                ]
+                .into(),
+                start_frame: 0,
+            },
+        );
+        source.gain = gain;
+        let mut builder = GraphBuilder::new(48_000);
+        builder
+            .add_node(source)
+            .add_node(NodeSpec::returns(2))
+            .add_node(NodeSpec::master(3));
+        if pre {
+            builder.route_pre_fader(1, 2, 0.5);
+        } else {
+            builder.route(1, 2, 0.5);
+        }
+        builder.route(2, 3, 1.0);
+        builder.build().unwrap()
+    }
+
+    #[test]
+    fn post_fader_sends_follow_the_fader_and_pre_fader_sends_ignore_it() {
+        for (pre, fader, expected) in [
+            (false, 1.0, 0.25),
+            (false, 0.5, 0.125),
+            (false, 0.0, 0.0),
+            (true, 1.0, 0.25),
+            (true, 0.5, 0.25),
+            (true, 0.0, 0.25),
+        ] {
+            let mut graph = constant_send_graph(fader, pre);
+            let frame = graph.render_frame(10);
+            assert_eq!(frame.left, expected, "pre {pre} fader {fader}");
+            assert_eq!(frame.right, expected, "pre {pre} fader {fader}");
+        }
+    }
+
+    #[test]
+    fn route_gain_changes_glide_at_most_one_db_per_sample() {
+        for pre in [false, true] {
+            let mut graph = constant_send_graph(1.0, pre);
+            let mut previous = graph.render_frame(0).left;
+            let mut frame = 1;
+            // Up, down to silence, back up from silence, small nudges.
+            for target in [1.0_f32, 0.0, 0.7, 0.69, 0.05, 1.0] {
+                graph.set_route_gain(1, 2, target);
+                for _ in 0..2_000 {
+                    let now = graph.render_frame(frame).left;
+                    frame += 1;
+                    if previous > 1.0e-4 && now > 1.0e-4 {
+                        let step_db = 20.0 * (now / previous).log10().abs();
+                        assert!(step_db <= 1.0, "{step_db} dB step at frame {frame}");
+                    }
+                    previous = now;
+                }
+                assert!(
+                    (previous - 0.5 * target).abs() < 1.0e-6,
+                    "ramp to {target} ended at {previous}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pre_fader_sends_and_route_ramps_render_identically_in_blocks() {
+        let build = || {
+            let mut graph = constant_send_graph(0.3, true);
+            graph.set_route_gain(1, 2, 1.0);
+            graph
+        };
+        let (mut per_frame, mut blocked) = (build(), build());
+        let expected: Vec<_> = (0..700)
+            .map(|frame| per_frame.render_frame(frame))
+            .collect();
+        let mut got = Vec::new();
+        let mut frame = 0;
+        for len in [1, 63, MAX_BLOCK, 5].iter().cycle() {
+            if frame >= 700 {
+                break;
+            }
+            let len = (*len).min(700 - frame as usize);
+            let mut out = [StereoFrame::ZERO; MAX_BLOCK];
+            blocked.render_block(frame, &mut out[..len]);
+            got.extend_from_slice(&out[..len]);
+            frame += len as u64;
+        }
+        assert_eq!(got, expected);
+        assert!(expected[699].left > expected[0].left, "the ramp ran");
     }
 
     fn tone(id: u32, frequency_hz: f32) -> NodeSpec {

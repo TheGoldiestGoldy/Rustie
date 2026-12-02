@@ -630,6 +630,7 @@ mod export_tests {
             class_id: name.into(),
             enabled: true,
             state: None,
+            last_touched: None,
         }
     }
 
@@ -747,6 +748,7 @@ mod export_tests {
             class_id: "in.lsp-plug.limiter_stereo".into(),
             enabled: true,
             state: None,
+            last_touched: None,
         }];
 
         let compiled = studio.compiled_plugin_export_graph().unwrap();
@@ -815,6 +817,7 @@ mod export_tests {
             class_id: "in.lsp-plug.limiter_stereo".into(),
             enabled: true,
             state: None,
+            last_touched: None,
         }];
         let schedule = studio.compiled_arrangement_schedule();
 
@@ -895,6 +898,7 @@ mod export_tests {
             class_id,
             enabled: true,
             state: None,
+            last_touched: None,
         });
         track.clips.push(Clip {
             id: 2,

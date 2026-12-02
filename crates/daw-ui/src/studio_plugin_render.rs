@@ -396,6 +396,7 @@ impl Studio {
                         track.live_inserts.clear();
                         track.live_inserts.push(ClapLiveInsert {
                             bundle, class_id, enabled: true, state: None,
+                            last_touched: None,
                         });
                         self.live_plugin_errors.remove(&id);
                         self.dirty = true;

@@ -159,10 +159,18 @@ impl Studio {
             self.status = "Finish the take before changing plug-ins".into();
             return;
         }
+        if self.master_selected() {
+            self.status =
+                "The master takes built-in effects. Put plug-ins on a return or group.".into();
+            return;
+        }
         let Some(track_id) = self.selected_track.filter(|id| {
             self.project.tracks.iter().any(|track| {
                 track.id == *id
-                    && matches!(track.kind, TrackKind::Audio | TrackKind::Group | TrackKind::Midi)
+                    && matches!(
+                        track.kind,
+                        TrackKind::Audio | TrackKind::Group | TrackKind::Midi | TrackKind::Return
+                    )
             })
         }) else {
             self.status = "Select a track to put the plug-in on".into();
@@ -263,6 +271,7 @@ impl Studio {
             class_id,
             enabled: true,
             state: None,
+            last_touched: None,
         };
         if midi {
             match track.live_inserts.first_mut() {

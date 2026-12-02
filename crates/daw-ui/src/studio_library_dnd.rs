@@ -52,6 +52,8 @@ fn library_item_accepts(item: &LibraryItem, kind: Option<TrackKind>) -> bool {
         (LibraryItem::Native(_), _) => false,
         (LibraryItem::Device(..), Some(TrackKind::Midi) | None) => true,
         (LibraryItem::Device(..), _) => false,
+        // The master takes built-in effects only.
+        (LibraryItem::Plugin(_), Some(TrackKind::Master)) => false,
         (LibraryItem::Effect(_) | LibraryItem::Plugin(_), Some(_)) => true,
         (LibraryItem::Effect(_) | LibraryItem::Plugin(_), None) => false,
         (LibraryItem::Sample(_), Some(TrackKind::Audio) | None) => true,
@@ -125,6 +127,7 @@ impl Studio {
         }
         if let Some(id) = target {
             self.selected_track = Some(id);
+            self.master_focus = None;
             self.selected_clip = None;
         }
         match item {

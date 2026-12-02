@@ -339,6 +339,7 @@ impl Studio {
             self.selected_tracks = vec![id];
         }
         self.selected_track = Some(id);
+        self.master_focus = None;
         self.edit_focus = EditFocus::Channel;
     }
 

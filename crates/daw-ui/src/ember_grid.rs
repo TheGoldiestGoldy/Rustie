@@ -716,7 +716,7 @@ fn eg_track_color(kind: TrackKind, index: usize) -> Color32 {
         EG_EMBER_HI,
     ];
     match kind {
-        TrackKind::Group => EG_ASH,
+        TrackKind::Group | TrackKind::Return => EG_ASH,
         _ => PALETTE[index % PALETTE.len()],
     }
 }
