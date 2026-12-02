@@ -22,7 +22,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             pkg-config build-essential libasound2-dev libjack-jackd2-dev \
             libpulse-dev libxkbcommon-dev libwayland-dev libx11-dev \
-            libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev libgl1-mesa-dev
+            libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev libgl1-mesa-dev \
+            xvfb
       # Pinned so a new stable release cannot turn CI red with new lints.
       # Bump deliberately: update the version, fix any new Clippy lints, commit.
       - name: Install Rust 1.97.0
@@ -35,6 +36,9 @@ jobs:
       - name: Strict Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run unit and integration tests
+        # The plug-in editor test starts its own Xvfb; here it must not skip.
+        env:
+          RUSTY_REQUIRE_X11_TEST: "1"
         run: cargo test --workspace --locked
       - name: Audio thread allocation guard (release build)
         run: cargo test -p daw-engine --release --locked --test rt_no_alloc

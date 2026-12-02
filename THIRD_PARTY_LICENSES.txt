@@ -29,7 +29,7 @@ IBM Plex Mono Regular and Medium
   Text: [23b0a9d0c6d3]
 
 
-PART 2. RUST CRATES (292)
+PART 2. RUST CRATES (293)
 ------------------------
 
 ab_glyph 0.2.32
@@ -235,6 +235,12 @@ cfg-if 1.0.5
   LICENSE-MIT: [378f5840b258]
 
 clack-common 0.2.0
+  Licence: MIT OR Apache-2.0
+  Repository: https://github.com/prokopyl/clack
+  LICENSE-APACHE: [bb28c48e3e07]
+  LICENSE-MIT: [5561edd4b992]
+
+clack-extensions 0.2.0
   Licence: MIT OR Apache-2.0
   Repository: https://github.com/prokopyl/clack
   LICENSE-APACHE: [bb28c48e3e07]

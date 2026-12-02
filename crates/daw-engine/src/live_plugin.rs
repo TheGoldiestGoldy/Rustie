@@ -2,11 +2,12 @@
 //! A worker thread owns child-process stdin/stdout; the callback owns ONLY
 //! the ring endpoints and does not block, allocate, lock, or invoke plugin code.
 use crate::graph::StereoFrame;
+use crate::plugin_editor::{EditorCommand, EditorFailure, EditorState};
 use crate::plugin_params::{LIVE_PARAM_CAPACITY, LiveParamEvent, PluginParamTable};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::{
     Arc, Condvar, Mutex,
-    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
 };
 use std::time::Duration;
 
@@ -160,6 +161,12 @@ pub struct LivePluginControl {
     /// Only UI threads lock it; the audio callback owns the consumer.
     param_sender: Arc<Mutex<Producer<LiveParamChange>>>,
     refresh_request: Arc<AtomicBool>,
+    /// Editor command waiting for the bridge (the latest one wins).
+    editor_command: Arc<Mutex<Option<EditorCommand>>>,
+    /// [`EditorState`] as the bridge last heard it.
+    editor_state: Arc<AtomicU8>,
+    /// Why the last open failed ([`EditorFailure`] as u32; 0 = none).
+    editor_failure: Arc<AtomicU32>,
 }
 
 impl std::fmt::Debug for LivePluginControl {
@@ -188,6 +195,11 @@ impl LivePluginControl {
         guard
             .clone()
             .unwrap_or_else(|| Err("Plugin worker did not return state before the deadline".into()))
+    }
+
+    /// Whether a state request waits for the bridge.
+    pub fn state_request_pending(&self) -> bool {
+        self.state_request.load(Ordering::Acquire)
     }
 
     pub fn take_state_request(&self) -> bool {
@@ -260,6 +272,62 @@ impl LivePluginControl {
         self.params
             .lock()
             .is_ok_and(|mut table| std::mem::take(&mut table.dirty))
+    }
+
+    /// Ask the worker to show the plug-in's editor in a window titled
+    /// `title` (UI thread). Opening never touches the audio callback.
+    pub fn open_editor(&self, title: impl Into<String>) {
+        if let Ok(mut slot) = self.editor_command.lock() {
+            *slot = Some(EditorCommand::Open {
+                title: title.into(),
+            });
+            self.editor_state
+                .store(EditorState::Opening as u8, Ordering::Release);
+        }
+    }
+
+    /// Ask the worker to close the editor window (UI thread).
+    pub fn close_editor(&self) {
+        if let Ok(mut slot) = self.editor_command.lock() {
+            *slot = Some(EditorCommand::Close);
+        }
+    }
+
+    /// Bridge side: the command to send next, if any.
+    pub fn take_editor_command(&self) -> Option<EditorCommand> {
+        self.editor_command.lock().ok()?.take()
+    }
+
+    /// Whether a command is waiting for the bridge.
+    pub fn editor_command_pending(&self) -> bool {
+        self.editor_command.lock().is_ok_and(|slot| slot.is_some())
+    }
+
+    /// Identifies the worker behind this handle: a rebuilt graph starts new
+    /// workers, each with its own id.
+    pub fn worker_id(&self) -> usize {
+        Arc::as_ptr(&self.editor_state) as usize
+    }
+
+    pub fn editor_state(&self) -> EditorState {
+        EditorState::from_u8(self.editor_state.load(Ordering::Acquire))
+    }
+
+    /// Bridge side: record what the worker reported.
+    pub fn set_editor_state(&self, state: EditorState) {
+        self.editor_state.store(state as u8, Ordering::Release);
+    }
+
+    /// Bridge side: the editor could not open.
+    pub fn set_editor_failed(&self, failure: EditorFailure) {
+        self.editor_failure.store(failure as u32, Ordering::Relaxed);
+        self.set_editor_state(EditorState::Failed);
+    }
+
+    /// Why the last open failed, when it did.
+    pub fn editor_failure(&self) -> Option<EditorFailure> {
+        (self.editor_state() == EditorState::Failed)
+            .then(|| EditorFailure::from_value(self.editor_failure.load(Ordering::Relaxed)))
     }
 }
 
@@ -579,6 +647,9 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         params: Arc::new(Mutex::new(PluginParamTable::default())),
         param_sender: Arc::new(Mutex::new(param_tx)),
         refresh_request: Arc::new(AtomicBool::new(false)),
+        editor_command: Arc::new(Mutex::new(None)),
+        editor_state: Arc::new(AtomicU8::new(EditorState::Closed as u8)),
+        editor_failure: Arc::new(AtomicU32::new(0)),
     };
     let rt = LivePluginEffect {
         to_worker: input_tx,
