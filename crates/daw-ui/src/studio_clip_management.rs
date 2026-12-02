@@ -39,8 +39,6 @@ fn clip_context_menu(ui: &mut egui::Ui, target: ClipMenuTarget,
     clip_action: &mut Option<ClipAction>,
 ) {
     let ClipMenuTarget { track, clip, kind, parent, can_split, can_paste_channel, audio_reversed } = target;
-    track_context_menu(ui, track, kind, parent, groups, can_paste_channel, track_action);
-    ui.separator();
     ui.label(egui::RichText::new("CLIP ACTIONS").size(10.0).color(STUDIO_DIM));
     if ui.button("Copy clip").help("COPY CLIP", 
         "Copy this clip. Ctrl+V pastes it at the playhead.").clicked() {
@@ -93,6 +91,12 @@ fn clip_context_menu(ui: &mut egui::Ui, target: ClipMenuTarget,
         *clip_action = Some(ClipAction::Delete { track, clip });
         ui.close();
     }
+    ui.separator();
+    // Track-wide operations stay reachable from the clip, but as a submenu:
+    // the right-clicked clip owns the first level.
+    ui.menu_button("Track ▸", |ui| {
+        track_context_menu(ui, track, kind, parent, groups, can_paste_channel, track_action);
+    });
 }
 
 /// Convert a pointer/tick delta into a snapped tick delta. Snap stays at the
@@ -1516,6 +1520,36 @@ mod clip_edit_tests {
                     "rate {rate} bpm {bpm}: {ticks} -> {frames} -> {back}");
             }
         }
+    }
+
+    #[test]
+    fn clip_context_menu_puts_clip_actions_before_the_track_submenu() {
+        let ctx = eg_test_context();
+        install_midnight_ember_theme(&ctx);
+        let mut track_action = None;
+        let mut clip_action = None;
+        let output = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 700.0))),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                clip_context_menu(ui, ClipMenuTarget {
+                    track: 1, clip: 2, kind: TrackKind::Midi, parent: None,
+                    can_split: true, can_paste_channel: false, audio_reversed: None,
+                }, &[], &mut track_action, &mut clip_action);
+            });
+        });
+        let labels = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let at = |label: &str| labels.iter().position(|text| text == label)
+            .unwrap_or_else(|| panic!("{label} missing from {labels:?}"));
+        assert!(at("CLIP ACTIONS") < at("Copy clip"));
+        assert!(at("Copy clip") < at("Duplicate clip"));
+        assert!(at("Duplicate clip") < at("Delete clip…"));
+        assert!(at("Delete clip…") < at("Track ▸"),
+            "track operations are a submenu after clip actions");
     }
 
     #[test]

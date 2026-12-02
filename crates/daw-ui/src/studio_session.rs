@@ -278,10 +278,6 @@ impl Studio {
                 self.submit_session_launch(launch);
             }
             if ui.button("STOP ALL").help("STOP ALL", "Stop every playing clip.").clicked() { stop_all = true; }
-            if ui.button("MIXER").help("MIXER", "Show the mixer in the lower panel.").clicked() { self.detail = Detail::Mixer; }
-            if ui.button("+ MIDI").help("ADD MIDI", "Add a MIDI instrument track.").clicked() { track_action = Some(TrackAction::AddMidi); }
-            if ui.button("+ AUDIO").help("ADD AUDIO", "Add an empty audio track.").clicked() { track_action = Some(TrackAction::AddAudio); }
-            if ui.button("+ GROUP").help("ADD GROUP", "Add an empty group bus.").clicked() { track_action = Some(TrackAction::NewGroup(None)); }
         });
         ui.add_space(4.0);
 
@@ -616,5 +612,28 @@ mod piano_tests {
         assert_eq!(snap_piano_tick(270, 240), 240);
         assert_eq!(snap_piano_tick(399, 240), 480);
         assert_eq!(snap_piano_tick(-100, 240), 0);
+    }
+
+    #[test]
+    fn session_header_has_no_duplicate_mixer_or_add_track_keys() {
+        let ctx = eg_test_context();
+        install_midnight_ember_theme(&ctx);
+        let mut studio = Studio::with_sample_rate(44_100);
+        let output = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| studio.studio_session(ui));
+        });
+        let labels = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        for duplicate in ["MIXER", "+ MIDI", "+ AUDIO", "+ GROUP"] {
+            assert!(!labels.iter().any(|label| label == duplicate),
+                "Session must not duplicate {duplicate}");
+        }
+        assert!(labels.iter().any(|label| label == "+ SCENE"), "scene creation stays local");
+        assert!(labels.iter().any(|label| label == "STOP ALL"), "performance controls stay");
     }
 }

@@ -1,6 +1,6 @@
 // Drag and drop from the Library onto tracks, the FX chain tab and mixer
-// strips. Library rows stay clickable (click = add to the selected track);
-// dragging a row carries a `LibraryItem` that the drop targets accept.
+// strips. A single click only selects a Library row (samples also audition);
+// insertion/import happens when the row is dropped on a valid target.
 
 /// Something dragged out of the Library.
 #[derive(Clone, Debug, PartialEq)]
@@ -254,7 +254,7 @@ mod library_dnd_tests {
             }, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let row = ui.put(source, |ui: &mut egui::Ui| eg_list_row(ui,
-                        EgGlyph::Circle, "EQ3", "+ ADD", false, true));
+                        EgGlyph::Circle, "EQ3", "DRAG", false, true));
                     row.dnd_set_drag_payload(LibraryItem::Effect(BuiltinEffectKind::Eq3));
                     if let Some(item) = library_drop_on(ui, zone, Some(TrackKind::Audio)) {
                         delivered.push(item);
