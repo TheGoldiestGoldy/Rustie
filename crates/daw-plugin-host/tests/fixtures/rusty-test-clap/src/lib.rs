@@ -1,0 +1,493 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! A tiny CLAP plug-in for Rusty's parameter tests. It is never shipped.
+//!
+//! - `Level` (id 7, -1..1): every output sample is the current Level, so a
+//!   test can see exactly at which sample a parameter change landed.
+//! - `Follower` (id 8): the plug-in itself sets it to `-Level` whenever
+//!   Level changes and reports it as an output event: a change made inside
+//!   the plug-in.
+//! - `Hidden` (id 20) and `Mode` (id 21, stepped 0..3, not automatable)
+//!   exercise the list flags and plug-in value text.
+//!
+//! State (save/load) holds Level, Follower and Mode.
+#![allow(clippy::missing_safety_doc)]
+
+use clap_sys::{
+    entry::clap_plugin_entry,
+    events::{
+        CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, clap_event_header,
+        clap_event_param_value, clap_input_events, clap_output_events,
+    },
+    ext::{
+        params::{
+            CLAP_EXT_PARAMS, CLAP_PARAM_IS_AUTOMATABLE, CLAP_PARAM_IS_HIDDEN,
+            CLAP_PARAM_IS_STEPPED, clap_param_info, clap_plugin_params,
+        },
+        state::{CLAP_EXT_STATE, clap_plugin_state},
+    },
+    factory::plugin_factory::{CLAP_PLUGIN_FACTORY_ID, clap_plugin_factory},
+    host::clap_host,
+    id::clap_id,
+    plugin::{clap_plugin, clap_plugin_descriptor},
+    process::{CLAP_PROCESS_CONTINUE, clap_process, clap_process_status},
+    stream::{clap_istream, clap_ostream},
+    version::CLAP_VERSION,
+};
+use std::ffi::{CStr, c_char, c_void};
+use std::ptr::null;
+
+pub const PLUGIN_ID: &str = "org.rusty.test.dc-param";
+pub const LEVEL: u32 = 7;
+pub const FOLLOWER: u32 = 8;
+pub const HIDDEN: u32 = 20;
+pub const MODE: u32 = 21;
+
+const ID: &CStr = c"org.rusty.test.dc-param";
+
+struct SyncPtr<T>(T);
+// SAFETY: the wrapped values are immutable static C data.
+unsafe impl<T> Sync for SyncPtr<T> {}
+
+static FEATURES: SyncPtr<[*const c_char; 3]> =
+    SyncPtr([c"audio-effect".as_ptr(), c"instrument".as_ptr(), null()]);
+
+static DESCRIPTOR: SyncPtr<clap_plugin_descriptor> = SyncPtr(clap_plugin_descriptor {
+    clap_version: CLAP_VERSION,
+    id: ID.as_ptr(),
+    name: c"Rusty DC Param".as_ptr(),
+    vendor: c"Rusty tests".as_ptr(),
+    url: c"".as_ptr(),
+    manual_url: c"".as_ptr(),
+    support_url: c"".as_ptr(),
+    version: c"1.0.0".as_ptr(),
+    description: c"Outputs its Level parameter as DC.".as_ptr(),
+    features: FEATURES.0.as_ptr(),
+});
+
+#[derive(Default)]
+struct State {
+    level: f64,
+    follower: f64,
+    hidden: f64,
+    mode: f64,
+}
+
+impl State {
+    fn get(&self, id: u32) -> Option<f64> {
+        match id {
+            LEVEL => Some(self.level),
+            FOLLOWER => Some(self.follower),
+            HIDDEN => Some(self.hidden),
+            MODE => Some(self.mode),
+            _ => None,
+        }
+    }
+
+    /// Apply one input event; returns the Follower change to report.
+    fn apply(&mut self, event: &clap_event_param_value) -> Option<f64> {
+        let value = event.value;
+        match event.param_id {
+            LEVEL => {
+                self.level = value.clamp(-1.0, 1.0);
+                self.follower = -self.level;
+                Some(self.follower)
+            }
+            FOLLOWER => {
+                self.follower = value.clamp(-1.0, 1.0);
+                None
+            }
+            HIDDEN => {
+                self.hidden = value.clamp(0.0, 1.0);
+                None
+            }
+            MODE => {
+                self.mode = value.round().clamp(0.0, 3.0);
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
+struct Plugin {
+    raw: clap_plugin,
+    state: State,
+}
+
+unsafe fn this<'a>(plugin: *const clap_plugin) -> &'a mut Plugin {
+    // SAFETY: `plugin_data` points at the boxed Plugin made in create_plugin.
+    unsafe { &mut *((*plugin).plugin_data as *mut Plugin) }
+}
+
+/// Visit the param-value events of an input list, in order.
+unsafe fn param_events(
+    list: *const clap_input_events,
+    mut visit: impl FnMut(&clap_event_param_value),
+) {
+    // SAFETY: the host gives a valid list for the duration of the call.
+    let list = unsafe { &*list };
+    let (Some(size), Some(get)) = (list.size, list.get) else {
+        return;
+    };
+    // SAFETY: as above; events are read only when they are param values.
+    for index in 0..unsafe { size(list) } {
+        let header = unsafe { get(list, index) };
+        if header.is_null() {
+            continue;
+        }
+        let header = unsafe { &*header };
+        if header.space_id == CLAP_CORE_EVENT_SPACE_ID && header.type_ == CLAP_EVENT_PARAM_VALUE {
+            visit(unsafe {
+                &*(header as *const clap_event_header as *const clap_event_param_value)
+            });
+        }
+    }
+}
+
+unsafe fn push_follower(out: *const clap_output_events, time: u32, value: f64) {
+    let event = clap_event_param_value {
+        header: clap_event_header {
+            size: std::mem::size_of::<clap_event_param_value>() as u32,
+            time,
+            space_id: CLAP_CORE_EVENT_SPACE_ID,
+            type_: CLAP_EVENT_PARAM_VALUE,
+            flags: 0,
+        },
+        param_id: FOLLOWER,
+        cookie: std::ptr::null_mut(),
+        note_id: -1,
+        port_index: -1,
+        channel: -1,
+        key: -1,
+        value,
+    };
+    // SAFETY: the host gives a valid output list for the call.
+    let out = unsafe { &*out };
+    if let Some(push) = out.try_push {
+        unsafe { push(out, &event.header) };
+    }
+}
+
+unsafe extern "C" fn init(_plugin: *const clap_plugin) -> bool {
+    true
+}
+
+unsafe extern "C" fn destroy(plugin: *const clap_plugin) {
+    // SAFETY: created by Box::into_raw in create_plugin, destroyed once.
+    drop(unsafe { Box::from_raw((*plugin).plugin_data as *mut Plugin) });
+}
+
+unsafe extern "C" fn activate(_: *const clap_plugin, _: f64, _: u32, _: u32) -> bool {
+    true
+}
+unsafe extern "C" fn deactivate(_: *const clap_plugin) {}
+unsafe extern "C" fn start_processing(_: *const clap_plugin) -> bool {
+    true
+}
+unsafe extern "C" fn stop_processing(_: *const clap_plugin) {}
+unsafe extern "C" fn reset(_: *const clap_plugin) {}
+unsafe extern "C" fn on_main_thread(_: *const clap_plugin) {}
+
+unsafe extern "C" fn process(
+    plugin: *const clap_plugin,
+    process: *const clap_process,
+) -> clap_process_status {
+    // SAFETY: valid plugin and process for the call.
+    let plugin = unsafe { this(plugin) };
+    let process = unsafe { &*process };
+    let mut events = Vec::new();
+    unsafe { param_events(process.in_events, |event| events.push(*event)) };
+    let mut next = 0;
+    let frames = process.frames_count as usize;
+    let outputs = if process.audio_outputs_count > 0 && !process.audio_outputs.is_null() {
+        Some(unsafe { &*process.audio_outputs })
+    } else {
+        None
+    };
+    for frame in 0..frames {
+        while next < events.len() && events[next].header.time as usize <= frame {
+            if let Some(follower) = plugin.state.apply(&events[next]) {
+                unsafe { push_follower(process.out_events, events[next].header.time, follower) };
+            }
+            next += 1;
+        }
+        if let Some(buffer) = outputs
+            && !buffer.data32.is_null()
+        {
+            for channel in 0..buffer.channel_count as usize {
+                // SAFETY: the host provides `channel_count` buffers of `frames`.
+                let samples = unsafe { *buffer.data32.add(channel) };
+                if !samples.is_null() {
+                    unsafe { *samples.add(frame) = plugin.state.level as f32 };
+                }
+            }
+        }
+    }
+    while next < events.len() {
+        if let Some(follower) = plugin.state.apply(&events[next]) {
+            unsafe { push_follower(process.out_events, events[next].header.time, follower) };
+        }
+        next += 1;
+    }
+    CLAP_PROCESS_CONTINUE
+}
+
+const PARAMS: [(u32, &CStr, f64, f64, u32); 4] = [
+    (LEVEL, c"Level", -1.0, 1.0, CLAP_PARAM_IS_AUTOMATABLE),
+    (FOLLOWER, c"Follower", -1.0, 1.0, CLAP_PARAM_IS_AUTOMATABLE),
+    (
+        HIDDEN,
+        c"Hidden",
+        0.0,
+        1.0,
+        CLAP_PARAM_IS_AUTOMATABLE | CLAP_PARAM_IS_HIDDEN,
+    ),
+    (MODE, c"Mode", 0.0, 3.0, CLAP_PARAM_IS_STEPPED),
+];
+
+unsafe extern "C" fn params_count(_: *const clap_plugin) -> u32 {
+    PARAMS.len() as u32
+}
+
+unsafe extern "C" fn params_info(
+    _: *const clap_plugin,
+    index: u32,
+    out: *mut clap_param_info,
+) -> bool {
+    let Some(&(id, name, min, max, flags)) = PARAMS.get(index as usize) else {
+        return false;
+    };
+    // SAFETY: the host passes a writable info struct.
+    let out = unsafe { &mut *out };
+    out.id = id;
+    out.flags = flags;
+    out.cookie = std::ptr::null_mut();
+    out.name = [0; 256];
+    for (slot, byte) in out.name.iter_mut().zip(name.to_bytes()) {
+        *slot = *byte as c_char;
+    }
+    out.module = [0; 1024];
+    for (slot, byte) in out.module.iter_mut().zip(b"Test/Group") {
+        *slot = *byte as c_char;
+    }
+    out.min_value = min;
+    out.max_value = max;
+    out.default_value = 0.0;
+    true
+}
+
+unsafe extern "C" fn params_value(plugin: *const clap_plugin, id: clap_id, out: *mut f64) -> bool {
+    // SAFETY: valid plugin and out pointer.
+    match unsafe { this(plugin) }.state.get(id) {
+        Some(value) => {
+            unsafe { *out = value };
+            true
+        }
+        None => false,
+    }
+}
+
+unsafe extern "C" fn params_text(
+    _: *const clap_plugin,
+    id: clap_id,
+    value: f64,
+    out: *mut c_char,
+    capacity: u32,
+) -> bool {
+    let text = match id {
+        LEVEL => format!("{value:.2} V"),
+        FOLLOWER => format!("{value:.2} F"),
+        MODE => format!("Mode {}", value.round() as i64),
+        HIDDEN => format!("{value:.1}"),
+        _ => return false,
+    };
+    let bytes = text.as_bytes();
+    let len = bytes.len().min(capacity.saturating_sub(1) as usize);
+    // SAFETY: the host gives `capacity` writable bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out as *mut u8, len);
+        *out.add(len) = 0;
+    }
+    true
+}
+
+unsafe extern "C" fn params_from_text(
+    _: *const clap_plugin,
+    _: clap_id,
+    _: *const c_char,
+    _: *mut f64,
+) -> bool {
+    false
+}
+
+unsafe extern "C" fn params_flush(
+    plugin: *const clap_plugin,
+    input: *const clap_input_events,
+    output: *const clap_output_events,
+) {
+    // SAFETY: valid plugin and event lists for the call.
+    let plugin = unsafe { this(plugin) };
+    unsafe {
+        param_events(input, |event| {
+            if let Some(follower) = plugin.state.apply(event) {
+                push_follower(output, 0, follower);
+            }
+        })
+    };
+}
+
+static PARAMS_EXT: clap_plugin_params = clap_plugin_params {
+    count: Some(params_count),
+    get_info: Some(params_info),
+    get_value: Some(params_value),
+    value_to_text: Some(params_text),
+    text_to_value: Some(params_from_text),
+    flush: Some(params_flush),
+};
+
+unsafe extern "C" fn state_save(plugin: *const clap_plugin, stream: *const clap_ostream) -> bool {
+    // SAFETY: valid plugin and stream for the call.
+    let state = &unsafe { this(plugin) }.state;
+    let mut bytes = Vec::with_capacity(24);
+    for value in [state.level, state.follower, state.mode] {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    let stream = unsafe { &*stream };
+    let Some(write) = stream.write else {
+        return false;
+    };
+    let mut sent = 0;
+    while sent < bytes.len() {
+        let wrote = unsafe {
+            write(
+                stream,
+                bytes[sent..].as_ptr() as *const c_void,
+                (bytes.len() - sent) as u64,
+            )
+        };
+        if wrote <= 0 {
+            return false;
+        }
+        sent += wrote as usize;
+    }
+    true
+}
+
+unsafe extern "C" fn state_load(plugin: *const clap_plugin, stream: *const clap_istream) -> bool {
+    // SAFETY: valid plugin and stream for the call.
+    let stream = unsafe { &*stream };
+    let Some(read) = stream.read else {
+        return false;
+    };
+    let mut bytes = [0_u8; 24];
+    let mut got = 0;
+    while got < bytes.len() {
+        let count = unsafe {
+            read(
+                stream,
+                bytes[got..].as_mut_ptr() as *mut c_void,
+                (bytes.len() - got) as u64,
+            )
+        };
+        if count <= 0 {
+            return false;
+        }
+        got += count as usize;
+    }
+    let value = |at: usize| f64::from_le_bytes(bytes[at..at + 8].try_into().expect("eight"));
+    let state = &mut unsafe { this(plugin) }.state;
+    state.level = value(0);
+    state.follower = value(8);
+    state.mode = value(16);
+    true
+}
+
+static STATE_EXT: clap_plugin_state = clap_plugin_state {
+    save: Some(state_save),
+    load: Some(state_load),
+};
+
+unsafe extern "C" fn get_extension(_: *const clap_plugin, id: *const c_char) -> *const c_void {
+    // SAFETY: the host passes a NUL-terminated id.
+    let id = unsafe { CStr::from_ptr(id) };
+    if id == CLAP_EXT_PARAMS {
+        &PARAMS_EXT as *const _ as *const c_void
+    } else if id == CLAP_EXT_STATE {
+        &STATE_EXT as *const _ as *const c_void
+    } else {
+        null()
+    }
+}
+
+unsafe extern "C" fn factory_count(_: *const clap_plugin_factory) -> u32 {
+    1
+}
+
+unsafe extern "C" fn factory_descriptor(
+    _: *const clap_plugin_factory,
+    index: u32,
+) -> *const clap_plugin_descriptor {
+    if index == 0 { &DESCRIPTOR.0 } else { null() }
+}
+
+unsafe extern "C" fn factory_create(
+    _: *const clap_plugin_factory,
+    _host: *const clap_host,
+    id: *const c_char,
+) -> *const clap_plugin {
+    // SAFETY: the host passes a NUL-terminated id.
+    if unsafe { CStr::from_ptr(id) } != ID {
+        return null();
+    }
+    let plugin = Box::into_raw(Box::new(Plugin {
+        raw: clap_plugin {
+            desc: &DESCRIPTOR.0,
+            plugin_data: std::ptr::null_mut(),
+            init: Some(init),
+            destroy: Some(destroy),
+            activate: Some(activate),
+            deactivate: Some(deactivate),
+            start_processing: Some(start_processing),
+            stop_processing: Some(stop_processing),
+            reset: Some(reset),
+            process: Some(process),
+            get_extension: Some(get_extension),
+            on_main_thread: Some(on_main_thread),
+        },
+        state: State::default(),
+    }));
+    // SAFETY: `plugin` was just allocated; `raw` is its first field's address.
+    unsafe {
+        (*plugin).raw.plugin_data = plugin as *mut c_void;
+        &(*plugin).raw
+    }
+}
+
+static FACTORY: clap_plugin_factory = clap_plugin_factory {
+    get_plugin_count: Some(factory_count),
+    get_plugin_descriptor: Some(factory_descriptor),
+    create_plugin: Some(factory_create),
+};
+
+unsafe extern "C" fn entry_init(_: *const c_char) -> bool {
+    true
+}
+unsafe extern "C" fn entry_deinit() {}
+unsafe extern "C" fn entry_factory(id: *const c_char) -> *const c_void {
+    // SAFETY: the host passes a NUL-terminated id.
+    if unsafe { CStr::from_ptr(id) } == CLAP_PLUGIN_FACTORY_ID {
+        &FACTORY as *const _ as *const c_void
+    } else {
+        null()
+    }
+}
+
+#[allow(non_upper_case_globals)]
+#[unsafe(no_mangle)]
+#[used]
+pub static clap_entry: clap_plugin_entry = clap_plugin_entry {
+    clap_version: CLAP_VERSION,
+    init: Some(entry_init),
+    deinit: Some(entry_deinit),
+    get_factory: Some(entry_factory),
+};

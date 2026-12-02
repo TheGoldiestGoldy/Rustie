@@ -3,6 +3,10 @@
 //! shared opcode/state extension used for native project-state recall.
 //! Third-party binaries load only in this child process.
 use daw_engine::live_plugin::{LIVE_MIDI_PACKET_BYTES, LiveMidiEvent, LiveMidiMessage};
+use daw_engine::plugin_params::{
+    LiveParamEvent, OPCODE_REFRESH, PluginParamInfo, PluginParamValue, flags as param_flags,
+};
+use std::collections::HashMap;
 use vst3_host::midi::{MidiChannel, MidiEvent};
 
 use std::io::{self, Read, Write};
@@ -14,6 +18,141 @@ const BYTES: usize = BLOCK * 2 * 4;
 const READY_BYTES: usize = 9;
 const STATE_SAVED: u8 = 1;
 const STATE_FAILED: u8 = 2;
+
+/// VST3 parameter flag bits (`ParameterInfo::ParameterFlags`).
+const VST3_CAN_AUTOMATE: u32 = 1;
+const VST3_READ_ONLY: u32 = 1 << 1;
+const VST3_HIDDEN: u32 = 1 << 4;
+const VST3_BYPASS: u32 = 1 << 16;
+
+/// Parameter state of one VST3 worker: the list it announced and what it
+/// last reported. VST3 values are already normalized.
+struct Vst3Params {
+    ids: Vec<u32>,
+    known: std::collections::HashSet<u32>,
+    reported: crate::stream_params::Reported,
+    events: Vec<LiveParamEvent>,
+    touched: Vec<(u32, f64)>,
+}
+
+impl Vst3Params {
+    /// Read the plug-in's parameters and send the list to the parent.
+    fn announce(plugin: &vst3_host::Plugin, output: &mut impl Write) -> Result<Self, String> {
+        let list: Vec<(PluginParamInfo, PluginParamValue)> = plugin
+            .get_parameters()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|param| {
+                let mut flags = 0;
+                for (vst3, ours) in [
+                    (VST3_CAN_AUTOMATE, param_flags::AUTOMATABLE),
+                    (VST3_READ_ONLY, param_flags::READ_ONLY),
+                    (VST3_HIDDEN, param_flags::HIDDEN),
+                    (VST3_BYPASS, param_flags::BYPASS),
+                ] {
+                    if param.flags & vst3 != 0 {
+                        flags |= ours;
+                    }
+                }
+                let steps = param.step_count.max(0) as u32;
+                if steps > 0 {
+                    flags |= param_flags::STEPPED;
+                }
+                let value = if param.value.is_finite() {
+                    param.value.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let text = plugin
+                    .format_parameter(param.id, value)
+                    .unwrap_or_else(|_| format!("{value:.3}"));
+                (
+                    PluginParamInfo {
+                        id: param.id,
+                        name: param.name,
+                        module: String::new(),
+                        min: 0.0,
+                        max: 1.0,
+                        default: param.default,
+                        flags,
+                        steps,
+                    },
+                    PluginParamValue {
+                        id: param.id,
+                        value,
+                        text,
+                    },
+                )
+            })
+            .collect();
+        crate::stream_params::write_list(output, &list)?;
+        let mut reported = crate::stream_params::Reported::default();
+        for (_, value) in &list {
+            reported.remember(value.id, value.value);
+        }
+        let ids: Vec<u32> = list.iter().map(|(info, _)| info.id).collect();
+        Ok(Self {
+            known: ids.iter().copied().collect(),
+            ids,
+            reported,
+            events: Vec::with_capacity(daw_engine::plugin_params::LIVE_PARAM_CAPACITY),
+            touched: Vec::new(),
+        })
+    }
+
+    /// Queue this block's parameter events at their sample offsets.
+    fn apply(
+        &mut self,
+        opcode: u8,
+        input: &mut impl Read,
+        plugin: &mut vst3_host::Plugin,
+    ) -> Result<(), String> {
+        crate::stream_params::read_events(opcode, input, &mut self.events)?;
+        self.touched.clear();
+        for event in &self.events {
+            if !self.known.contains(&event.id) {
+                continue;
+            }
+            plugin
+                .set_parameter_at(event.id, event.value, i32::from(event.offset))
+                .map_err(|e| format!("VST3 parameter {}: {e}", event.id))?;
+            self.touched.push((event.id, event.value));
+        }
+        Ok(())
+    }
+
+    /// The trailer for this block: values set here, values the plug-in moved
+    /// itself, and on request every value that differs from the last report.
+    fn report(&mut self, opcode: u8, plugin: &vst3_host::Plugin) -> Option<Vec<u8>> {
+        let mut moved: HashMap<u32, f64> = self.touched.iter().copied().collect();
+        moved.extend(plugin.get_parameter_changes());
+        if opcode & OPCODE_REFRESH != 0 {
+            for id in &self.ids {
+                moved.entry(*id).or_insert(f64::NAN);
+            }
+        }
+        let mut out = Vec::new();
+        for (id, fallback) in moved {
+            if !self.known.contains(&id) {
+                continue;
+            }
+            let value = plugin.get_parameter(id).unwrap_or(fallback);
+            if !value.is_finite() {
+                continue;
+            }
+            let value = value.clamp(0.0, 1.0);
+            if !self.reported.changed(id, value) {
+                continue;
+            }
+            self.reported.remember(id, value);
+            let text = plugin
+                .format_parameter(id, value)
+                .unwrap_or_else(|_| format!("{value:.3}"));
+            out.push(PluginParamValue { id, value, text });
+        }
+        crate::stream_params::report_bytes(&out)
+    }
+}
 
 pub fn run(
     plugin_path: &Path,
@@ -45,6 +184,7 @@ pub fn run(
     let mut encoded = [0u8; BYTES];
     let (latency, tail) = (plugin.latency_samples(), plugin.tail_samples());
     write_ready(&mut output, latency, tail, &plugin.info().uid)?;
+    let mut params = Vst3Params::announce(&plugin, &mut output)?;
     loop {
         let mut opcode = [0u8; 1];
         match input.read(&mut opcode) {
@@ -66,6 +206,7 @@ pub fn run(
         if read_bytes == 0 {
             break;
         }
+        params.apply(opcode[0], &mut input, &mut plugin)?;
         buffers.clear();
         for (channel, samples) in buffers.inputs.iter_mut().enumerate() {
             for (i, dest) in samples.iter_mut().enumerate().take(BLOCK) {
@@ -78,6 +219,7 @@ pub fn run(
         plugin
             .process_audio(&mut buffers)
             .map_err(|e| format!("Process live VST3 audio: {e}"))?;
+        let report = params.report(opcode[0], &plugin);
         for i in 0..BLOCK {
             for channel in 0..2 {
                 let sample = buffers
@@ -97,6 +239,9 @@ pub fn run(
         }
 
         let mut status = 0_u8;
+        if report.is_some() {
+            status |= crate::stream_params::STATUS;
+        }
         let mut saved_state = Vec::new();
         if opcode[0] & 1 != 0 {
             match plugin.save_state() {
@@ -121,6 +266,11 @@ pub fn run(
             output
                 .write_all(&saved_state)
                 .map_err(|e| format!("Write live VST3 state: {e}"))?;
+        }
+        if let Some(report) = &report {
+            output
+                .write_all(report)
+                .map_err(|e| format!("Write live VST3 parameters: {e}"))?;
         }
         output
             .flush()
@@ -166,6 +316,7 @@ pub fn run_instrument(
     let mut sustained = [false; 16];
     let (latency, tail) = (plugin.latency_samples(), plugin.tail_samples());
     write_ready(&mut output, latency, tail, &plugin.info().uid)?;
+    let mut params = Vst3Params::announce(&plugin, &mut output)?;
     loop {
         let mut opcode = [0u8; 1];
         match input.read(&mut opcode) {
@@ -180,6 +331,7 @@ pub fn run_instrument(
         input
             .read_exact(&mut notes)
             .map_err(|e| format!("Truncated VST3 instrument MIDI: {e}"))?;
+        params.apply(opcode[0], &mut input, &mut plugin)?;
         buffers.clear();
         for event in LiveMidiEvent::decode_packet(&notes)? {
             let event = event?;
@@ -192,6 +344,7 @@ pub fn run_instrument(
         plugin
             .process_audio(&mut buffers)
             .map_err(|e| format!("VST3 instrument process: {e}"))?;
+        let report = params.report(opcode[0], &plugin);
         for i in 0..BLOCK {
             for channel in 0..2 {
                 let value = buffers
@@ -211,6 +364,9 @@ pub fn run_instrument(
         }
 
         let mut status = 0_u8;
+        if report.is_some() {
+            status |= crate::stream_params::STATUS;
+        }
         let mut saved_state = Vec::new();
         if opcode[0] & 1 != 0 {
             match plugin.save_state() {
@@ -235,6 +391,11 @@ pub fn run_instrument(
             output
                 .write_all(&saved_state)
                 .map_err(|e| format!("Write VST3 instrument state: {e}"))?;
+        }
+        if let Some(report) = &report {
+            output
+                .write_all(report)
+                .map_err(|e| format!("Write VST3 instrument parameters: {e}"))?;
         }
         output
             .flush()

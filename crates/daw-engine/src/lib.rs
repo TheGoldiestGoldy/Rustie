@@ -20,6 +20,7 @@ pub mod native;
 pub mod offline;
 pub mod parallel;
 pub mod params;
+pub mod plugin_params;
 pub mod realtime;
 pub mod sampler;
 pub mod sequencer;
