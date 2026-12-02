@@ -52,9 +52,10 @@ The first normal aggregate stress invocation exited 139 after its churn row. A f
 
 ## 6. Git state and deliverables
 
-- Branch and pre-commit HEAD: `launch/01-baseline` at `0e6bad4c9267b3f8b2c6ea843ba4b81b155ac08b`.
-- Committed: No at report creation. Pushed: No at report creation.
-- Changed/untracked files: `scripts/install-rusty-local.sh`, `scripts/check-rusty-desktop-entries.py`, `scripts/tests/test_check_rusty_desktop_entries.py`, this report.
+- Branch: `launch/01-baseline`; implementation commit: `d6e5c142ac96a16d8c65e4151fce28e0474bebf3`.
+- Pull request: [#49](https://github.com/TheGoldiestGoldy/Rustie/pull/49).
+- Committed: Yes. Pushed: Yes. The branch contains four changed/new files.
+- Delivered files: `scripts/install-rusty-local.sh`, `scripts/check-rusty-desktop-entries.py`, `scripts/tests/test_check_rusty_desktop_entries.py`, this report.
 - External evidence: `/home/johnny/Projects/Rustie-launch-plan/baseline/BASELINE.md`, `EXECUTION-LEDGER.md`, `DEVIATIONS-FOR-CLAUDE.md`, and `PROGRESS.md`.
 - Secret/privacy check: the diff contains no credentials, tokens, private media paths, or captured user content. Home paths appear only in the local external ledger/report context.
 
