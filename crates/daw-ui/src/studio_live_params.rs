@@ -84,12 +84,19 @@ fn effect_chain_structure(
 impl Studio {
     /// Forget banks of effects that no longer exist.
     fn prune_effect_params(&mut self) {
-        let live: std::collections::HashSet<(u64, u64)> = self
+        let mut live: std::collections::HashSet<(u64, u64)> = self
             .project
             .tracks
             .iter()
             .flat_map(|track| track.effects.iter().map(move |effect| (track.id, effect.uid)))
             .collect();
+        live.extend(
+            self.project
+                .master
+                .effects
+                .iter()
+                .map(|effect| (MASTER_CHANNEL_KEY, effect.uid)),
+        );
         self.effect_params.retain(|key, _| live.contains(key));
     }
 
@@ -109,6 +116,14 @@ impl Studio {
     fn push_all_effect_params(&self) {
         for track in &self.project.tracks {
             self.push_effect_params(track.id);
+        }
+        for effect in &self.project.master.effects {
+            if let Some(bank) = self
+                .effect_params
+                .get(&(MASTER_CHANNEL_KEY, effect.uid))
+            {
+                bank.store_effect(effect);
+            }
         }
     }
 
@@ -143,6 +158,9 @@ impl Studio {
                 for effect in &mut track.effects {
                     *effect = effect.without_live_params();
                 }
+            }
+            for effect in &mut copy.master.effects {
+                *effect = effect.without_live_params();
             }
             copy
         }

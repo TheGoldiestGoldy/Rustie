@@ -36,6 +36,14 @@ UI / control thread
 - Atomic callback count, rendered/project frames, command overflows, generated peak, block peak, *predicted callback-to-output delay*.
 - Linux real-time scheduling negotiation outside the callback, using existing scheduling permissions/RTKit fallback.
 
+## Sends, returns and master chain (launch 06, phase A)
+
+Project format v3 adds up to eight clipless Return channels, per-channel send records and one explicit master channel. `Studio::compiled_graph_with_live` creates each Return as a bus node, routes Audio/MIDI/Group post-fader endpoints into it at the saved linear send gain, then routes the Return through its volume, pan and native effect rack to the master. The master node applies project master gain and native effects before the engine's existing output clamp. Arrangement playback, Session playback and offline export use this one compiler.
+
+Return routes are ordinary graph edges, so render-level ordering and existing per-edge latency compensation apply: groups render before Returns, and parallel senders are delayed to the latest arrival at a Return. Native Return/master effects participate in the existing effect-state/live-parameter infrastructure; master banks use a reserved internal owner key. Tests cover half-level post-fader routing, group ordering, a 512-frame sender-latency difference, a continuing wet reverb tail, master limiting, export/playback sample parity, and allocation-free route-gain command sweeps.
+
+Phase-A boundaries are deliberate: only post-fader sends compile. `pre_fader` is persisted for the later post-effects/pre-fader tap; live send-knob ramps, Return/master live plug-in inserts, Return solo semantics and all user-facing mixer/Arrangement controls remain out of scope. Changing the static model currently uses the normal state-preserving graph swap.
+
 ## Ramps inside blocks (marathon 04b)
 
 Gain and pan ramps (fader moves, volume and pan automation, Session launch ramps, arming) no longer push the engine onto the per-frame path. At the start of each block, every running ramp writes its value for each frame of the block into a per-node curve (`AudioGraph::fill_ramp_curve`, `MAX_BLOCK` floats per node for gain and for pan, sized at build), with the same f32 steps, finiteness check and clamp as the old per-frame `set_gain` / `set_pan`; a ramp that ends inside the block holds its target. The node's block render multiplies by the curve instead of the scalar, on the audio thread or a render worker, so multi-core stays on. Output is bit-identical to the per-frame path (`tests/block_ramps.rs` compares bit patterns against one-frame callbacks, with and without workers). Only the live-swap crossfade still renders one frame at a time. The block path also plays armed live inputs while stopped, as the frame path always did.

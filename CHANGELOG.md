@@ -1,5 +1,11 @@
 # Changelog
 
+## 2 December 2026: Sends, returns and master chain (launch 06, phase A)
+
+- Projects can now persist up to eight clipless Return channels, post-fader sends from Audio, MIDI and Group channels, and a project-wide master volume/native-effect chain. The Arrangement, Session and offline-export graph compiler routes the same model through return buses and the master chain, including graph latency compensation.
+- Existing version 2 projects migrate to format version 3 with no sends and a unity, empty master. Deleting a return removes sends that target it.
+- This is the engine/model foundation only. Mixer/Arrangement controls, return creation, live ramped send-knob updates, pre-fader taps, return/master plug-in inserts and return solo semantics remain for the next slice.
+
 ## 1 December 2026: Export through plug-ins (maturity 3, stage 03c)
 
 - Arrangement WAV export now processes every enabled CLAP/VST3 instrument and effect in the same track, group, sidechain and automation graph used by playback. Export asks running workers for their current opaque state, then restores that state into fresh isolated instances; it does not borrow or disturb the playback instances.

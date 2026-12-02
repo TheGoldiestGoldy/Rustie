@@ -35,7 +35,33 @@ pub struct Project {
         skip_serializing_if = "crate::groove::GrooveSettings::is_default"
     )]
     pub groove: crate::groove::GrooveSettings,
+    /// The one project-wide output channel. Older projects deserialize a
+    /// transparent unity-gain master with no inserts.
+    #[serde(default)]
+    pub master: MasterChannel,
     pub tracks: Vec<Track>,
+}
+
+/// Project-wide output channel, separate from ordinary clip-owning tracks.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MasterChannel {
+    #[serde(default = "default_master_volume")]
+    pub volume: f32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<BuiltinEffect>,
+}
+
+impl Default for MasterChannel {
+    fn default() -> Self {
+        Self {
+            volume: default_master_volume(),
+            effects: Vec::new(),
+        }
+    }
+}
+
+fn default_master_volume() -> f32 {
+    1.0
 }
 
 /// Loop bracket on the Arrangement timeline, in musical time so it follows
@@ -76,6 +102,7 @@ impl Project {
             session: Some(crate::session::Session::default()),
             arrangement_loop: None,
             groove: crate::groove::GrooveSettings::default(),
+            master: MasterChannel::default(),
             tracks: Vec::new(),
         }
     }
@@ -91,7 +118,12 @@ impl Project {
     pub fn ensure_effect_uids(&mut self) -> bool {
         let mut seen = std::collections::HashSet::new();
         let mut changed = false;
-        for effect in self.tracks.iter_mut().flat_map(|track| &mut track.effects) {
+        for effect in self
+            .tracks
+            .iter_mut()
+            .flat_map(|track| &mut track.effects)
+            .chain(&mut self.master.effects)
+        {
             while effect.uid == 0 || !seen.insert(effect.uid) {
                 effect.uid = fresh_effect_uid();
                 changed = true;
@@ -100,9 +132,18 @@ impl Project {
         changed
     }
 
-    /// Reject malformed group routing before a loaded project is played.
-    /// The current UI supports flat group buses, not nested group networks.
+    /// Reject malformed group and return routing before a project is played.
+    /// The current UI supports flat group buses and no return feedback loops.
     pub fn validate_groups(&self) -> Result<(), &'static str> {
+        if self
+            .tracks
+            .iter()
+            .filter(|track| track.kind == TrackKind::Return)
+            .count()
+            > 8
+        {
+            return Err("a project can have at most eight return channels");
+        }
         for track in &self.tracks {
             if track.kind == TrackKind::Group
                 && (track.group_id.is_some() || !track.clips.is_empty())
@@ -117,6 +158,29 @@ impl Project {
                         .any(|parent| parent.id == group && parent.kind == TrackKind::Group))
             {
                 return Err("track references a missing or invalid group bus");
+            }
+            if track.kind == TrackKind::Return
+                && (track.group_id.is_some()
+                    || !track.clips.is_empty()
+                    || !track.session_slots.is_empty())
+            {
+                return Err("return channels cannot contain clips or belong to groups");
+            }
+            if matches!(track.kind, TrackKind::Return | TrackKind::Master)
+                && !track.sends.is_empty()
+            {
+                return Err("return and master channels cannot feed return channels");
+            }
+            let mut destinations = std::collections::HashSet::new();
+            for send in &track.sends {
+                if !destinations.insert(send.return_id) {
+                    return Err("a track cannot have duplicate sends to one return");
+                }
+                if !self.tracks.iter().any(|candidate| {
+                    candidate.id == send.return_id && candidate.kind == TrackKind::Return
+                }) {
+                    return Err("send references a missing or invalid return channel");
+                }
             }
         }
         Ok(())
@@ -274,6 +338,42 @@ pub struct Track {
         skip_serializing_if = "is_default_bend_range"
     )]
     pub pitch_bend_range: u8,
+    /// Feeds into shared return channels. Phase A compiles post-fader sends;
+    /// `pre_fader` is persisted for the dedicated tap slice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sends: Vec<TrackSend>,
+}
+
+/// One track's feed into a shared return channel.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TrackSend {
+    pub return_id: u64,
+    /// Linear gain: 0 is silent and 1 is unity (the UI displays -inf..0 dB).
+    pub level: f32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pre_fader: bool,
+}
+
+impl TrackSend {
+    pub fn post_fader(return_id: u64, level: f32) -> Self {
+        Self {
+            return_id,
+            level: if level.is_finite() {
+                level.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            pre_fader: false,
+        }
+    }
+
+    pub fn clamped_level(self) -> f32 {
+        if self.level.is_finite() {
+            self.level.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
 }
 
 fn default_bend_range() -> u8 {
@@ -493,6 +593,7 @@ impl Track {
             automation: Vec::new(),
             armed: false,
             pitch_bend_range: default_bend_range(),
+            sends: Vec::new(),
         }
     }
 }
@@ -846,6 +947,37 @@ mod tests {
         p.tracks[1].group_id = Some(1);
         p.tracks[0].group_id = Some(2);
         assert!(p.validate_groups().is_err());
+    }
+
+    #[test]
+    fn return_sends_round_trip_and_reject_invalid_routing() {
+        let mut project = Project::new("Returns", Tempo::default());
+        let mut source = Track::new(1, "Drums", TrackKind::Midi);
+        source.sends.push(TrackSend::post_fader(2, 0.5));
+        let return_track = Track::new(2, "A Return", TrackKind::Return);
+        project.tracks = vec![source, return_track];
+        project.master.volume = 0.8;
+        project
+            .master
+            .effects
+            .push(BuiltinEffect::new(BuiltinEffectKind::Limiter));
+        assert!(project.validate_groups().is_ok());
+
+        let json = serde_json::to_string(&project).unwrap();
+        let restored: Project = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, project);
+
+        project.tracks[0].sends[0].return_id = 99;
+        assert_eq!(
+            project.validate_groups(),
+            Err("send references a missing or invalid return channel")
+        );
+        project.tracks[0].sends[0].return_id = 2;
+        project.tracks[1].sends.push(TrackSend::post_fader(2, 1.0));
+        assert_eq!(
+            project.validate_groups(),
+            Err("return and master channels cannot feed return channels")
+        );
     }
 
     #[test]

@@ -31,7 +31,11 @@ const METRONOME_ID: u32 = 990_000;
 const AUDIO_OFFSET: u32 = 10_000;
 const MIDI_OFFSET: u32 = 500_000;
 const GROUP_OFFSET: u32 = 930_000;
+/// Eight fixed return slots live between the master and group id ranges.
+const RETURN_OFFSET: u32 = 910_000;
 const LIVE_BUS_OFFSET: u32 = 850_000;
+/// Internal owner key for master-channel live parameter banks.
+const MASTER_CHANNEL_KEY: u64 = u64::MAX;
 /// Arrangement clips per project; Session clips have their own sanity bound.
 const MAX_CLIPS: usize = daw_core::session::MAX_ARRANGEMENT_CLIPS;
 const MAX_TRACKS: usize = daw_core::session::MAX_TRACKS;
@@ -1102,6 +1106,14 @@ impl Studio {
             .ok_or("Group ID out of range".into())
     }
 
+    fn return_node(slot: usize) -> Result<u32, String> {
+        u32::try_from(slot)
+            .ok()
+            .and_then(|slot| slot.checked_add(RETURN_OFFSET))
+            .filter(|id| *id < GROUP_OFFSET)
+            .ok_or("Return ID out of range".into())
+    }
+
     fn live_audio_bus_node(id: u64) -> Result<u32, String> {
         u32::try_from(id)
             .ok()
@@ -1256,6 +1268,35 @@ impl Studio {
         let mut live_buses = HashMap::<u64, u32>::new();
         // Nodes carrying each track's effect rack: sidechain sources and targets.
         let mut key_nodes = HashMap::<u64, Vec<u32>>::new();
+        // Post-fader endpoints for each channel. Audio tracks may have two
+        // source nodes (clip/session lane and input monitor) or one shared
+        // plug-in bus; both cases feed returns without duplicating sound.
+        let mut send_nodes = HashMap::<u64, Vec<u32>>::new();
+        let mut return_nodes = HashMap::<u64, u32>::new();
+        for (slot, channel) in self
+            .project
+            .tracks
+            .iter()
+            .filter(|track| track.kind == TrackKind::Return)
+            .enumerate()
+        {
+            let node_id = Self::return_node(slot)?;
+            let mut bus = NodeSpec::returns(node_id);
+            bus.gain = if channel.muted { 0.0 } else { channel.volume };
+            bus.pan = channel.pan;
+            bus.effects = effect_rack(
+                &mut self.effect_params,
+                enable_live,
+                channel.id,
+                &channel.effects,
+                self.sample_rate,
+                rack_tempo,
+            );
+            builder.add_node(bus);
+            key_nodes.entry(channel.id).or_default().push(node_id);
+            return_nodes.insert(channel.id, node_id);
+            routes.push((node_id, MASTER_ID));
+        }
         for group in self
             .project
             .tracks
@@ -1316,6 +1357,7 @@ impl Studio {
             }
             builder.add_node(bus);
             key_nodes.entry(group.id).or_default().push(node_id);
+            send_nodes.insert(group.id, vec![node_id]);
             routes.push((node_id, MASTER_ID));
         }
         for (lane, track) in self.project.tracks.iter().enumerate() {
@@ -1497,6 +1539,7 @@ impl Studio {
                         };
                         builder.add_node(spec);
                         key_nodes.entry(track.id).or_default().push(id);
+                        send_nodes.entry(track.id).or_default().push(id);
                         routes.push((id, destination));
                     }
                 }
@@ -1504,6 +1547,7 @@ impl Studio {
                     // One isolated CLAP worker per audio TRACK, not per clip.
                     // Existing individual clip DSP/gain feeds the shared bus.
                     let mut audio_destination = destination;
+                    let mut post_fader_bus = None;
                     if enable_plugins && track.live_inserts.iter().any(|insert| insert.enabled) {
                         let node_id = Self::live_audio_bus_node(track.id)?;
                         let mut bus = NodeSpec::returns(node_id);
@@ -1550,6 +1594,8 @@ impl Studio {
                             routes.push((node_id, destination));
                             live_buses.insert(track.id, node_id);
                             audio_destination = node_id;
+                            post_fader_bus = Some(node_id);
+                            send_nodes.insert(track.id, vec![node_id]);
                         }
                     }
                     // Input monitoring: always present, gated by arm. The
@@ -1580,6 +1626,9 @@ impl Studio {
                     );
                     builder.add_node(node);
                     key_nodes.entry(track.id).or_default().push(monitor_id);
+                    if post_fader_bus.is_none() {
+                        send_nodes.entry(track.id).or_default().push(monitor_id);
+                    }
                     routes.push((monitor_id, audio_destination));
                     if !session {
                         // Arrangement: one node per track plays all its clips, so
@@ -1631,6 +1680,9 @@ impl Studio {
                         );
                         builder.add_node(spec);
                         key_nodes.entry(track.id).or_default().push(id);
+                        if post_fader_bus.is_none() {
+                            send_nodes.entry(track.id).or_default().push(id);
+                        }
                         routes.push((id, audio_destination));
                         continue;
                     }
@@ -1688,12 +1740,48 @@ impl Studio {
                     );
                     builder.add_node(spec);
                     key_nodes.entry(track.id).or_default().push(id);
+                    if post_fader_bus.is_none() {
+                        send_nodes.entry(track.id).or_default().push(id);
+                    }
                     routes.push((id, audio_destination));
                 }
                 TrackKind::Group | TrackKind::Return | TrackKind::Master => {}
             }
         }
-        builder.add_node(NodeSpec::master(MASTER_ID));
+        for track in &self.project.tracks {
+            if !matches!(
+                track.kind,
+                TrackKind::Audio | TrackKind::Midi | TrackKind::Group
+            ) {
+                continue;
+            }
+            let Some(sources) = send_nodes.get(&track.id) else {
+                continue;
+            };
+            for send in track.sends.iter().filter(|send| !send.pre_fader) {
+                let Some(&destination) = return_nodes.get(&send.return_id) else {
+                    continue;
+                };
+                for &source in sources {
+                    builder.route(source, destination, send.clamped_level());
+                }
+            }
+        }
+        let mut master = NodeSpec::master(MASTER_ID);
+        master.gain = if self.project.master.volume.is_finite() {
+            self.project.master.volume.clamp(0.0, 4.0)
+        } else {
+            1.0
+        };
+        master.effects = effect_rack(
+            &mut self.effect_params,
+            enable_live,
+            MASTER_CHANNEL_KEY,
+            &self.project.master.effects,
+            self.sample_rate,
+            rack_tempo,
+        );
+        builder.add_node(master);
         for (from, to) in routes {
             builder.route(from, to, 1.0);
         }
@@ -2214,7 +2302,7 @@ impl Studio {
             .map_err(|error| format!("Invalid Session project: {error}"))?;
         project
             .validate_groups()
-            .map_err(|error| format!("Invalid project group routing: {error}"))?;
+            .map_err(|error| format!("Invalid project routing: {error}"))?;
         Ok((project, read_only))
     }
 
@@ -3047,6 +3135,7 @@ include!("studio_channel_clipboard.rs");
 include!("studio_settings.rs");
 include!("studio_tap_tempo.rs");
 include!("studio_steps.rs");
+include!("studio_sends.rs");
 
 #[cfg(test)]
 mod sample_rate_selection_tests {

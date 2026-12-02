@@ -183,6 +183,7 @@ impl Studio {
         self.project.tracks.remove(index);
         for child in &mut self.project.tracks {
             if child.group_id == Some(id) { child.group_id = None; }
+            child.sends.retain(|send| send.return_id != id);
         }
         self.session_active.remove(&id);
         self.selected_track = self.project.tracks.first().map(|t| t.id);

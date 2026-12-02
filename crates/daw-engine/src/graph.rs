@@ -2408,6 +2408,22 @@ mod tests {
         assert_eq!(g.delay_for_route(1, 2), Some(0));
     }
 
+    #[test]
+    fn senders_with_512_samples_of_latency_arrive_aligned_at_a_return() {
+        let mut builder = GraphBuilder::new(48_000);
+        let mut slow = NodeSpec::audio(1, Source::Silence);
+        slow.latency_samples = 512;
+        builder
+            .add_node(slow)
+            .add_node(NodeSpec::audio(2, Source::Silence))
+            .add_node(NodeSpec::returns(3))
+            .add_node(NodeSpec::master(4));
+        builder.route(1, 3, 0.5).route(2, 3, 0.5).route(3, 4, 1.0);
+        let graph = builder.build().unwrap();
+        assert_eq!(graph.delay_for_route(1, 3), Some(0));
+        assert_eq!(graph.delay_for_route(2, 3), Some(512));
+    }
+
     fn tone(id: u32, frequency_hz: f32) -> NodeSpec {
         NodeSpec::audio(
             id,

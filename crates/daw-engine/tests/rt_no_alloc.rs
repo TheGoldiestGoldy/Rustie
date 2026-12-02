@@ -77,6 +77,38 @@ fn all_graph_render_and_automation_operations_are_allocation_free() {
 }
 
 #[test]
+fn send_route_gain_sweeps_are_allocation_free() {
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(NodeSpec::audio(
+            1,
+            Source::Tone {
+                frequency_hz: 220.0,
+                phase: 0.0,
+            },
+        ))
+        .add_node(NodeSpec::returns(2))
+        .add_node(NodeSpec::master(3));
+    builder.route(1, 3, 1.0).route(1, 2, 0.0).route(2, 3, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut output = [0.0_f32; 256];
+    assert_no_alloc(|| {
+        for step in 0..400 {
+            controller
+                .immediate(EngineCommand::SetRouteGain {
+                    from: 1,
+                    to: 2,
+                    gain: (step % 101) as f32 / 100.0,
+                })
+                .unwrap();
+            engine.process_interleaved(&mut output, 2);
+        }
+    });
+    assert!(output.iter().any(|sample| sample.abs() > 0.001));
+}
+
+#[test]
 fn loaded_buffers_are_read_without_allocation() {
     let mut builder = GraphBuilder::new(48_000);
     builder
