@@ -24,7 +24,7 @@ No project schema, audio-engine behaviour, plug-in contract, package name or ext
 
 - Tracked Rust files with SPDX: **140 / 140**.
 - Repository content files matched exactly once: **88** across **4** entries (mda tables 2, drum-kit media 80, showcase audio 5, QA SoundFont 1).
-- Download sources validated: **15**.
+- Download-source records passing metadata/evidence-field validation: **15**. The optional packs themselves (~15 GB) were **not** downloaded or content-audited in this pass; only repository content was matched file-by-file.
 - `cargo metadata --locked`: resolves `url 2.5.9`; RustSec database at commit `9f3c50a` (2026-12-02).
 - `cargo-deny 0.22.2` default graph: `advisories ok, bans ok, licenses ok, sources ok`. This is **conditional** on the exceptions below.
 - Raw failure evidence without the proposed exceptions:

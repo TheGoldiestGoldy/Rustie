@@ -16,7 +16,7 @@ These are commands actually run in `worktree 29-licensing-and-compliance` at bas
 | Check | Command | Observed result |
 |---|---|---|
 | Guard fixture tests | `python3 -m unittest discover -s scripts/tests -v` | **18 passed**, 0 failed |
-| Source/content guard | `python3 scripts/check-license-compliance.py` | **PASS**: 140 tracked Rust files carry SPDX; 88 repository content files are each matched by exactly one of 4 repository entries; 15 download sources validate |
+| Source/content guard | `python3 scripts/check-license-compliance.py` | **PASS**: 140 tracked Rust files carry SPDX; 88 repository content files are each matched by exactly one of 4 repository entries; 15 download-source records pass metadata/evidence-field validation (the optional packs were not downloaded or content-audited in this pass) |
 | Notices bundle | `python3 scripts/generate-third-party-notices.py --check` | **PASS**, no stale output |
 | Dependency gate with proposed exceptions | `cargo-deny 0.22.2` (the CI action version): `cargo-deny --manifest-path ./Cargo.toml --all-features check` / `check` | `--all-features` **FAILED** on `assert_no_alloc 1.1.2` (`BSD-1-Clause`, dev/opt-in); the default graph **PASSED**: `advisories ok, bans ok, licenses ok, sources ok` — **conditional only**; see the raw checks below |
 | Dependency gate without the Ubuntu exception | `cargo-deny 0.22.2 -L error --config <temporary deny.toml with exceptions = []> check licenses` | **FAILED**: `Ubuntu-font-1.0` rejected for `epaint_default_fonts 0.33.3` |
