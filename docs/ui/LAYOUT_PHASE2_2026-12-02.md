@@ -15,10 +15,10 @@
 
 ## Before/after top bar
 
-`P01–P03` are invariants. The top two bar rows were compared pixel-by-pixel between the installed baseline and this branch at the same sizes and build context:
+`P01–P03` are invariants. The top two bar rows were compared at the same sizes and build context:
 
-- 1280×800: rows 1–2 identical (difference bbox `None`).
-- 1920×1080: rows 1–2 identical (difference bbox `None`).
+- Pre-merge branch (`f710968` on `1e9bc35`) vs installed `1e9bc35`: rows 1–2 pixel-identical at 1280×800 and 1920×1080.
+- Final merged build (`ec602d8`, which includes 29's SPDX-header-only source changes): all top-bar controls are in the same positions and row 2 is pixel-identical; row 1 differs only in the build SHA label and the hover-help readout text.
 - The demo project, Library width and bottom-panel height were unchanged between captures.
 
 ## 25-row implementation matrix
@@ -73,7 +73,7 @@ Captures are debug builds of this branch under X11/Xvfb. Xvfb had no usable audi
 | `cargo +1.97.0 clippy --workspace --all-targets --locked -- -D warnings` | Pass |
 | `cargo +1.97.0 test --workspace --locked` | 676 passed, 0 failed, 16 ignored |
 | `cargo +1.97.0 test -p daw-engine --release --locked --test rt_no_alloc` | 37 passed, 0 failed |
-| Visual 1280×800 and 1920×1080 | Captured; top bar pixel-identical to `1e9bc35` |
+| Visual 1280×800 and 1920×1080 | Captured on final `ec602d8`; top-bar control positions unchanged, row 2 pixel-identical, row 1 differs only in build SHA/help text |
 | Audio/listening | NOT RUN (no output device in Xvfb) |
 
 ## Deferred and handover

@@ -18,7 +18,7 @@ No project format, audio engine, DSP, plug-in host or extension change. No new d
 
 ## 2. Current state and real screenshots
 
-Captured from the compiled branch under X11/Xvfb, demo project only:
+Captured from the compiled branch merged with `main` at `ec602d8`, under X11/Xvfb, demo project only:
 
 - `docs/screenshots/2026-12-02-layout/arrangement-1280x800.png`
 - `docs/screenshots/2026-12-02-layout/arrangement-1920x1080.png`
@@ -28,7 +28,7 @@ Captured from the compiled branch under X11/Xvfb, demo project only:
 - `docs/screenshots/2026-12-02-layout/midi-tools-menu-1280x800.png`
 - Before pairs: `before-1280x800.png`, `before-1920x1080.png` from installed `1e9bc35`.
 
-The top two bar rows are pixel-identical before/after at both sizes. Xvfb had no usable audio device, so these images prove layout and reachability only.
+The top-bar controls keep their positions before/after at both sizes; row 2 is pixel-identical, row 1 differs only in the build SHA label and hover-help text. Xvfb had no usable audio device, so these images prove layout and reachability only.
 
 ## 3. Verification
 
@@ -65,8 +65,10 @@ The top two bar rows are pixel-identical before/after at both sizes. Xvfb had no
 
 - Branch: `launch/01a-layout-audit`
 - Base: `1e9bc355c62033f48b57c3f8fe5ee92b310396c5`
-- HEAD: PENDING_COMMIT_SHA
-- Committed: PENDING. Pushed: PENDING. PR: PENDING.
+- Implementation commit: `f7109686d9f421ac8e92fe6bae6db2c05d935f60`
+- Merge with current main (includes launch 29): `ec602d89c89ac8575b648aed47a072156534ddde`
+- Final captures/docs tip: this commit; exact branch tip in the delivery message/PR.
+- Committed: Yes. Pushed: Yes (branch fast-forward; no force). PR: see branch/PR link in the delivery message.
 - Changed: `CHANGELOG.md`, `docs/FEATURE_MATRIX.md`, `docs/KNOWN_LIMITATIONS.md`, `docs/SCREENSHOTS.md`, `docs/UI_UX_SPEC.md`, 11 `crates/daw-ui/src/*.rs` files.
 - New: `docs/ui/LAYOUT_PHASE2_2026-12-02.md`, `docs/screenshots/2026-12-02-layout/` (8 PNGs), phase-1 `docs/ui/` evidence and this report.
 - Privacy: screenshots show the built-in demo project and generic plugin/sample counts only; no home path, email, token, personal project name or recording is visible.
