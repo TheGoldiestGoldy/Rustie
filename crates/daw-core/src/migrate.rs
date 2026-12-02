@@ -7,17 +7,15 @@
 //! [`CURRENT_SCHEMA_VERSION`], then deserializes into [`Project`]. Saving
 //! always writes the current version.
 //!
-//! Rule (see `docs/PROJECT_FORMAT.md`): a model change that renames or
-//! removes a field, or changes what a value means, bumps the version, adds a
-//! `vN_to_vN+1` step below and a fixture under
-//! `crates/daw-core/tests/fixtures/projects/`. Added fields with a serde
-//! default need neither.
+//! Rule (see `docs/PROJECT_FORMAT.md`): every persisted model shape change
+//! bumps the version, adds a `vN_to_vN+1` step below and keeps fixtures under
+//! `crates/daw-core/tests/fixtures/projects/`.
 
 use crate::model::Project;
 use serde_json::Value;
 
 /// The schema version this build writes.
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 
 const VERSION_KEY: &str = "schema_version";
 
@@ -55,6 +53,7 @@ pub fn migrate(mut value: Value, from: u32) -> Result<Value, String> {
         value = match version {
             0 => v0_to_v1(value)?,
             1 => v1_to_v2(value)?,
+            2 => v2_to_v3(value)?,
             _ => unreachable!("missing migration step from {version}"),
         };
     }
@@ -110,6 +109,22 @@ fn v1_to_v2(mut value: Value) -> Result<Value, String> {
             }
         }
     }
+    Ok(value)
+}
+
+/// Version 3 (launch 06): projects gain shared return sends and an explicit
+/// master channel. Existing tracks have no sends; the master starts at unity
+/// with an empty native effect chain.
+fn v2_to_v3(mut value: Value) -> Result<Value, String> {
+    let object = value
+        .as_object_mut()
+        .ok_or("A project file must be a JSON object")?;
+    object.entry("master").or_insert_with(|| {
+        serde_json::json!({
+            "volume": 1.0,
+            "effects": []
+        })
+    });
     Ok(value)
 }
 
@@ -226,6 +241,17 @@ mod tests {
         let loaded = load_project_bytes(&serde_json::to_vec(&value).unwrap()).unwrap();
         assert!(loaded.project.tracks[0].record_input.is_none());
         assert!(loaded.project.tracks[0].record_input_id.is_none());
+    }
+
+    #[test]
+    fn version_two_projects_gain_an_empty_unity_master() {
+        let mut value = serde_json::to_value(project()).unwrap();
+        value[VERSION_KEY] = Value::from(2);
+        value.as_object_mut().unwrap().remove("master");
+        let loaded = load_project_bytes(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(loaded.file_version, 2);
+        assert_eq!(loaded.project.master, Default::default());
+        assert!(loaded.project.tracks[0].sends.is_empty());
     }
 
     #[test]

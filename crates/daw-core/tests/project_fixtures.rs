@@ -13,7 +13,7 @@ use daw_core::{
     BuiltinInstrument, CURRENT_SCHEMA_VERSION, ClapLiveInsert, Clip, ClipKind, ControllerLane,
     ControllerPoint, ControllerTarget, MidiClip, MidiNote, MusicalTime, PitchClass, Project,
     RecordInputChannels, ScaleDefinition, ScaleMode, SidechainConfig, Tempo, Track, TrackKind,
-    load_project_bytes, project_to_json,
+    TrackSend, load_project_bytes, project_to_json,
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -51,6 +51,7 @@ fn full_project() -> Project {
     group
         .effects
         .push(BuiltinEffect::new(BuiltinEffectKind::Eq3));
+    group.sends.push(TrackSend::post_fader(7, 0.25));
 
     let mut drums = Track::new(2, "Drums", TrackKind::Midi);
     drums.group_id = Some(1);
@@ -182,12 +183,23 @@ fn full_project() -> Project {
         scale_override: None,
         groove: None,
     });
-    project.tracks = vec![group, drums, keys, lnf, synth, vocal];
+    let mut return_track = Track::new(7, "A Return", TrackKind::Return);
+    let mut reverb = BuiltinEffect::new(BuiltinEffectKind::VocalReverb);
+    reverb.wet = 1.0;
+    return_track.effects.push(reverb);
+    vocal.sends.push(TrackSend::post_fader(7, 0.5));
+    project.master.volume = 0.9;
+    project
+        .master
+        .effects
+        .push(BuiltinEffect::new(BuiltinEffectKind::Limiter));
+    project.tracks = vec![group, drums, keys, lnf, synth, vocal, return_track];
     // Effect ids are random per session; the fixture needs fixed ones.
     for (n, effect) in project
         .tracks
         .iter_mut()
         .flat_map(|track| &mut track.effects)
+        .chain(&mut project.master.effects)
         .enumerate()
     {
         effect.uid = 101 + n as u64;
@@ -289,6 +301,8 @@ fn old_shapes_keep_their_meaning() {
             .iter()
             .all(|t| t.group_id.is_none() && !t.muted && !t.solo)
     );
+    assert_eq!(pre_group.master, Default::default());
+    assert!(pre_group.tracks.iter().all(|track| track.sends.is_empty()));
     let pre_channels = open("v0-pre-input-channels.slate.json");
     let vocal = pre_channels
         .tracks

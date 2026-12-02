@@ -137,8 +137,10 @@ impl Studio {
             return;
         };
         let supported_track = |track: &&daw_core::Track| {
-            matches!(track.kind, TrackKind::Audio | TrackKind::Group | TrackKind::Midi)
-                && class.supports_track(track.kind == TrackKind::Midi)
+            matches!(
+                track.kind,
+                TrackKind::Audio | TrackKind::Group | TrackKind::Midi | TrackKind::Return
+            ) && class.supports_track(track.kind == TrackKind::Midi)
         };
         if self
             .selected_track

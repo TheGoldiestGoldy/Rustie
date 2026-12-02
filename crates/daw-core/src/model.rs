@@ -35,7 +35,36 @@ pub struct Project {
         skip_serializing_if = "crate::groove::GrooveSettings::is_default"
     )]
     pub groove: crate::groove::GrooveSettings,
+    /// The one project-wide output channel. Older projects deserialize a
+    /// transparent unity-gain master with no inserts.
+    #[serde(default)]
+    pub master: MasterChannel,
     pub tracks: Vec<Track>,
+}
+
+/// At most this many return channels ("A Return" … "H Return").
+pub const MAX_RETURNS: usize = 8;
+
+/// Project-wide output channel, separate from ordinary clip-owning tracks.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MasterChannel {
+    #[serde(default = "default_master_volume")]
+    pub volume: f32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<BuiltinEffect>,
+}
+
+impl Default for MasterChannel {
+    fn default() -> Self {
+        Self {
+            volume: default_master_volume(),
+            effects: Vec::new(),
+        }
+    }
+}
+
+fn default_master_volume() -> f32 {
+    1.0
 }
 
 /// Loop bracket on the Arrangement timeline, in musical time so it follows
@@ -76,6 +105,7 @@ impl Project {
             session: Some(crate::session::Session::default()),
             arrangement_loop: None,
             groove: crate::groove::GrooveSettings::default(),
+            master: MasterChannel::default(),
             tracks: Vec::new(),
         }
     }
@@ -91,7 +121,12 @@ impl Project {
     pub fn ensure_effect_uids(&mut self) -> bool {
         let mut seen = std::collections::HashSet::new();
         let mut changed = false;
-        for effect in self.tracks.iter_mut().flat_map(|track| &mut track.effects) {
+        for effect in self
+            .tracks
+            .iter_mut()
+            .flat_map(|track| &mut track.effects)
+            .chain(&mut self.master.effects)
+        {
             while effect.uid == 0 || !seen.insert(effect.uid) {
                 effect.uid = fresh_effect_uid();
                 changed = true;
@@ -100,9 +135,18 @@ impl Project {
         changed
     }
 
-    /// Reject malformed group routing before a loaded project is played.
-    /// The current UI supports flat group buses, not nested group networks.
+    /// Reject malformed group and return routing before a project is played.
+    /// The current UI supports flat group buses and no return feedback loops.
     pub fn validate_groups(&self) -> Result<(), &'static str> {
+        if self
+            .tracks
+            .iter()
+            .filter(|track| track.kind == TrackKind::Return)
+            .count()
+            > MAX_RETURNS
+        {
+            return Err("a project can have at most eight return channels");
+        }
         for track in &self.tracks {
             if track.kind == TrackKind::Group
                 && (track.group_id.is_some() || !track.clips.is_empty())
@@ -118,6 +162,29 @@ impl Project {
             {
                 return Err("track references a missing or invalid group bus");
             }
+            if track.kind == TrackKind::Return
+                && (track.group_id.is_some()
+                    || !track.clips.is_empty()
+                    || !track.session_slots.is_empty())
+            {
+                return Err("return channels cannot contain clips or belong to groups");
+            }
+            if matches!(track.kind, TrackKind::Return | TrackKind::Master)
+                && !track.sends.is_empty()
+            {
+                return Err("return and master channels cannot feed return channels");
+            }
+            let mut destinations = std::collections::HashSet::new();
+            for send in &track.sends {
+                if !destinations.insert(send.return_id) {
+                    return Err("a track cannot have duplicate sends to one return");
+                }
+                if !self.tracks.iter().any(|candidate| {
+                    candidate.id == send.return_id && candidate.kind == TrackKind::Return
+                }) {
+                    return Err("send references a missing or invalid return channel");
+                }
+            }
         }
         Ok(())
     }
@@ -132,13 +199,93 @@ impl Project {
 
     /// Children of a soloed group are audible; soloing one child suppresses
     /// unrelated tracks, including siblings. Parent mute always overrides solo.
+    ///
+    /// Returns are solo-safe: soloing a track keeps every return audible, so
+    /// the soloed track is heard with its reverb. Soloing a return silences
+    /// the other returns and, with no track soloed, cuts the tracks' direct
+    /// outputs (see [`Self::direct_outputs_cut`]) while their sends still
+    /// feed the soloed return.
     pub fn track_audible(&self, track: &Track) -> bool {
+        if track.kind == TrackKind::Return {
+            let any_return_solo = self
+                .tracks
+                .iter()
+                .any(|t| t.kind == TrackKind::Return && t.solo);
+            return !track.muted && (!any_return_solo || track.solo);
+        }
         let parent = self.group_of(track);
         if track.muted || parent.is_some_and(|group| group.muted) {
             return false;
         }
-        let any_solo = self.tracks.iter().any(|t| t.solo);
+        let any_solo = self
+            .tracks
+            .iter()
+            .any(|t| t.solo && t.kind != TrackKind::Return);
         !any_solo || track.solo || parent.is_some_and(|group| group.solo)
+    }
+
+    /// A return is soloed and no other track is: tracks and groups stop
+    /// feeding the master directly, so only the soloed return is heard.
+    pub fn direct_outputs_cut(&self) -> bool {
+        let mut return_solo = false;
+        for track in &self.tracks {
+            if track.solo {
+                if track.kind != TrackKind::Return {
+                    return false;
+                }
+                return_solo = true;
+            }
+        }
+        return_solo
+    }
+
+    /// Return channels in project order.
+    pub fn returns(&self) -> impl Iterator<Item = &Track> {
+        self.tracks.iter().filter(|t| t.kind == TrackKind::Return)
+    }
+
+    /// Name for a new return: "A Return" … "H Return", first free letter.
+    /// `None` when the project already has [`MAX_RETURNS`].
+    pub fn next_return_name(&self) -> Option<String> {
+        if self.returns().count() >= MAX_RETURNS {
+            return None;
+        }
+        ('A'..='H')
+            .map(|letter| format!("{letter} Return"))
+            .find(|name| !self.tracks.iter().any(|t| &t.name == name))
+            .or_else(|| Some(format!("Return {}", self.returns().count() + 1)))
+    }
+
+    /// Linear gain of one send as it reaches its return. A post-fader send
+    /// already carries the track's fader (and its mute and solo) in the
+    /// graph; a pre-fader send skips the fader, so mute and solo apply here.
+    pub fn send_gain(&self, track: &Track, send: &TrackSend) -> f32 {
+        let audible = if track.kind == TrackKind::Group {
+            !track.muted
+        } else {
+            self.track_audible(track)
+        };
+        if send.pre_fader && !audible {
+            0.0
+        } else {
+            send.clamped_level()
+        }
+    }
+
+    /// Keep return channels below every other track (the Arrangement shows
+    /// them at the bottom). Stable; returns whether anything moved.
+    pub fn keep_returns_last(&mut self) -> bool {
+        let first_return = self.tracks.iter().position(|t| t.kind == TrackKind::Return);
+        let misplaced = first_return.is_some_and(|first| {
+            self.tracks[first..]
+                .iter()
+                .any(|t| t.kind != TrackKind::Return)
+        });
+        if misplaced {
+            self.tracks
+                .sort_by_key(|track| track.kind == TrackKind::Return);
+        }
+        misplaced
     }
 
     /// The group's gain and pan are applied at the actual group graph node;
@@ -274,6 +421,42 @@ pub struct Track {
         skip_serializing_if = "is_default_bend_range"
     )]
     pub pitch_bend_range: u8,
+    /// Feeds into shared return channels. Phase A compiles post-fader sends;
+    /// `pre_fader` is persisted for the dedicated tap slice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sends: Vec<TrackSend>,
+}
+
+/// One track's feed into a shared return channel.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TrackSend {
+    pub return_id: u64,
+    /// Linear gain: 0 is silent and 1 is unity (the UI displays -inf..0 dB).
+    pub level: f32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pre_fader: bool,
+}
+
+impl TrackSend {
+    pub fn post_fader(return_id: u64, level: f32) -> Self {
+        Self {
+            return_id,
+            level: if level.is_finite() {
+                level.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            pre_fader: false,
+        }
+    }
+
+    pub fn clamped_level(self) -> f32 {
+        if self.level.is_finite() {
+            self.level.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
 }
 
 fn default_bend_range() -> u8 {
@@ -497,6 +680,7 @@ impl Track {
             automation: Vec::new(),
             armed: false,
             pitch_bend_range: default_bend_range(),
+            sends: Vec::new(),
         }
     }
 }
@@ -850,6 +1034,109 @@ mod tests {
         p.tracks[1].group_id = Some(1);
         p.tracks[0].group_id = Some(2);
         assert!(p.validate_groups().is_err());
+    }
+
+    #[test]
+    fn returns_are_solo_safe_and_a_soloed_return_cuts_direct_outputs() {
+        let mut p = Project::new("Solo", Tempo::default());
+        let mut kick = Track::new(1, "Kick", TrackKind::Midi);
+        kick.sends.push(TrackSend::post_fader(3, 0.5));
+        let mut snare = Track::new(2, "Snare", TrackKind::Audio);
+        snare.sends.push(TrackSend {
+            return_id: 3,
+            level: 0.5,
+            pre_fader: true,
+        });
+        let a = Track::new(3, "A Return", TrackKind::Return);
+        let b = Track::new(4, "B Return", TrackKind::Return);
+        p.tracks = vec![kick, snare, a, b];
+        let audible = |p: &Project| {
+            p.tracks
+                .iter()
+                .map(|t| p.track_audible(t))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(audible(&p), [true, true, true, true]);
+        assert!(!p.direct_outputs_cut());
+
+        // Track solo: other tracks go quiet, every return stays.
+        p.tracks[0].solo = true;
+        assert_eq!(audible(&p), [true, false, true, true]);
+        assert!(!p.direct_outputs_cut());
+        // The silenced snare's pre-fader send stops too.
+        assert_eq!(p.send_gain(&p.tracks[1], &p.tracks[1].sends[0]), 0.0);
+        assert_eq!(p.send_gain(&p.tracks[0], &p.tracks[0].sends[0]), 0.5);
+
+        // Return solo alone: tracks still feed it, direct outs are cut,
+        // other returns are silent.
+        p.tracks[0].solo = false;
+        p.tracks[2].solo = true;
+        assert_eq!(audible(&p), [true, true, true, false]);
+        assert!(p.direct_outputs_cut());
+        assert_eq!(p.send_gain(&p.tracks[1], &p.tracks[1].sends[0]), 0.5);
+
+        // Both: the soloed track plays directly again.
+        p.tracks[0].solo = true;
+        assert!(!p.direct_outputs_cut());
+        assert_eq!(audible(&p), [true, false, true, false]);
+
+        // Mute always wins.
+        p.tracks[2].muted = true;
+        assert!(!p.track_audible(&p.tracks[2]));
+    }
+
+    #[test]
+    fn returns_are_named_a_to_h_and_kept_below_the_tracks() {
+        let mut p = Project::new("Returns", Tempo::default());
+        assert_eq!(p.next_return_name().as_deref(), Some("A Return"));
+        p.tracks.push(Track::new(1, "A Return", TrackKind::Return));
+        p.tracks.push(Track::new(2, "Keys", TrackKind::Midi));
+        p.tracks.push(Track::new(3, "Bus", TrackKind::Group));
+        assert!(p.keep_returns_last());
+        let order: Vec<u64> = p.tracks.iter().map(|t| t.id).collect();
+        assert_eq!(order, [2, 3, 1]);
+        assert!(!p.keep_returns_last(), "already in order");
+        assert_eq!(p.next_return_name().as_deref(), Some("B Return"));
+        for id in 10..17 {
+            let name = p.next_return_name().unwrap();
+            p.tracks.push(Track::new(id, name, TrackKind::Return));
+        }
+        assert_eq!(p.tracks.last().unwrap().name, "H Return");
+        assert_eq!(p.next_return_name(), None, "eight is the limit");
+        assert!(p.validate_groups().is_ok());
+        p.tracks.push(Track::new(20, "I Return", TrackKind::Return));
+        assert!(p.validate_groups().is_err());
+    }
+
+    #[test]
+    fn return_sends_round_trip_and_reject_invalid_routing() {
+        let mut project = Project::new("Returns", Tempo::default());
+        let mut source = Track::new(1, "Drums", TrackKind::Midi);
+        source.sends.push(TrackSend::post_fader(2, 0.5));
+        let return_track = Track::new(2, "A Return", TrackKind::Return);
+        project.tracks = vec![source, return_track];
+        project.master.volume = 0.8;
+        project
+            .master
+            .effects
+            .push(BuiltinEffect::new(BuiltinEffectKind::Limiter));
+        assert!(project.validate_groups().is_ok());
+
+        let json = serde_json::to_string(&project).unwrap();
+        let restored: Project = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, project);
+
+        project.tracks[0].sends[0].return_id = 99;
+        assert_eq!(
+            project.validate_groups(),
+            Err("send references a missing or invalid return channel")
+        );
+        project.tracks[0].sends[0].return_id = 2;
+        project.tracks[1].sends.push(TrackSend::post_fader(2, 1.0));
+        assert_eq!(
+            project.validate_groups(),
+            Err("return and master channels cannot feed return channels")
+        );
     }
 
     #[test]

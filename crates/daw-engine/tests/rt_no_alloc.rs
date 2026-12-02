@@ -77,6 +77,100 @@ fn all_graph_render_and_automation_operations_are_allocation_free() {
 }
 
 #[test]
+fn send_route_gain_sweeps_are_allocation_free() {
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(NodeSpec::audio(
+            1,
+            Source::Tone {
+                frequency_hz: 220.0,
+                phase: 0.0,
+            },
+        ))
+        .add_node(NodeSpec::returns(2))
+        .add_node(NodeSpec::master(3));
+    builder.route(1, 3, 1.0).route(1, 2, 0.0).route(2, 3, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut output = [0.0_f32; 256];
+    assert_no_alloc(|| {
+        for step in 0..400 {
+            controller
+                .immediate(EngineCommand::SetRouteGain {
+                    from: 1,
+                    to: 2,
+                    gain: (step % 101) as f32 / 100.0,
+                })
+                .unwrap();
+            engine.process_interleaved(&mut output, 2);
+        }
+    });
+    assert!(output.iter().any(|sample| sample.abs() > 0.001));
+}
+
+/// Pre-fader sends read the post-effects tap and ramp like post-fader ones.
+#[test]
+fn pre_fader_send_sweeps_with_a_fader_ramp_are_allocation_free() {
+    let mut source = NodeSpec::audio(
+        1,
+        Source::Tone {
+            frequency_hz: 220.0,
+            phase: 0.0,
+        },
+    );
+    source.gain = 0.0;
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(source)
+        .add_node(NodeSpec::audio(
+            4,
+            Source::Tone {
+                frequency_hz: 330.0,
+                phase: 0.0,
+            },
+        ))
+        .add_node(NodeSpec::returns(2))
+        .add_node(NodeSpec::master(3));
+    builder
+        .route(1, 3, 1.0)
+        .route_pre_fader(1, 2, 0.0)
+        .route(4, 2, 0.0)
+        .route(4, 3, 1.0)
+        .route(2, 3, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut output = [0.0_f32; 256];
+    assert_no_alloc(|| {
+        for step in 0..400 {
+            let gain = (step % 101) as f32 / 100.0;
+            controller
+                .immediate(EngineCommand::SetRouteGain {
+                    from: 1,
+                    to: 2,
+                    gain,
+                })
+                .unwrap();
+            controller
+                .immediate(EngineCommand::SetRouteGain {
+                    from: 4,
+                    to: 2,
+                    gain: 1.0 - gain,
+                })
+                .unwrap();
+            controller
+                .immediate(EngineCommand::RampGain {
+                    node: 1,
+                    target_gain: gain,
+                    duration_frames: 64,
+                })
+                .unwrap();
+            engine.process_interleaved(&mut output, 2);
+        }
+    });
+    assert!(output.iter().any(|sample| sample.abs() > 0.001));
+}
+
+#[test]
 fn loaded_buffers_are_read_without_allocation() {
     let mut builder = GraphBuilder::new(48_000);
     builder
