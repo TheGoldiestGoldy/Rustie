@@ -127,6 +127,7 @@ impl Studio {
         }
         if let Some(id) = target {
             self.selected_track = Some(id);
+            self.master_focus = None;
             self.selected_clip = None;
         }
         match item {

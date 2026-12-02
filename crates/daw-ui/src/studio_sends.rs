@@ -82,8 +82,29 @@ impl Studio {
     /// line with the project. Sends only the route gains that changed; each
     /// glides (at most 0.1 dB per sample), nothing recompiles.
     fn push_mixer_routes(&mut self) {
+        // Without a running graph there is nothing to move; the next
+        // compile reads the project.
+        if self.driver.is_none() {
+            return;
+        }
+        let commands = self.mixer_route_commands();
+        let Some(driver) = self.driver.as_mut() else {
+            return;
+        };
+        for command in commands {
+            let _ = driver.controller().immediate(command);
+        }
+    }
+
+    /// The commands [`Self::push_mixer_routes`] sends: the master fader,
+    /// then each live route whose gain changed (remembered as sent).
+    fn mixer_route_commands(&mut self) -> Vec<EngineCommand> {
         let cut = self.project.direct_outputs_cut();
-        let mut commands = Vec::new();
+        let mut commands = vec![EngineCommand::RampGain {
+            node: MASTER_ID,
+            target_gain: master_gain(&self.project.master),
+            duration_frames: 128,
+        }];
         for route in &mut self.live_routes {
             let wanted = match route.send {
                 Some((track_id, return_id)) => self
@@ -106,18 +127,7 @@ impl Studio {
                 });
             }
         }
-        let master = master_gain(&self.project.master);
-        let Some(driver) = self.driver.as_mut() else {
-            return;
-        };
-        let _ = driver.controller().immediate(EngineCommand::RampGain {
-            node: MASTER_ID,
-            target_gain: master,
-            duration_frames: 128,
-        });
-        for command in commands {
-            let _ = driver.controller().immediate(command);
-        }
+        commands
     }
 
     /// Set one send. Live: no recompile, the route glides to the new level.
@@ -577,6 +587,353 @@ mod send_return_tests {
         }
         played.truncate(exported.len());
 
+        assert!(exported.iter().any(|sample| sample.abs() > 0.01));
+        assert_eq!(exported, played);
+    }
+
+    /// Render `frames` of a studio's graph with a held note on track 1.
+    fn render_held(studio: &mut Studio, frames: usize) -> Vec<StereoFrame> {
+        let mut graph = studio.compiled_graph_with_live(false).unwrap();
+        graph.note_on(Studio::track_midi_node(1).unwrap(), 60, 100);
+        (0..frames)
+            .map(|frame| graph.render_frame(frame as u64))
+            .collect()
+    }
+
+    fn studio_with(project: Project) -> Studio {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = project;
+        studio.next_id = 100;
+        studio
+    }
+
+    #[test]
+    fn a_minus_6_db_send_puts_half_the_amplitude_into_the_return() {
+        // Soloing the return cuts the direct path: only the return is heard.
+        let level = send_level(-6.0206);
+        assert!((level - 0.5).abs() < 1e-4, "{level}");
+        assert_eq!(send_db(0.5).round(), -6.0);
+        let mut solo_return = project_with_send(Some(level), 0.4, false);
+        solo_return.tracks[1].solo = true;
+        let through_return = render_held(&mut studio_with(solo_return), 512);
+        let direct = render_held(&mut studio_with(project_with_send(None, 0.4, false)), 512);
+        assert!(direct.iter().any(|frame| frame.left.abs() > 0.01));
+        for (sent, dry) in through_return.iter().zip(&direct).skip(1) {
+            assert!((sent.left - dry.left * level).abs() < 1e-6);
+            assert!((sent.right - dry.right * level).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn a_pre_fader_send_ignores_the_fader_but_follows_mute_and_solo() {
+        let render = |fader: f32, edit: &dyn Fn(&mut Project)| {
+            let mut project = project_with_send(None, fader, false);
+            project.tracks[0].sends.push(daw_core::TrackSend {
+                return_id: 3,
+                level: 1.0,
+                pre_fader: true,
+            });
+            project.tracks[1].solo = true;
+            edit(&mut project);
+            render_held(&mut studio_with(project), 512)
+        };
+        let loud = render(1.0, &|_| {});
+        let quiet = render(0.1, &|_| {});
+        assert!(loud.iter().any(|frame| frame.left.abs() > 0.01));
+        assert_eq!(loud, quiet, "the fader does not reach a pre-fader send");
+        let muted = render(1.0, &|project| project.tracks[0].muted = true);
+        assert!(muted.iter().all(|frame| frame.left == 0.0), "mute silences it");
+    }
+
+    #[test]
+    fn soloing_a_track_keeps_its_return_and_soloing_a_return_keeps_only_it() {
+        let mut both = project_with_send(Some(0.5), 0.4, false);
+        let mut other = Track::new(5, "Other", TrackKind::Midi);
+        other.volume = 0.4;
+        both.tracks.insert(1, other);
+        let plain = render_held(&mut studio_with(both.clone()), 256);
+        let mut track_solo = both.clone();
+        track_solo.tracks[0].solo = true;
+        // Track 5 holds no note, so soloing track 1 keeps the whole sound:
+        // its direct path and its return.
+        assert_eq!(render_held(&mut studio_with(track_solo), 256), plain);
+        let mut source_muted = both.clone();
+        source_muted.tracks[0].muted = true;
+        let silent = render_held(&mut studio_with(source_muted), 256);
+        assert!(silent.iter().all(|frame| frame.left == 0.0));
+    }
+
+    #[test]
+    fn send_knob_moves_never_recompile_and_glide_at_most_1_db_per_sample() {
+        let mut studio = studio_with(project_with_send(None, 0.5, false));
+        studio.project.tracks[1].solo = true;
+        let mut graph = studio.compiled_graph().unwrap();
+        let compiles = studio.graph_compiles;
+        assert!(
+            studio.live_routes.iter().any(|route| route.send == Some((1, 3))),
+            "a silent route waits for the knob"
+        );
+        graph.note_on(Studio::track_midi_node(1).unwrap(), 60, 100);
+        let (mut controller, mut engine) = daw_engine::create_engine(graph);
+        controller.immediate(EngineCommand::Play).unwrap();
+        let mut rendered = Vec::new();
+        let mut buffer = vec![0.0_f32; 64 * 2];
+        let mut levels = Vec::new();
+        // A 1 s drag from off to 0 dB and back down, 60 UI frames a second.
+        for step in 0..60 {
+            let db = if step < 30 {
+                SEND_OFF_DB + step as f32 * 2.0
+            } else {
+                -(step - 30) as f32 * 2.0
+            };
+            studio.set_send_level(1, 3, send_level(db));
+            levels.push(studio.project.tracks[0].sends.first().map_or(0.0, |s| s.level));
+            for command in studio.mixer_route_commands() {
+                controller.immediate(command).unwrap();
+            }
+            for _ in 0..12 {
+                engine.process_interleaved(&mut buffer, 2);
+                rendered.extend(buffer.chunks(2).map(|frame| frame[0]));
+            }
+        }
+        assert_eq!(studio.graph_compiles, compiles, "no compile during the drag");
+        assert!(levels.iter().any(|&level| level > 0.9));
+        // Only the return is heard: a steady sine scaled by the gliding
+        // route gain. The engine test checks the per-sample limit exactly;
+        // here the peak of one 64-sample window may differ from the next by
+        // at most 64 glide steps (6.4 dB), however fast the knob moved.
+        let envelope: Vec<f32> = rendered
+            .chunks(64)
+            .map(|window| window.iter().fold(0.0_f32, |peak, s| peak.max(s.abs())))
+            .collect();
+        assert!(envelope.iter().any(|&peak| peak > 0.01), "the send was heard");
+        for pair in envelope.windows(2) {
+            if pair[0] > 1e-3 && pair[1] > 1e-3 {
+                let db = 20.0 * (pair[1] / pair[0]).log10().abs();
+                assert!(db <= 64.0 * daw_engine::graph::ROUTE_RAMP_DB_PER_SAMPLE + 0.5, "{db} dB per window");
+            }
+        }
+    }
+
+    #[test]
+    fn adding_a_return_names_it_puts_a_wet_reverb_on_it_and_keeps_it_last() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        let tracks = studio.project.tracks.len();
+        studio.add_return_track();
+        let added = studio.project.tracks.last().unwrap().clone();
+        assert_eq!(added.kind, TrackKind::Return);
+        assert_eq!(added.name, "A Return");
+        assert_eq!(added.effects.len(), 1);
+        assert_eq!(added.effects[0].kind, BuiltinEffectKind::VocalReverb);
+        assert_eq!(added.effects[0].wet, 1.0);
+        assert_eq!(studio.selected_track, Some(added.id));
+        studio.add_midi_track();
+        studio.compiled_graph().unwrap();
+        assert_eq!(studio.project.tracks.len(), tracks + 2);
+        assert_eq!(studio.project.tracks.last().unwrap().id, added.id, "returns stay at the bottom");
+        studio.add_return_track();
+        assert_eq!(studio.project.tracks.last().unwrap().name, "B Return");
+        for _ in 0..10 {
+            studio.add_return_track();
+        }
+        assert_eq!(studio.project.returns().count(), daw_core::MAX_RETURNS);
+        assert!(studio.project.validate_groups().is_ok());
+    }
+
+    #[test]
+    fn deleting_a_return_and_its_sends_is_one_undo_step() {
+        let mut studio = studio_with(project_with_send(Some(0.5), 0.4, false));
+        let mut group = Track::new(4, "Bus", TrackKind::Group);
+        group.sends.push(daw_core::TrackSend::post_fader(3, 0.25));
+        studio.project.tracks.insert(0, group);
+        let selection = studio.editor_selection();
+        studio.history = ProjectHistory::new(&studio.project);
+        let before = studio.project.clone();
+        studio.remove_track_confirmed(3);
+        studio.history.observe(&mut studio.project, selection, false);
+        assert!(studio.project.tracks.iter().all(|t| t.sends.is_empty()));
+        assert!(studio.project.validate_groups().is_ok());
+        studio.history_step(false);
+        assert_eq!(studio.project, before, "one undo brings the return and every send back");
+    }
+
+    #[test]
+    fn copy_duplicate_and_paste_keep_sends_to_returns_that_still_exist() {
+        let mut studio = studio_with(project_with_send(Some(0.5), 0.4, false));
+        studio.project.tracks[0].sends[0].pre_fader = true;
+        studio.duplicate_channel(1);
+        let copy = studio.project.tracks.iter().find(|t| t.name == "Source copy").unwrap();
+        assert_eq!(copy.sends, studio.project.tracks[0].sends);
+        studio.copy_channel(1);
+        studio.remove_track_confirmed(3);
+        studio.paste_channel(None);
+        let pasted = studio.project.tracks.iter().find(|t| t.name == "Source copy 2").unwrap();
+        assert!(pasted.sends.is_empty(), "the return is gone");
+        assert!(studio.project.validate_groups().is_ok());
+    }
+
+    #[test]
+    fn the_master_strip_selects_the_master_chain_for_effects_and_drops() {
+        let mut studio = studio_with(project_with_send(Some(0.5), 0.4, false));
+        studio.selected_track = Some(1);
+        studio.select_master();
+        assert_eq!(studio.chain_owner(), Some(MASTER_CHANNEL_KEY));
+        assert_eq!(studio.detail, Detail::Channel);
+        studio.add_builtin_effect(BuiltinEffectKind::Limiter);
+        assert_eq!(studio.project.master.effects.len(), 1);
+        assert!(studio.project.tracks[0].effects.is_empty());
+        studio.apply_master_drop(LibraryItem::Effect(BuiltinEffectKind::Eq3));
+        assert_eq!(studio.project.master.effects[1].kind, BuiltinEffectKind::Eq3);
+        studio.apply_master_drop(LibraryItem::Plugin("/x/plugin.clap".into()));
+        assert_eq!(studio.project.master.effects.len(), 2, "plug-ins are refused");
+        assert!(!library_item_accepts(
+            &LibraryItem::Plugin("/x/plugin.clap".into()),
+            Some(TrackKind::Master)
+        ));
+        // A return takes Library effects like a track.
+        studio.apply_library_drop(Some(3), LibraryItem::Effect(BuiltinEffectKind::Delay));
+        assert!(!studio.master_selected(), "picking a channel hands the focus back");
+        assert_eq!(studio.project.tracks[1].effects[0].kind, BuiltinEffectKind::Delay);
+        // A master knob is live like any effect knob.
+        studio.select_master();
+        studio.compiled_graph().unwrap();
+        studio.fx_rebuild_pending = false;
+        let compiles = studio.graph_compiles;
+        let before = effect_chain_structure(&studio.project.master.effects);
+        studio.project.master.effects[0].beat.ceiling_db = -3.0;
+        studio.effect_chain_edited(MASTER_CHANNEL_KEY, &before);
+        assert!(!studio.fx_rebuild_pending);
+        assert_eq!(studio.graph_compiles, compiles);
+    }
+
+    #[test]
+    fn undo_of_a_send_or_master_fader_move_is_live() {
+        let mut studio = studio_with(project_with_send(Some(0.5), 0.4, false));
+        studio.compiled_graph().unwrap();
+        let selection = studio.editor_selection();
+        studio.history = ProjectHistory::new(&studio.project);
+        studio.set_send_level(1, 3, 0.1);
+        studio.project.master.volume = 0.7;
+        studio.history.observe(&mut studio.project, selection, false);
+        let compiles = studio.graph_compiles;
+        studio.history_step(false);
+        assert_eq!(studio.project.tracks[0].sends[0].level, 0.5);
+        assert_eq!(studio.project.master.volume, 1.0);
+        assert_eq!(studio.graph_compiles, compiles, "no rebuild for a knob undo");
+        let route = studio
+            .live_routes
+            .iter()
+            .find(|route| route.send == Some((1, 3)))
+            .unwrap();
+        assert_eq!(route.gain, 0.5, "the live route took the old level");
+    }
+
+    #[test]
+    fn mixer_and_master_channel_render_headless_with_returns() {
+        let ctx = eg_test_context();
+        let creation = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut studio = Studio::new(&creation, None);
+        for _ in 0..5 {
+            studio.add_return_track();
+        }
+        let source = studio.project.tracks[0].id;
+        let first_return = studio.project.returns().next().unwrap().id;
+        studio.set_send_level(source, first_return, 0.5);
+        studio.toggle_send_pre_fader(source, first_return);
+        let frame = |studio: &mut Studio| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1540.0, 940.0))),
+                    ..Default::default()
+                },
+                |ctx| studio.detail_panel(ctx),
+            );
+        };
+        studio.detail = Detail::Mixer;
+        for _ in 0..3 {
+            frame(&mut studio);
+        }
+        studio.select_master();
+        studio.add_builtin_effect(BuiltinEffectKind::Limiter);
+        for _ in 0..3 {
+            frame(&mut studio);
+        }
+        assert_eq!(studio.detail, Detail::Channel);
+        assert!(studio.master_selected());
+        assert!(studio.project.tracks[0].sends[0].pre_fader);
+    }
+
+    #[test]
+    fn export_matches_playback_with_pre_fader_and_group_sends() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = project_with_send(Some(0.5), 0.6, true);
+        studio.next_id = 100;
+        let source = studio.project.track_mut(1).unwrap();
+        source.sends.push(daw_core::TrackSend {
+            return_id: 3,
+            level: 0.4,
+            pre_fader: true,
+        });
+        source.volume = 0.3;
+        source.clips.push(Clip {
+            id: 10,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(4 * PPQ),
+            kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+                pitch: 64,
+                start: MusicalTime::ZERO,
+                duration: MusicalTime::from_ticks(PPQ),
+                velocity: 110,
+                muted: false,
+            }])),
+            scale_override: None,
+            groove: None,
+        });
+        let mut delay = BuiltinEffect::new(BuiltinEffectKind::Delay);
+        delay.wet = 0.8;
+        studio.project.track_mut(3).unwrap().effects.push(delay);
+        studio.project.master.volume = 0.9;
+        studio
+            .project
+            .master
+            .effects
+            .push(BuiltinEffect::new(BuiltinEffectKind::Saturator));
+        studio.project.master.effects.push(BuiltinEffect::new(BuiltinEffectKind::Limiter));
+        assert!(studio.project.validate_groups().is_ok());
+
+        let frames = studio.tick_to_frame(4 * PPQ);
+        let schedule = studio.compiled_arrangement_schedule();
+        let file = std::env::temp_dir().join(format!(
+            "rustie-pre-send-export-parity-{}.wav",
+            std::process::id()
+        ));
+        let graph = studio.compiled_graph_with_live(false).unwrap();
+        render_mix_to_wav(graph, &schedule, frames, &file, 48_000).unwrap();
+        let exported: Vec<f32> = hound::WavReader::open(&file)
+            .unwrap()
+            .into_samples::<f32>()
+            .map(Result::unwrap)
+            .collect();
+        let _ = fs::remove_file(&file);
+
+        let mut graph = studio.compiled_graph_with_live(false).unwrap();
+        graph.set_sequencer(ArrangementSequencer::new(&schedule));
+        let (mut controller, mut engine) = daw_engine::create_engine(graph);
+        controller
+            .immediate(EngineCommand::SetGain {
+                node: METRONOME_ID,
+                gain: 0.0,
+            })
+            .unwrap();
+        controller.seek_arrangement(0, 1).unwrap();
+        controller.immediate(EngineCommand::Play).unwrap();
+        let mut played = Vec::new();
+        let mut buffer = vec![0.0_f32; 300 * 2];
+        while played.len() < exported.len() {
+            engine.process_interleaved(&mut buffer, 2);
+            played.extend_from_slice(&buffer);
+        }
+        played.truncate(exported.len());
         assert!(exported.iter().any(|sample| sample.abs() > 0.01));
         assert_eq!(exported, played);
     }
