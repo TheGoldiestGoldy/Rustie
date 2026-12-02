@@ -45,6 +45,7 @@ No project schema, audio-engine behaviour, plug-in contract, package name or ext
 | Rust tests | `cargo test --workspace --locked` | **668 passed, 0 failed, 16 ignored** |
 | RT allocation guard | `cargo test -p daw-engine --release --locked --test rt_no_alloc` | **37 passed, 0 failed**, run even though this branch changes no engine semantics |
 | Dependency gate | `cargo-deny 0.22.2 --manifest-path ./Cargo.toml check` | **PASS with exceptions**, see above |
+| GitHub Actions | PR #58 run [46961454164](https://github.com/TheGoldiestGoldy/Rusty/actions/runs/46961454164) | **PASS**: cargo-deny 0.22.2, 18 fixture tests, full workspace (668 passed), 37 RT tests, notices check |
 | Whitespace | `git diff --check` | **PASS** |
 | Toolchain | `rustc --version` | **1.100.0**, while CI pins **1.97.0**; no 1.97.0 toolchain is installed locally, so results are from 1.100.0 |
 
@@ -55,9 +56,9 @@ The 16 ignored tests are pre-existing conditional hardware/plug-in/benchmark cas
 - **UFL exception is not approved.** `epaint_default_fonts 0.33.3` includes Ubuntu Light under `Ubuntu-font-1.0`. The crate/version-scoped exception is explicitly `OWNER REVIEW REQUIRED`.
 - **Four unmaintained-advisory ignores are not approved.** `RUSTSEC-2026-0192/0370/0371/0372` have no patched releases; each ignore has an upstream link and removal trigger.
 - **`assert_no_alloc 1.1.2` is BSD-1-Clause**, outside the owner-approved allowlist. It is a dev-dependency and opt-in `rt-guard` feature, not in the default shipped graph. If `rt-guard` is ever shipped, the owner must approve BSD-1-Clause or replace it.
-- No CI run has been observed for the new workflow. Local cargo-deny 0.22.2 was downloaded from the exact release the action's Dockerfile uses, but GitHub Actions itself was not run.
 - No acoustic, GUI, packaging or release-artifact verification was performed; none is claimed.
-- The Rust workspace version and CI-pinned version differ locally, as recorded above.
+- The local Rust workspace version and CI-pinned version differ (1.100.0 vs 1.97.0); CI itself ran on the pinned toolchain and passed.
+- The first-pass CI proves the default-graph gate, not release acceptance; the owner exceptions remain unapproved.
 
 ## 5. What remains: next priorities
 
@@ -72,8 +73,9 @@ The 16 ignored tests are pre-existing conditional hardware/plug-in/benchmark cas
 
 - Branch: `launch/29-licensing-and-compliance`.
 - Base: `1e9bc355c62033f48b57c3f8fe5ee92b310396c5` (current `origin/main` at start).
-- Committed: see the coordinator checkpoint; this report is committed with the scoped first-pass change.
-- Pushed: see final coordinator handover; no force-push.
+- Committed: yes. Head before this report update: `0692e3649509ec0817229470fc6515f629fb0b5a`; the report update is the next fast-forward commit.
+- Pushed: yes, fast-forward to `origin/launch/29-licensing-and-compliance`; PR [#58](https://github.com/TheGoldiestGoldy/Rusty/pull/58). No force-push.
+- CI: [run 46961454164](https://github.com/TheGoldiestGoldy/Rusty/actions/runs/46961454164) passed all jobs.
 - Changed/untracked files: 104 SPDX-only `.rs` edits, `Cargo.lock`, `Cargo.toml` comment, `CONTENT_SOURCES.json`, notices outputs, CI, docs and the three new guard/test files plus `deny.toml`.
 - Private checkpoint preserved outside the source tree at `/home/johnny/Projects/Rustie-launch-plan/coordinator-runs/29-flash-checkpoint-20261202/` (SHA, status, binary diff, untracked copies).
 - Secret/privacy check: no home paths, credentials, private recordings or secrets added; `git diff` scanned before commit.

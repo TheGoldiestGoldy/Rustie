@@ -22,6 +22,7 @@ These are commands actually run in `worktree 29-licensing-and-compliance` at bas
 | Dependency gate without the Ubuntu exception | `cargo-deny 0.22.2 -L error --config <temporary deny.toml with exceptions = []> check licenses` | **FAILED**: `Ubuntu-font-1.0` rejected for `epaint_default_fonts 0.33.3` |
 | Dependency gate without advisory ignores | `cargo-deny 0.22.2 -L error --config <temporary deny.toml: unmaintained = all, ignore = []> check advisories` | **FAILED**: four unmaintained advisories, `RUSTSEC-2026-0192/0370/0371/0372` |
 | Locked advisory state | `cargo metadata --locked` plus RustSec database commit `9f3c50a` (2026-12-02) | `url` 2.5.9 resolved; `RUSTSEC-2026-0592` no longer applies |
+| PR CI | [run 46961454164](https://github.com/TheGoldiestGoldy/Rusty/actions/runs/46961454164) on `launch/29-licensing-and-compliance` | **PASS**: cargo-deny 0.22.2, 18 fixture tests, full workspace 668 passed / 16 ignored, 37 RT tests, notices check |
 
 The `url` vulnerability is confirmed against the official RustSec record, not model memory: **RUSTSEC-2026-0592**, “Stack overflow in `Url::origin()` on nested `blob:` URLs”, affected functions `<= 2.5.8`, patched `>= 2.5.9` ([rustsec.org](https://rustsec.org/advisories/RUSTSEC-2026-0592), [upstream fix](https://github.com/servo/rust-url/pull/1186)). The lockfile now resolves `url 2.5.9` and `form_urlencoded 1.2.3`; no ignore remains for it. `pin-project-lite` 0.2.17 was also yanked and is now 0.2.19.
 
