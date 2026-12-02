@@ -1,5 +1,13 @@
 # Changelog
 
+## 2 December 2026: Licensing and compliance guard (launch 29, first pass)
+
+- CI now runs `cargo deny check` against an explicit GPL-compatible licence allowlist, RustSec advisories, duplicate-version warnings and source restrictions.
+- Every tracked Rust source has an SPDX GPL-3.0-or-later header. A repository content register and guard cover factory/demo audio, mda tables and the generated QA SoundFont fixture.
+- Fixture tests negative-test the guard: uncovered and duplicate content, unsupported licences, lost mda attribution, unresolved metadata paths, malformed JSON and missing release notices all fail; the valid fixture passes.
+- Generated notices now enumerate vendored non-Cargo source and dynamically linked Linux system interfaces. Release documentation requires licence files in archives and `/usr/share/licenses/rusty/`, corresponding source at the release tag and a CycloneDX SBOM.
+- This is an engineering audit, not legal advice. The crate-scoped Ubuntu Font Licence exception, upstream maintenance advisories and the pre-existing RustyDAW/Rusty audio-name collisions remain explicit owner-review items.
+
 ## 2 December 2026: Audio clip tools: reverse, repitch, slice to Drum Rack (launch 09)
 
 - **Reverse.** Right-click an audio clip, Reverse (or press R on selected audio clips; the audio editor has a Reverse box). The clip plays backwards, nothing is rewritten, and the clip shows a REV tag with a mirrored waveform. Fades stay at the same ends of the clip. Works in Session too.
