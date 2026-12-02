@@ -67,8 +67,9 @@ The top-bar controls keep their positions before/after at both sizes; row 2 is p
 - Base: `1e9bc355c62033f48b57c3f8fe5ee92b310396c5`
 - Implementation commit: `f7109686d9f421ac8e92fe6bae6db2c05d935f60`
 - Merge with current main (includes launch 29): `ec602d89c89ac8575b648aed47a072156534ddde`
-- Final captures/docs tip: this commit; exact branch tip in the delivery message/PR.
-- Committed: Yes. Pushed: Yes (branch fast-forward; no force). PR: see branch/PR link in the delivery message.
+- Final capture/docs commit: `b95004248a80d56f588a6bb94d13407df84dd5df`
+- PR: [#59](https://github.com/TheGoldiestGoldy/Rusty/pull/59), targeting `main`
+- Committed: Yes. Pushed: Yes (branch fast-forward; no force).
 - Changed: `CHANGELOG.md`, `docs/FEATURE_MATRIX.md`, `docs/KNOWN_LIMITATIONS.md`, `docs/SCREENSHOTS.md`, `docs/UI_UX_SPEC.md`, 11 `crates/daw-ui/src/*.rs` files.
 - New: `docs/ui/LAYOUT_PHASE2_2026-12-02.md`, `docs/screenshots/2026-12-02-layout/` (8 PNGs), phase-1 `docs/ui/` evidence and this report.
 - Privacy: screenshots show the built-in demo project and generic plugin/sample counts only; no home path, email, token, personal project name or recording is visible.
