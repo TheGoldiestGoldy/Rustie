@@ -24,6 +24,7 @@ pub mod realtime;
 pub mod sampler;
 pub mod sequencer;
 pub mod session;
+pub mod slicing;
 
 pub use arrangement_schedule::{
     ArrangementSchedule, AutomationCurve, AutomationParam, ScheduleCursor, TimedCommand,
