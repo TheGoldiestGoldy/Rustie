@@ -12,6 +12,34 @@
     "grid": "Sixteenth",
     "swing_percent": 60.0
   },
+  "master": {
+    "effects": [
+      {
+        "attack_ms": 10.0,
+        "decay_s": 1.7999999523162842,
+        "enabled": true,
+        "gains_db": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "kind": "Limiter",
+        "makeup_db": 0.0,
+        "ratio": 4.0,
+        "release_ms": 100.0,
+        "threshold_db": -18.0,
+        "tone": 0.5,
+        "uid": 105,
+        "wet": 0.2199999988079071
+      }
+    ],
+    "volume": 0.8999999761581421
+  },
   "metronome_enabled": true,
   "metronome_volume": 0.6000000238418579,
   "name": "Fixture Song",
@@ -76,6 +104,12 @@
       "muted": false,
       "name": "Drums bus",
       "pan": 0.0,
+      "sends": [
+        {
+          "level": 0.25,
+          "return_id": 7
+        }
+      ],
       "solo": false,
       "volume": 1.0
     },
@@ -399,27 +433,6 @@
       "volume": 1.0
     },
     {
-      "automation": [
-        {
-          "enabled": true,
-          "points": [
-            {
-              "time": 0,
-              "value": 0.20000000298023224
-            },
-            {
-              "time": 3840,
-              "value": 0.8999999761581421
-            }
-          ],
-          "target": {
-            "PluginParam": {
-              "insert_uid": 7001,
-              "param_id": 42
-            }
-          }
-        }
-      ],
       "clips": [],
       "id": 5,
       "instrument": {
@@ -442,15 +455,13 @@
           "bundle": "/usr/lib/clap/Surge XT.clap",
           "class_id": "org.surge-synth-team.surge-xt",
           "enabled": false,
-          "last_touched": 42,
           "state": {
             "data_hex": "7374617465",
             "format": "clap",
             "plugin_uid": "org.surge-synth-team.surge-xt",
             "sample_rate": 48000,
             "version": 1
-          },
-          "uid": 7001
+          }
         }
       ],
       "muted": false,
@@ -561,8 +572,49 @@
       "record_input": "AIR 192|6",
       "record_input_channels": "Mono2",
       "record_input_id": "alsa_input.usb-AIR",
+      "sends": [
+        {
+          "level": 0.5,
+          "return_id": 7
+        }
+      ],
       "solo": true,
       "volume": 0.800000011920929
+    },
+    {
+      "clips": [],
+      "effects": [
+        {
+          "attack_ms": 10.0,
+          "decay_s": 1.7999999523162842,
+          "enabled": true,
+          "gains_db": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "kind": "VocalReverb",
+          "makeup_db": 0.0,
+          "ratio": 4.0,
+          "release_ms": 120.0,
+          "threshold_db": -18.0,
+          "tone": 0.5,
+          "uid": 104,
+          "wet": 1.0
+        }
+      ],
+      "id": 7,
+      "kind": "Return",
+      "muted": false,
+      "name": "A Return",
+      "pan": 0.0,
+      "solo": false,
+      "volume": 1.0
     }
   ]
 }

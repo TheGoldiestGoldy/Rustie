@@ -206,8 +206,10 @@ impl Studio {
         // running workers moved must not be captured back over it.
         self.forget_moved_plugin_params();
         if self.only_effect_params_differ(&before) {
-            // Knob-only undo: the live banks take the old values, no rebuild.
+            // Knob-only undo: the live banks and routes take the old
+            // values, no rebuild.
             self.push_all_effect_params();
+            self.push_mixer_routes();
         } else {
             self.restart_for_edit();
         }

@@ -1186,6 +1186,7 @@ impl Studio {
                     let track_tag = match track.kind {
                         TrackKind::Midi => "MIDI",
                         TrackKind::Group => "GRP",
+                        TrackKind::Return => "RET",
                         _ => "AUD",
                     };
                     painter.text(Pos2::new(row_rect.left() + 12.0, row_y + 13.0),

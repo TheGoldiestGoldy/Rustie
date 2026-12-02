@@ -232,6 +232,7 @@ pub fn track_bytes(track: &Track) -> usize {
             .map(|lane| 64 + lane.points.len() * 24)
             .sum::<usize>()
         + track.effects.len() * 256
+        + track.sends.len() * size_of::<crate::TrackSend>()
         + track.instrument.as_ref().map_or(0, |_| 4096)
         + track
             .live_inserts

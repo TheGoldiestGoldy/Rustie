@@ -5,7 +5,17 @@
 - Any automatable plug-in parameter can now have an automation lane under its track, drawn and edited like volume and pan. Right-click a parameter knob in the plug-in card and choose Show automation, or use the track menu's Automation ▸ Show last-moved plug-in parameter.
 - Automation reaches the plug-in on the exact sample, follows seeks and loops, and is in exported WAV files exactly as you hear it. The knob in the card follows the lane while it plays.
 - The card's AUTOMATED key lists only the parameters that have a lane.
-- Project files are now format version 3: each plug-in gets a fixed id the lanes point at. Projects saved before this open normally; a version 3 project opens read-only in older Rusty builds.
+- Project files are now format version 4 (after launch 06's version 3): each plug-in, including plug-ins on Return and group tracks, gets a fixed id the lanes point at. Projects saved before this, with or without returns and sends, open normally; a version 4 project opens read-only in older Rusty builds.
+
+## 2 December 2026: Sends, returns and master chain (launch 06)
+
+- **Return tracks.** Mixer `+ RETURN` (or "Add return track" in any track menu) adds "A Return" … "H Return", at most eight, each starting with VOCAL REVERB 100% wet. Returns have effects, plug-ins, fader, pan, mute and solo, sit between the tracks and MASTER in the mixer, and stay at the bottom of the Arrangement as clipless tracks with volume/pan automation.
+- **Sends.** Every Audio, MIDI and group strip has one small send knob per return (A, B, …) above its fader, -INF to 0 dB. Knob moves are live: the route glides at most 0.1 dB per sample and nothing recompiles. Right-click a knob for **Pre-fader**: the send then taps the channel after its effects and before its fader, so the fader no longer changes it (mute and solo still do).
+- **Master chain.** Click MASTER on the mixer to show its chain in the CHANNEL tab; Library effects dropped on the MASTER strip or tab (or clicked while it is selected) go on the master, before the output clamp. The MASTER strip gains a fader and lists its effects.
+- **Solo.** Returns are solo-safe: soloing a track keeps the returns, so you hear it with its reverb. Soloing a return silences the other returns and the tracks' direct outputs while their sends keep feeding it.
+- Deleting a return removes the sends to it in the same undo step. Copy, paste and duplicate of a channel keep its sends. Undo of a send or master-fader move is live too.
+- Playback, Session and WAV export share one graph; export stays sample-identical to playback with sends, pre-fader sends, group sends and a master chain.
+- Project format version 3 (from ChatGPT/Codex's phase A): version 2 projects open with no returns, no sends and a unity master with no effects.
 
 ## 2 December 2026: Plug-in parameters (launch 02A)
 

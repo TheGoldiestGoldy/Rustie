@@ -438,7 +438,8 @@ impl Studio {
             TrackKind::Midi => Self::track_midi_node(track.id).ok().into_iter().collect(),
             TrackKind::Audio => Self::track_audio_node(track.id).ok().into_iter().collect(),
             TrackKind::Group => Self::group_node(track.id).ok().into_iter().collect(),
-            TrackKind::Return | TrackKind::Master => Vec::new(),
+            TrackKind::Return => Self::return_node(track.id).ok().into_iter().collect(),
+            TrackKind::Master => Vec::new(),
         }
     }
 

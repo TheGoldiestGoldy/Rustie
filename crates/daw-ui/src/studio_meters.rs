@@ -35,6 +35,7 @@ impl Studio {
                 }
             }
             TrackKind::Group => nodes.extend(Self::group_node(track.id).ok()),
+            TrackKind::Return => nodes.extend(Self::return_node(track.id).ok()),
             _ => {
                 // Arrangement lane and Session lane share this node id.
                 nodes.extend(Self::track_audio_node(track.id).ok());

@@ -7,17 +7,15 @@
 //! [`CURRENT_SCHEMA_VERSION`], then deserializes into [`Project`]. Saving
 //! always writes the current version.
 //!
-//! Rule (see `docs/PROJECT_FORMAT.md`): a model change that renames or
-//! removes a field, or changes what a value means, bumps the version, adds a
-//! `vN_to_vN+1` step below and a fixture under
-//! `crates/daw-core/tests/fixtures/projects/`. Added fields with a serde
-//! default need neither.
+//! Rule (see `docs/PROJECT_FORMAT.md`): every persisted model shape change
+//! bumps the version, adds a `vN_to_vN+1` step below and keeps fixtures under
+//! `crates/daw-core/tests/fixtures/projects/`.
 
 use crate::model::Project;
 use serde_json::Value;
 
 /// The schema version this build writes.
-pub const CURRENT_SCHEMA_VERSION: u32 = 3;
+pub const CURRENT_SCHEMA_VERSION: u32 = 4;
 
 const VERSION_KEY: &str = "schema_version";
 
@@ -56,6 +54,7 @@ pub fn migrate(mut value: Value, from: u32) -> Result<Value, String> {
             0 => v0_to_v1(value)?,
             1 => v1_to_v2(value)?,
             2 => v2_to_v3(value)?,
+            3 => v3_to_v4(value)?,
             _ => unreachable!("missing migration step from {version}"),
         };
     }
@@ -114,10 +113,28 @@ fn v1_to_v2(mut value: Value) -> Result<Value, String> {
     Ok(value)
 }
 
-/// Version 3 (launch 02B): automation lanes can drive plug-in parameters,
-/// addressed by a stable per-insert `uid`. Every insert without one gets
-/// `legacy_insert_uid(track, index)`.
+/// Version 3 (launch 06): projects gain shared return sends and an explicit
+/// master channel. Existing tracks have no sends; the master starts at unity
+/// with an empty native effect chain.
 fn v2_to_v3(mut value: Value) -> Result<Value, String> {
+    let object = value
+        .as_object_mut()
+        .ok_or("A project file must be a JSON object")?;
+    object.entry("master").or_insert_with(|| {
+        serde_json::json!({
+            "volume": 1.0,
+            "effects": []
+        })
+    });
+    Ok(value)
+}
+
+/// Version 4 (launch 02B): automation lanes can drive plug-in parameters,
+/// addressed by a stable per-insert `uid`. Every insert without one gets
+/// `legacy_insert_uid(track, index)`. This covers every track kind that can
+/// hold plug-ins, Return and Group tracks included; returns, sends and the
+/// master channel from version 3 are left as they are.
+fn v3_to_v4(mut value: Value) -> Result<Value, String> {
     let object = value
         .as_object_mut()
         .ok_or("A project file must be a JSON object")?;
@@ -254,6 +271,48 @@ mod tests {
         let loaded = load_project_bytes(&serde_json::to_vec(&value).unwrap()).unwrap();
         assert!(loaded.project.tracks[0].record_input.is_none());
         assert!(loaded.project.tracks[0].record_input_id.is_none());
+    }
+
+    #[test]
+    fn version_two_projects_gain_an_empty_unity_master() {
+        let mut value = serde_json::to_value(project()).unwrap();
+        value[VERSION_KEY] = Value::from(2);
+        value.as_object_mut().unwrap().remove("master");
+        let loaded = load_project_bytes(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(loaded.file_version, 2);
+        assert_eq!(loaded.project.master, Default::default());
+        assert!(loaded.project.tracks[0].sends.is_empty());
+    }
+
+    #[test]
+    fn version_three_returns_keep_sends_and_their_plugins_get_uids() {
+        let mut value = serde_json::to_value(project()).unwrap();
+        value[VERSION_KEY] = Value::from(3);
+        let insert = serde_json::json!({
+            "bundle": "/usr/lib/clap/Room.clap",
+            "class_id": "room",
+            "enabled": true
+        });
+        value["tracks"][0]["sends"] = serde_json::json!([{ "return_id": 9, "level": 0.5 }]);
+        let mut ret = serde_json::to_value(Track::new(9, "A Return", TrackKind::Return)).unwrap();
+        ret["live_inserts"] = serde_json::json!([insert.clone(), insert]);
+        value["tracks"].as_array_mut().unwrap().push(ret);
+        let loaded = load_project_bytes(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(loaded.file_version, 3);
+        let project = loaded.project;
+        assert_eq!(project.tracks[0].sends.len(), 1);
+        assert_eq!(project.tracks[0].sends[0].return_id, 9);
+        let ret = &project.tracks[1];
+        assert_eq!(ret.kind, TrackKind::Return);
+        let uids: Vec<_> = ret.live_inserts.iter().map(|insert| insert.uid).collect();
+        assert_eq!(
+            uids,
+            vec![
+                crate::model::legacy_insert_uid(9, 0),
+                crate::model::legacy_insert_uid(9, 1)
+            ]
+        );
+        assert_ne!(uids[0], uids[1]);
     }
 
     #[test]
