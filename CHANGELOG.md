@@ -1,5 +1,12 @@
 # Changelog
 
+## 2 December 2026: Plug-in windows (launch 03A)
+
+- Every CLAP or VST3 plug-in card has an EDIT key: it opens the plug-in's own window, titled "<track> · <plug-in>", at the size the plug-in asks for (resizable when the plug-in allows it). Double-click the plug-in's name on the card for the same, or use Plug-ins > Show plug-in windows to open every window of the selected track. Instruments on MIDI tracks have the same key.
+- The window runs inside the plug-in's own worker process, on a thread of its own, so opening, closing or using it never delays the audio: a test opens and closes a plug-in window 20 times while audio streams, with no late block. On a Wayland desktop the window runs through XWayland, as most Linux plug-in windows are X11 only.
+- Closing the window from its title bar is remembered; windows also open when the transport is stopped. Which windows are open is not saved in the project: a reopened song starts with them closed. If a plug-in crashes, its window goes with it and the card shows CRASHED with a RELOAD key; the track keeps playing dry (or silent for an instrument) meanwhile.
+- No change to the project file format.
+
 ## 2 December 2026: Plug-in parameters (launch 02A)
 
 - Each CLAP or VST3 plug-in card in the CHANNEL tab now lists the plug-in's parameters, with a search field. Continuous ones get a knob, stepped ones a step slider, and the value text comes from the plug-in itself ("-6.0 dB", "Saw"). Hidden or non-automatable parameters are listed but greyed. Double-click or right-click a knob to reset it.

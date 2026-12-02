@@ -370,6 +370,9 @@ pub struct Studio {
     param_search: String,
     plugin_autoload: bool,
     plugin_autoload_tried: HashSet<(u64, usize)>,
+    /// Plug-in editor windows wanted open (studio_plugin_editors.rs); app
+    /// session only, never saved.
+    plugin_editors: HashMap<(u64, usize), EditorWish>,
     /// TAP key burst (studio_tap_tempo.rs).
     tap: TapTempo,
     dirty: bool,
@@ -813,6 +816,7 @@ impl Studio {
             param_search: String::new(),
             plugin_autoload: false,
             plugin_autoload_tried: HashSet::new(),
+            plugin_editors: HashMap::new(),
             tap: TapTempo::default(),
             dirty: false,
         };
@@ -2852,6 +2856,7 @@ impl eframe::App for Studio {
             ctx.request_repaint_after(Duration::from_millis(32));
         }
 
+        self.sync_plugin_editors();
         self.begin_hover_help(ctx);
         self.studio_transport(ctx);
         self.footer(ctx);
@@ -3048,6 +3053,7 @@ include!("studio_output.rs");
 include!("studio_meters.rs");
 include!("studio_automation.rs");
 include!("studio_plugin_params.rs");
+include!("studio_plugin_editors.rs");
 include!("studio_editing.rs");
 include!("studio_library_dnd.rs");
 include!("studio_sidechain.rs");

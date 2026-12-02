@@ -9,11 +9,15 @@ use vst3_host::{
     midi::{MidiChannel, MidiEvent},
 };
 
+mod clap_host;
 mod clap_render;
 mod clap_stream;
+mod editor_window;
 mod stream_params;
 mod vst2;
+mod vst3_editor;
 mod vst3_stream;
+mod worker_link;
 
 const RATE: u32 = 48_000;
 const BLOCK: usize = 512;
