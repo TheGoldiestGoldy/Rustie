@@ -1,10 +1,14 @@
 # Changelog
 
-## 2 December 2026: Sends, returns and master chain (launch 06, phase A)
+## 2 December 2026: Sends, returns and master chain (launch 06)
 
-- Projects can now persist up to eight clipless Return channels, post-fader sends from Audio, MIDI and Group channels, and a project-wide master volume/native-effect chain. The Arrangement, Session and offline-export graph compiler routes the same model through return buses and the master chain, including graph latency compensation.
-- Existing version 2 projects migrate to format version 3 with no sends and a unity, empty master. Deleting a return removes sends that target it.
-- This is the engine/model foundation only. Mixer/Arrangement controls, return creation, live ramped send-knob updates, pre-fader taps, return/master plug-in inserts and return solo semantics remain for the next slice.
+- **Return tracks.** Mixer `+ RETURN` (or "Add return track" in any track menu) adds "A Return" … "H Return", at most eight, each starting with VOCAL REVERB 100% wet. Returns have effects, plug-ins, fader, pan, mute and solo, sit between the tracks and MASTER in the mixer, and stay at the bottom of the Arrangement as clipless tracks with volume/pan automation.
+- **Sends.** Every Audio, MIDI and group strip has one small send knob per return (A, B, …) above its fader, -INF to 0 dB. Knob moves are live: the route glides at most 0.1 dB per sample and nothing recompiles. Right-click a knob for **Pre-fader**: the send then taps the channel after its effects and before its fader, so the fader no longer changes it (mute and solo still do).
+- **Master chain.** Click MASTER on the mixer to show its chain in the CHANNEL tab; Library effects dropped on the MASTER strip or tab (or clicked while it is selected) go on the master, before the output clamp. The MASTER strip gains a fader and lists its effects.
+- **Solo.** Returns are solo-safe: soloing a track keeps the returns, so you hear it with its reverb. Soloing a return silences the other returns and the tracks' direct outputs while their sends keep feeding it.
+- Deleting a return removes the sends to it in the same undo step. Copy, paste and duplicate of a channel keep its sends. Undo of a send or master-fader move is live too.
+- Playback, Session and WAV export share one graph; export stays sample-identical to playback with sends, pre-fader sends, group sends and a master chain.
+- Project format version 3 (from ChatGPT/Codex's phase A): version 2 projects open with no returns, no sends and a unity master with no effects.
 
 ## 1 December 2026: Export through plug-ins (maturity 3, stage 03c)
 
