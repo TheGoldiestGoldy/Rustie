@@ -70,7 +70,7 @@ The fixture batch produced 9 files (503 KB): 8 musical 4.8 s previews, one 2.8 s
 
 - Branch: `launch/22a-factory-sound-previews`
 - Base: `5f677372a706b51cc421e22d9d70f7328bbe54c0` (actual `origin/main`)
-- Implementation commits: `806afc0` (feature, 29 files), `539fd3a` (PR link), `5613523`/`af1e465` (status/error polish); final branch head `af1e465`.
+- Implementation commits: `806afc0` (feature, 29 files), `539fd3a` (PR link), `5613523`/`af1e465` (status/error polish); final code head `af1e465`, docs head `a316e71`.
 - PR: [#60](https://github.com/TheGoldiestGoldy/Rusty/pull/60), targeting `main`, opened after the final checks.
 - Committed: yes. Pushed: yes (fast-forward branch; no force).
 - Changed: `CHANGELOG.md`, `CONTENT_SOURCES.json`, `Cargo.lock`, `THIRD_PARTY_LICENSES.txt`, `docs/DEPENDENCIES.md`, `docs/FEATURE_MATRIX.md`, `docs/KNOWN_LIMITATIONS.md`, `docs/SCREENSHOTS.md`, `docs/screenshots/2026-12-02-previews/`, `crates/daw-core/src/{content,lib,preview}.rs`, `crates/daw-engine/Cargo.toml`, `crates/daw-engine/src/{lib,preview_render}.rs`, `crates/daw-engine/src/bin/render-previews.rs`, `crates/daw-ui/src/{studio,studio_browser,studio_factory,studio_native_devices}.rs`, `tools/content/PREVIEWS.md`, `tools/content/rusty_content.py`, `tools/content/demo-phrases/`.
