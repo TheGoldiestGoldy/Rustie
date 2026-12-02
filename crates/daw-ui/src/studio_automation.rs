@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Arrangement loop bracket and automation lanes (Ember/Grid mockup).
 //
 // Both are compiled into the arrangement schedule on the control thread. The

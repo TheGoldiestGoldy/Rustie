@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {

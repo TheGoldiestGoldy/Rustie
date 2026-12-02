@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Isolated low-latency CLAP audio-effect/instrument worker.
 //!
 //! Wire protocol on stdin/stdout (little-endian):

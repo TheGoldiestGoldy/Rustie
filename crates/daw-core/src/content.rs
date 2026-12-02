@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Factory content packs: third-party sample libraries installed outside the
 //! project, each in its own folder under the content root.
 //!

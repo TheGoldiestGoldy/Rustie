@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Musical-domain primitives. This crate never runs untrusted plugins and has no audio I/O.
 //! Mutable edit history stays off the eventual real-time audio callback.
 #![forbid(unsafe_code)]

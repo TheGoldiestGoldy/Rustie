@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Slate Studio's custom editor surface. Functional architecture follows DAW
 // conventions but uses original visual styling and no proprietary assets.
 

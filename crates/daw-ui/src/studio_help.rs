@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Lightweight, skippable first-run tour. No fabricated functionality.
 impl Studio {
     fn tutorial_window(&mut self, ctx: &egui::Context) {

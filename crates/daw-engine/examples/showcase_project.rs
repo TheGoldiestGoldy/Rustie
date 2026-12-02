@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Writes the showcase project used for the README screenshots and GIFs.
 //!
 //! Every track uses Rusty's own built-in devices (DRUM RACK factory kit,

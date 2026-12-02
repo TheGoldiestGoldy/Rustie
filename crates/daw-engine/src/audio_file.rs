@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Audio asset decoding and optional offline sample-rate conversion.
 //! This module MUST be called on a worker/control thread BEFORE starting an audio stream.
 //! Symphonia decodes supported formats into immutable in-memory stereo frames.

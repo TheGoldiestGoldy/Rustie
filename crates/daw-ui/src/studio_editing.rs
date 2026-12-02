@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Pure editing helpers shared by the Arrangement, piano roll and track list.
 // Keeping them free of egui state lets the regression tests pin the exact
 // behaviour the owner reported (hidden MIDI past a trim, grid choices, track

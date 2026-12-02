@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // FACTORY: third-party content packs in the Library, the MULTI-SAMPLER
 // device, sample audition and the Credits & Licences window.
 //

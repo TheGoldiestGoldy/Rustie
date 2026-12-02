@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Standard MIDI File import (File menu, Library drag, drop on a track or the
 // window) and export (selected clip or every MIDI track) through
 // `daw_core::midi_file`. Parsing and encoding are pure and fast; file IO is a

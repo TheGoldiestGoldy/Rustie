@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Drag and drop from the Library onto tracks, the FX chain tab and mixer
 // strips. A single click only selects a Library row (samples also audition);
 // insertion/import happens when the row is dropped on a valid target.

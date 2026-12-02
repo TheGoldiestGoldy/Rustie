@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Piano-roll lane area under the note grid: one resizable lane that shows
 // VELOCITY (the default) or a controller lane (pitch bend, mod wheel,
 // expression, sustain, aftertouch or any CC). Original drawing and editing

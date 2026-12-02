@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Sidechain keys: which track keys which COMP, cycle checks, and the graph
 // routes they compile to. The engine side lives in daw-engine graph.rs
 // (`GraphBuilder::sidechain_slot`) and effects.rs (`KeyPath`).

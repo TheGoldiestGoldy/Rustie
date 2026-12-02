@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Non-destructive realtime MIDI take capture. Each message is stored at the
 // project frame it played at, from the stamp the MIDI input thread gave it
 // (`Studio::midi_event_frame`), so UI frame timing does not move notes.

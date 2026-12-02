@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! SAMPLER: one sample played chromatically across the keyboard.
 //!
 //! 16 voices (or one legato voice with glide), cubic interpolation, a

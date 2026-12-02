@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! MULTI-SAMPLER: plays an SFZ multisample instrument.
 //!
 //! [`load_multisample`] runs on a worker thread. It parses the SFZ with
