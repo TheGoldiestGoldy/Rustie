@@ -27,6 +27,7 @@ Project
 
 - `schema_version` is a whole number at the top of the document. Files written before 30 November 2026 have none and are **version 0**. This build writes **version 3** (`daw_core::CURRENT_SCHEMA_VERSION`). Version 2→3 adds an empty unity-gain master channel; tracks default to no sends.
 - Loading (`daw_core::load_project_bytes`): a current file deserializes directly. Any other file is parsed to a JSON tree, run through `migrate(value, from)` one step at a time (`v0_to_v1`, `v1_to_v2`, ...), then deserialized. Version 0 → 1 changes no shape; it makes two old fix-ups explicit: a blank `record_input`/`record_input_id` means automatic input, and a missing `name` becomes "Untitled".
+- Additive fields that do not bump the version (2 December 2026, launch 09): `AudioClip.reversed`, `pitch_semitones`, `fine_cents` and `DrumPad.region` (`start_frame`, `end_frame`, `rate`). All are `#[serde(default)]` and omitted at their defaults, so older files load unchanged and untouched clips save as before. An older Rusty that opens a file using them ignores the fields and plays the clip forward at its original pitch.
 - A file from a **newer** Rusty (higher `schema_version`) opens read-only with a message: fields this build knows load, the rest are ignored, and **Save refuses to overwrite that file**. Save As writes a copy in this build's format.
 - Saving always writes the current version (`ProjectSnapshot::to_json` / `project_to_json`). Downgrading to an older format is not supported.
 
