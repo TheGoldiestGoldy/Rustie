@@ -102,10 +102,10 @@ impl Studio {
 
     /// Send one track's current knob values to the running DSP.
     fn push_effect_params(&self, track_id: u64) {
-        let Some(track) = self.project.tracks.iter().find(|t| t.id == track_id) else {
+        let Some(effects) = self.effect_chain(track_id) else {
             return;
         };
-        for effect in &track.effects {
+        for effect in effects {
             if let Some(bank) = self.effect_params.get(&(track_id, effect.uid)) {
                 bank.store_effect(effect);
             }
@@ -117,14 +117,7 @@ impl Studio {
         for track in &self.project.tracks {
             self.push_effect_params(track.id);
         }
-        for effect in &self.project.master.effects {
-            if let Some(bank) = self
-                .effect_params
-                .get(&(MASTER_CHANNEL_KEY, effect.uid))
-            {
-                bank.store_effect(effect);
-            }
-        }
+        self.push_effect_params(MASTER_CHANNEL_KEY);
     }
 
     /// The effect chain of `track_id` was edited in the UI. `before` is its
@@ -137,11 +130,8 @@ impl Studio {
     ) {
         self.dirty = true;
         let structural = self
-            .project
-            .tracks
-            .iter()
-            .find(|t| t.id == track_id)
-            .is_none_or(|track| effect_chain_structure(&track.effects) != before);
+            .effect_chain(track_id)
+            .is_none_or(|effects| effect_chain_structure(effects) != before);
         if structural {
             self.fx_rebuild_pending = true;
         } else {
@@ -150,13 +140,21 @@ impl Studio {
     }
 
     /// Whether `before` and the current project differ only in built-in
-    /// effect knob values, so the change can go to the live banks.
+    /// effect knob values, send levels and the master fader, so the change
+    /// can go to the live banks and route gains without a rebuild.
     fn only_effect_params_differ(&self, before: &Project) -> bool {
         fn normalized(project: &Project) -> Project {
             let mut copy = project.clone();
+            copy.master.volume = 1.0;
             for track in &mut copy.tracks {
                 for effect in &mut track.effects {
                     *effect = effect.without_live_params();
+                }
+                // Every channel already has a silent route to every return;
+                // only a pre-fader send changes the graph's shape.
+                track.sends.retain(|send| send.pre_fader);
+                for send in &mut track.sends {
+                    send.level = 0.0;
                 }
             }
             for effect in &mut copy.master.effects {

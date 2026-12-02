@@ -46,18 +46,20 @@ impl Studio {
         self.recorder.is_none()
             && self.midi_take.is_none()
             && self
-                .selected_track
-                .and_then(|id| self.project.tracks.iter().find(|track| track.id == id))
-                .is_some_and(|track| track.effects.len() < 8)
+                .chain_owner()
+                .and_then(|id| self.effect_chain(id))
+                .is_some_and(|effects| effects.len() < 8)
     }
 
+    /// Add a built-in effect to the selected channel: a track, a return, or
+    /// the master when the MASTER strip is selected.
     fn add_builtin_effect(&mut self, kind: BuiltinEffectKind) {
         if self.can_add_effect()
-            && let Some(track) = self
-                .selected_track
-                .and_then(|id| self.project.track_mut(id))
+            && let Some(effects) = self
+                .chain_owner()
+                .and_then(|id| self.effect_chain_mut(id))
         {
-            track.effects.push(BuiltinEffect::new(kind));
+            effects.push(BuiltinEffect::new(kind));
             self.dirty = true;
             self.fx_rebuild_pending = true;
             self.detail = Detail::Channel;
@@ -335,17 +337,21 @@ impl Studio {
     }
 
     fn draw_effect_chain(&mut self, ui: &mut egui::Ui) {
-        let Some(id) = self.selected_track else {
+        let Some(id) = self.chain_owner() else {
             ui.weak("Select a track to add audio effects.");
             return;
         };
-        let Some(track) = self.project.tracks.iter().find(|t| t.id == id) else {
+        let Some(effects) = self.effect_chain(id) else {
             return;
         };
-        let count = track.effects.len();
-        if track.kind == TrackKind::Midi
-            && track.live_clap().is_some_and(|insert| insert.enabled)
-        {
+        let count = effects.len();
+        let structure_before = effect_chain_structure(effects);
+        let master = id == MASTER_CHANNEL_KEY;
+        if self.project.tracks.iter().any(|track| {
+            track.id == id
+                && track.kind == TrackKind::Midi
+                && track.live_clap().is_some_and(|insert| insert.enabled)
+        }) {
             ui.weak(
                 "These effects precede the live instrument. Use a group for effects on its output.",
             );
@@ -356,23 +362,23 @@ impl Studio {
         let gain_reduction = self.track_gain_reduction_db(id);
         let key_level = self.track_key_level(id);
         // KEY selector entries per COMP slot, computed before the chain is
-        // borrowed mutably.
+        // borrowed mutably. The master compressor has no key input.
         let key_choices: Vec<Vec<KeyChoice>> = (0..count)
+            .filter(|_| !master)
             .map(|slot| sidechain_choices(&self.project, id, slot))
             .collect();
         let editing = self.recorder.is_none() && self.midi_take.is_none();
         if !editing {
             ui.weak("Finish the take to edit this chain.");
         }
-        let structure_before = effect_chain_structure(&track.effects);
-        if let Some(track) = self.project.track_mut(id) {
+        if let Some(chain) = self.effect_chain_mut(id) {
             // The chain reads left to right like the signal: one device card
             // per insert, side by side, scrolling sideways when it overflows.
             egui::ScrollArea::horizontal()
                 .id_salt(("fx_chain_row", id))
                 .auto_shrink([false, true])
                 .show(ui, |ui| ui.horizontal_top(|ui| {
-            for (index, effect) in track.effects.iter_mut().enumerate() {
+            for (index, effect) in chain.iter_mut().enumerate() {
                 if index > 0 {
                     ui.label(egui::RichText::new("→").font(eg_mono(14.0)).color(EG_ASH));
                 }
@@ -494,9 +500,11 @@ impl Studio {
                                     &mut effect.makeup_db, 0.0..=24.0, defaults.makeup_db,
                                     |v| format!("+{v:.1} dB"), "Gain after compression. Double-click resets.");
                             });
-                            changed |= Studio::draw_comp_key_row(ui,
-                                key_choices.get(index).map_or(&[][..], Vec::as_slice), id, index,
-                                &mut effect.sidechain, key_level, effect.enabled);
+                            if !master {
+                                changed |= Studio::draw_comp_key_row(ui,
+                                    key_choices.get(index).map_or(&[][..], Vec::as_slice), id, index,
+                                    &mut effect.sidechain, key_level, effect.enabled);
+                            }
                         }
                         BuiltinEffectKind::Delay
                         | BuiltinEffectKind::Filter
@@ -538,12 +546,10 @@ impl Studio {
             if let Some((index, action)) = operation {
                 match action {
                     "remove" => {
-                        track.effects.remove(index);
+                        chain.remove(index);
                     }
-                    "up" if index > 0 => track.effects.swap(index, index - 1),
-                    "down" if index + 1 < track.effects.len() => {
-                        track.effects.swap(index, index + 1)
-                    }
+                    "up" if index > 0 => chain.swap(index, index - 1),
+                    "down" if index + 1 < chain.len() => chain.swap(index, index + 1),
                     _ => {}
                 }
                 changed = true;
@@ -835,14 +841,18 @@ impl Studio {
     /// Deepest compressor gain reduction (dB) on any of the track's graph
     /// nodes in the latest audio block. 0 when nothing is playing.
     fn track_gain_reduction_db(&self, track_id: u64) -> f32 {
-        let (Some(driver), Some(track)) = (
-            self.driver.as_ref(),
-            self.project.tracks.iter().find(|t| t.id == track_id),
-        ) else {
+        let Some(driver) = self.driver.as_ref() else {
+            return 0.0;
+        };
+        let nodes = if track_id == MASTER_CHANNEL_KEY {
+            vec![MASTER_ID]
+        } else if let Some(track) = self.project.tracks.iter().find(|t| t.id == track_id) {
+            Self::track_meter_nodes(track)
+        } else {
             return 0.0;
         };
         let telemetry = driver.telemetry();
-        Self::track_meter_nodes(track)
+        nodes
             .into_iter()
             .filter_map(|node| telemetry.node_gain_reduction.peak_of(node))
             .filter(|db| db.is_finite())

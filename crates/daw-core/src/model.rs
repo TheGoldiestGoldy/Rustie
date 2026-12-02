@@ -42,6 +42,9 @@ pub struct Project {
     pub tracks: Vec<Track>,
 }
 
+/// At most this many return channels ("A Return" … "H Return").
+pub const MAX_RETURNS: usize = 8;
+
 /// Project-wide output channel, separate from ordinary clip-owning tracks.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MasterChannel {
@@ -140,7 +143,7 @@ impl Project {
             .iter()
             .filter(|track| track.kind == TrackKind::Return)
             .count()
-            > 8
+            > MAX_RETURNS
         {
             return Err("a project can have at most eight return channels");
         }
@@ -196,13 +199,93 @@ impl Project {
 
     /// Children of a soloed group are audible; soloing one child suppresses
     /// unrelated tracks, including siblings. Parent mute always overrides solo.
+    ///
+    /// Returns are solo-safe: soloing a track keeps every return audible, so
+    /// the soloed track is heard with its reverb. Soloing a return silences
+    /// the other returns and, with no track soloed, cuts the tracks' direct
+    /// outputs (see [`Self::direct_outputs_cut`]) while their sends still
+    /// feed the soloed return.
     pub fn track_audible(&self, track: &Track) -> bool {
+        if track.kind == TrackKind::Return {
+            let any_return_solo = self
+                .tracks
+                .iter()
+                .any(|t| t.kind == TrackKind::Return && t.solo);
+            return !track.muted && (!any_return_solo || track.solo);
+        }
         let parent = self.group_of(track);
         if track.muted || parent.is_some_and(|group| group.muted) {
             return false;
         }
-        let any_solo = self.tracks.iter().any(|t| t.solo);
+        let any_solo = self
+            .tracks
+            .iter()
+            .any(|t| t.solo && t.kind != TrackKind::Return);
         !any_solo || track.solo || parent.is_some_and(|group| group.solo)
+    }
+
+    /// A return is soloed and no other track is: tracks and groups stop
+    /// feeding the master directly, so only the soloed return is heard.
+    pub fn direct_outputs_cut(&self) -> bool {
+        let mut return_solo = false;
+        for track in &self.tracks {
+            if track.solo {
+                if track.kind != TrackKind::Return {
+                    return false;
+                }
+                return_solo = true;
+            }
+        }
+        return_solo
+    }
+
+    /// Return channels in project order.
+    pub fn returns(&self) -> impl Iterator<Item = &Track> {
+        self.tracks.iter().filter(|t| t.kind == TrackKind::Return)
+    }
+
+    /// Name for a new return: "A Return" … "H Return", first free letter.
+    /// `None` when the project already has [`MAX_RETURNS`].
+    pub fn next_return_name(&self) -> Option<String> {
+        if self.returns().count() >= MAX_RETURNS {
+            return None;
+        }
+        ('A'..='H')
+            .map(|letter| format!("{letter} Return"))
+            .find(|name| !self.tracks.iter().any(|t| &t.name == name))
+            .or_else(|| Some(format!("Return {}", self.returns().count() + 1)))
+    }
+
+    /// Linear gain of one send as it reaches its return. A post-fader send
+    /// already carries the track's fader (and its mute and solo) in the
+    /// graph; a pre-fader send skips the fader, so mute and solo apply here.
+    pub fn send_gain(&self, track: &Track, send: &TrackSend) -> f32 {
+        let audible = if track.kind == TrackKind::Group {
+            !track.muted
+        } else {
+            self.track_audible(track)
+        };
+        if send.pre_fader && !audible {
+            0.0
+        } else {
+            send.clamped_level()
+        }
+    }
+
+    /// Keep return channels below every other track (the Arrangement shows
+    /// them at the bottom). Stable; returns whether anything moved.
+    pub fn keep_returns_last(&mut self) -> bool {
+        let first_return = self.tracks.iter().position(|t| t.kind == TrackKind::Return);
+        let misplaced = first_return.is_some_and(|first| {
+            self.tracks[first..]
+                .iter()
+                .any(|t| t.kind != TrackKind::Return)
+        });
+        if misplaced {
+            self.tracks
+                .sort_by_key(|track| track.kind == TrackKind::Return);
+        }
+        misplaced
     }
 
     /// The group's gain and pan are applied at the actual group graph node;
@@ -946,6 +1029,78 @@ mod tests {
         assert!(p.validate_groups().is_err());
         p.tracks[1].group_id = Some(1);
         p.tracks[0].group_id = Some(2);
+        assert!(p.validate_groups().is_err());
+    }
+
+    #[test]
+    fn returns_are_solo_safe_and_a_soloed_return_cuts_direct_outputs() {
+        let mut p = Project::new("Solo", Tempo::default());
+        let mut kick = Track::new(1, "Kick", TrackKind::Midi);
+        kick.sends.push(TrackSend::post_fader(3, 0.5));
+        let mut snare = Track::new(2, "Snare", TrackKind::Audio);
+        snare.sends.push(TrackSend {
+            return_id: 3,
+            level: 0.5,
+            pre_fader: true,
+        });
+        let a = Track::new(3, "A Return", TrackKind::Return);
+        let b = Track::new(4, "B Return", TrackKind::Return);
+        p.tracks = vec![kick, snare, a, b];
+        let audible = |p: &Project| {
+            p.tracks
+                .iter()
+                .map(|t| p.track_audible(t))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(audible(&p), [true, true, true, true]);
+        assert!(!p.direct_outputs_cut());
+
+        // Track solo: other tracks go quiet, every return stays.
+        p.tracks[0].solo = true;
+        assert_eq!(audible(&p), [true, false, true, true]);
+        assert!(!p.direct_outputs_cut());
+        // The silenced snare's pre-fader send stops too.
+        assert_eq!(p.send_gain(&p.tracks[1], &p.tracks[1].sends[0]), 0.0);
+        assert_eq!(p.send_gain(&p.tracks[0], &p.tracks[0].sends[0]), 0.5);
+
+        // Return solo alone: tracks still feed it, direct outs are cut,
+        // other returns are silent.
+        p.tracks[0].solo = false;
+        p.tracks[2].solo = true;
+        assert_eq!(audible(&p), [true, true, true, false]);
+        assert!(p.direct_outputs_cut());
+        assert_eq!(p.send_gain(&p.tracks[1], &p.tracks[1].sends[0]), 0.5);
+
+        // Both: the soloed track plays directly again.
+        p.tracks[0].solo = true;
+        assert!(!p.direct_outputs_cut());
+        assert_eq!(audible(&p), [true, false, true, false]);
+
+        // Mute always wins.
+        p.tracks[2].muted = true;
+        assert!(!p.track_audible(&p.tracks[2]));
+    }
+
+    #[test]
+    fn returns_are_named_a_to_h_and_kept_below_the_tracks() {
+        let mut p = Project::new("Returns", Tempo::default());
+        assert_eq!(p.next_return_name().as_deref(), Some("A Return"));
+        p.tracks.push(Track::new(1, "A Return", TrackKind::Return));
+        p.tracks.push(Track::new(2, "Keys", TrackKind::Midi));
+        p.tracks.push(Track::new(3, "Bus", TrackKind::Group));
+        assert!(p.keep_returns_last());
+        let order: Vec<u64> = p.tracks.iter().map(|t| t.id).collect();
+        assert_eq!(order, [2, 3, 1]);
+        assert!(!p.keep_returns_last(), "already in order");
+        assert_eq!(p.next_return_name().as_deref(), Some("B Return"));
+        for id in 10..17 {
+            let name = p.next_return_name().unwrap();
+            p.tracks.push(Track::new(id, name, TrackKind::Return));
+        }
+        assert_eq!(p.tracks.last().unwrap().name, "H Return");
+        assert_eq!(p.next_return_name(), None, "eight is the limit");
+        assert!(p.validate_groups().is_ok());
+        p.tracks.push(Track::new(20, "I Return", TrackKind::Return));
         assert!(p.validate_groups().is_err());
     }
 
