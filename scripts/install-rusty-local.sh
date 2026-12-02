@@ -26,7 +26,10 @@ fi
 PREFIX="$HOME/.local/opt/rusty"
 VERSIONS="$PREFIX/versions"
 DEST="$VERSIONS/$SHA"
-mkdir -p "$VERSIONS" "$HOME/.local/bin" "$HOME/.local/share/applications" "$HOME/.local/share/rusty/legacy-desktop"
+DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+APPS="$DATA_HOME/applications"
+LEGACY_DESKTOP="$DATA_HOME/rusty/legacy-desktop"
+mkdir -p "$VERSIONS" "$HOME/.local/bin" "$APPS" "$LEGACY_DESKTOP"
 if [[ ! -d "$DEST" ]]; then
   STAGE="$(mktemp -d "$VERSIONS/.staging-$SHA.XXXXXXXX")"
   trap 'rm -rf -- "$STAGE"' EXIT
@@ -73,12 +76,11 @@ LAUNCHER_EOF
 chmod 0755 "$LAUNCHER_TMP"
 mv -f -- "$LAUNCHER_TMP" "$LAUNCHER"
 for legacy in slate-studio.desktop rustie-ux-review.desktop; do
-  old="$HOME/.local/share/applications/$legacy"
-  if [[ -f "$old" ]] && [[ ! -f "$HOME/.local/share/rusty/legacy-desktop/$legacy" ]]; then
-    cp -p -- "$old" "$HOME/.local/share/rusty/legacy-desktop/$legacy"
+  old="$APPS/$legacy"
+  if [[ -f "$old" ]] && [[ ! -f "$LEGACY_DESKTOP/$legacy" ]]; then
+    cp -p -- "$old" "$LEGACY_DESKTOP/$legacy"
   fi
 done
-APPS="$HOME/.local/share/applications"
 # App icon (original artwork in assets/icons). Installed by name so the menu entry can use Icon=rusty.
 ICONS="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor"
 install -D -m 0644 assets/icons/rusty.svg "$ICONS/scalable/apps/rusty.svg"
@@ -110,6 +112,10 @@ NEXT="$PREFIX/.current-next-$$"
 ln -s "versions/$SHA" "$NEXT"
 mv -Tf -- "$NEXT" "$PREFIX/current"
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APPS" || true
+python3 scripts/check-rusty-desktop-entries.py \
+  --applications-dir "$APPS" \
+  --launcher "$LAUNCHER" \
+  --current-binary "$PREFIX/current/rusty"
 # Keep the new build and the one before it (for a quick rollback); older
 # installed builds are removed so they do not pile up.
 mapfile -t OLD_BUILDS < <(ls -1t "$VERSIONS" | grep -vxF -- "$SHA" | tail -n +2)
