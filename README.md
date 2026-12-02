@@ -134,7 +134,7 @@ Development is funded by people who choose to support it. Donations pay for deve
 
 <!-- TODO(Johnny): replace these placeholders with real links, then mirror them in .github/FUNDING.yml -->
 - **Sponsor:** _GitHub Sponsors link coming soon_
-- **One-off tip:** _Ko-fi link coming soon_
+- **One-off tip:** https://ko-fi.com/rustydaw
 - **Contribute:** read the [contributing guide](CONTRIBUTING.md), then pick an issue or open one
 - **Spread the word:** a star helps more people find Rusty
 
