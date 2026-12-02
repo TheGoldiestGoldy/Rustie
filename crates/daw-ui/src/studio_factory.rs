@@ -793,6 +793,11 @@ impl Studio {
         if self.factory.previewer.poll() {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
+        if let Some(error) = &self.factory.previewer.error
+            && !self.factory.previewer.is_active()
+        {
+            self.status = format!("Preview: {error}");
+        }
         let used = project_multisamplers(&self.project);
         for sfz in &used {
             self.multi_samples.request(sfz);
