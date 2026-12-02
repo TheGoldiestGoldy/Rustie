@@ -11,6 +11,7 @@ use vst3_host::{
 
 mod clap_render;
 mod clap_stream;
+mod stream_params;
 mod vst2;
 mod vst3_stream;
 

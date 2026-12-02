@@ -202,6 +202,9 @@ impl Studio {
         self.dirty = true;
         self.status = if redo {"Redid project edit".into()} else {"Undid project edit".into()};
         self.sync_native_handles();
+        // The restored project's plug-in state is the truth now: values the
+        // running workers moved must not be captured back over it.
+        self.forget_moved_plugin_params();
         if self.only_effect_params_differ(&before) {
             // Knob-only undo: the live banks take the old values, no rebuild.
             self.push_all_effect_params();

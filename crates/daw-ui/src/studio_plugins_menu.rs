@@ -263,6 +263,7 @@ impl Studio {
             class_id,
             enabled: true,
             state: None,
+            last_touched: None,
         };
         if midi {
             match track.live_inserts.first_mut() {
