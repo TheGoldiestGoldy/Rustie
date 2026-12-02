@@ -144,6 +144,23 @@ pub struct LiveParamChange {
 
 /// UI → audio thread parameter ring depth per insert.
 const PARAM_QUEUE: usize = 256;
+/// Parameter ramps (automation segments) one insert runs at once.
+pub const MAX_PARAM_RAMPS: usize = 8;
+/// A ramping parameter is sent every this many frames, and exactly at the
+/// segment's end frame.
+pub const PARAM_RAMP_STEP: u64 = 32;
+/// Last values sent per insert, so a ramp starts where the parameter is.
+const PARAM_MEMORY: usize = 32;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ParamRamp {
+    active: bool,
+    id: u32,
+    from: f64,
+    to: f64,
+    start: u64,
+    frames: u64,
+}
 
 /// Control side of an isolated worker. It is used only by UI/worker threads —
 /// never by the audio callback — so a mutex and condition variable are safe.
@@ -340,6 +357,13 @@ pub struct LivePluginEffect {
     param_input: Consumer<LiveParamChange>,
     pending_params: [LiveParamEvent; LIVE_PARAM_CAPACITY],
     pending_param_count: u8,
+    /// Identity of the insert this bridge runs (`ClapLiveInsert::uid`), so
+    /// automation commands find it in the node's rack. 0 when unset.
+    key: u64,
+    ramps: [ParamRamp; MAX_PARAM_RAMPS],
+    memory: [(u32, f64); PARAM_MEMORY],
+    memory_len: usize,
+    memory_next: usize,
     selected_output: Option<LiveAudioBlock>,
     next_output: Option<LiveAudioBlock>,
     dry: [StereoFrame; LIVE_DELAY],
@@ -434,7 +458,119 @@ impl LivePluginEffect {
         });
     }
 
+    pub fn set_key(&mut self, key: u64) {
+        self.key = key;
+    }
+
+    pub fn key(&self) -> u64 {
+        self.key
+    }
+
+    fn remember(&mut self, id: u32, value: f64) {
+        if let Some(slot) = self.memory[..self.memory_len]
+            .iter_mut()
+            .find(|(known, _)| *known == id)
+        {
+            slot.1 = value;
+            return;
+        }
+        if self.memory_len < PARAM_MEMORY {
+            self.memory[self.memory_len] = (id, value);
+            self.memory_len += 1;
+        } else {
+            self.memory[self.memory_next] = (id, value);
+            self.memory_next = (self.memory_next + 1) % PARAM_MEMORY;
+        }
+    }
+
+    fn remembered(&self, id: u32) -> Option<f64> {
+        self.memory[..self.memory_len]
+            .iter()
+            .find(|(known, _)| *known == id)
+            .map(|(_, value)| *value)
+    }
+
+    /// Automation: move parameter `id` to `target` (normalized) linearly over
+    /// `frames` frames starting at this frame, or at once when `frames` is 0.
+    /// The plug-in gets a value every [`PARAM_RAMP_STEP`] frames and exactly
+    /// `target` at the end frame's offset. Allocation-free.
+    pub fn automate(&mut self, id: u32, target: f64, frames: u32) {
+        if !target.is_finite() {
+            return;
+        }
+        let target = target.clamp(0.0, 1.0);
+        let existing = self
+            .ramps
+            .iter()
+            .position(|ramp| ramp.active && ramp.id == id);
+        if frames == 0 {
+            if let Some(at) = existing {
+                self.ramps[at].active = false;
+            }
+            self.param(id, target);
+            return;
+        }
+        // A segment that starts where the previous one ends: finish that one
+        // first, so its end value lands on this exact frame.
+        let from = match existing.map(|at| self.ramps[at]) {
+            Some(old) => {
+                let elapsed = self.position.saturating_sub(old.start);
+                if elapsed >= old.frames {
+                    self.param(id, old.to);
+                    old.to
+                } else {
+                    old.from + (old.to - old.from) * elapsed as f64 / old.frames as f64
+                }
+            }
+            None => self.remembered(id).unwrap_or(target),
+        };
+        let slot = existing
+            .or_else(|| self.ramps.iter().position(|ramp| !ramp.active))
+            .unwrap_or_else(|| {
+                // More ramps than slots: the one ending first gives way.
+                self.missed_blocks.fetch_add(1, Ordering::Relaxed);
+                (0..MAX_PARAM_RAMPS)
+                    .min_by_key(|&at| self.ramps[at].start + self.ramps[at].frames)
+                    .unwrap_or(0)
+            });
+        self.ramps[slot] = ParamRamp {
+            active: true,
+            id,
+            from,
+            to: target,
+            start: self.position,
+            frames: u64::from(frames),
+        };
+    }
+
+    /// Send the values of running ramps due at this frame.
+    fn advance_ramps(&mut self) {
+        for at in 0..MAX_PARAM_RAMPS {
+            let ramp = self.ramps[at];
+            if !ramp.active {
+                continue;
+            }
+            let elapsed = self.position.saturating_sub(ramp.start);
+            if elapsed == 0 {
+                continue;
+            }
+            let done = elapsed >= ramp.frames;
+            if done || elapsed.is_multiple_of(PARAM_RAMP_STEP) {
+                let value = if done {
+                    ramp.to
+                } else {
+                    ramp.from + (ramp.to - ramp.from) * elapsed as f64 / ramp.frames as f64
+                };
+                self.param(ramp.id, value);
+            }
+            if done {
+                self.ramps[at].active = false;
+            }
+        }
+    }
+
     fn push_param(&mut self, event: LiveParamEvent) -> bool {
+        self.remember(event.id, event.value);
         let count = usize::from(self.pending_param_count);
         if let Some(existing) = self.pending_params[..count]
             .iter_mut()
@@ -486,6 +622,9 @@ impl LivePluginEffect {
         let input_index = self.position as usize % LIVE_BLOCK;
         if input_index == 0 {
             self.drain_ui_params();
+        }
+        if self.ramps.iter().any(|ramp| ramp.active) {
+            self.advance_ramps();
         }
         self.pending_input[input_index] = input;
         if input_index + 1 == LIVE_BLOCK {
@@ -593,6 +732,10 @@ impl LivePluginEffect {
             .saturating_add(self.position / LIVE_BLOCK as u64 + LIVE_QUEUE_BLOCKS as u64 + 2);
         self.pending_input.fill(StereoFrame::ZERO);
         self.pending_midi_count = 0;
+        // A seek chases automation afresh; old segments end here.
+        for ramp in &mut self.ramps {
+            ramp.active = false;
+        }
         // Parameter changes still apply after a seek: at the new block start.
         for event in &mut self.pending_params[..usize::from(self.pending_param_count)] {
             event.offset = 0;
@@ -660,6 +803,11 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         param_input: param_rx,
         pending_params: [LiveParamEvent::default(); LIVE_PARAM_CAPACITY],
         pending_param_count: 0,
+        key: 0,
+        ramps: [ParamRamp::default(); MAX_PARAM_RAMPS],
+        memory: [(0, 0.0); PARAM_MEMORY],
+        memory_len: 0,
+        memory_next: 0,
         selected_output: None,
         next_output: None,
         dry: [StereoFrame::ZERO; LIVE_DELAY],
@@ -1041,6 +1189,66 @@ mod live_param_tests {
                 id: 3,
                 value: 0.4
             }]
+        );
+    }
+}
+
+#[cfg(test)]
+mod live_param_automation_tests {
+    use super::*;
+
+    fn events_of(worker: &mut LivePluginWorker) -> Vec<(u64, u32, f64)> {
+        let mut out = Vec::new();
+        while let Some(block) = worker.recv() {
+            for event in block.param_events() {
+                out.push((
+                    block.sequence * LIVE_BLOCK as u64 + u64::from(event.offset),
+                    event.id,
+                    event.value,
+                ));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_step_reaches_the_plugin_on_its_exact_frame_and_ramps_are_paced() {
+        let (mut effect, mut worker) = live_plugin_pair();
+        effect.set_key(42);
+        assert_eq!(effect.key(), 42);
+        // Chase at frame 0, then a one-frame step at 299 -> 300, then a ramp.
+        effect.automate(5, 0.0, 0);
+        for frame in 0..1_024_u64 {
+            match frame {
+                299 => effect.automate(5, 1.0, 1),
+                300 => effect.automate(5, 0.5, 200),
+                _ => {}
+            }
+            effect.process(StereoFrame::ZERO);
+        }
+        let events = events_of(&mut worker);
+        assert_eq!(events[0], (0, 5, 0.0));
+        assert_eq!(events[1], (300, 5, 1.0), "the step lands on frame 300");
+        let ramp: Vec<_> = events[2..].iter().collect();
+        assert_eq!(ramp.first().unwrap().0, 332, "paced every 32 frames");
+        assert_eq!(*ramp.last().unwrap(), &(500, 5, 0.5), "exact end value");
+        assert!(ramp.windows(2).all(|w| w[1].2 <= w[0].2), "monotonic");
+    }
+
+    #[test]
+    fn a_seek_drops_running_ramps() {
+        let (mut effect, mut worker) = live_plugin_pair();
+        effect.automate(1, 0.0, 0);
+        effect.automate(1, 1.0, 10_000);
+        effect.process(StereoFrame::ZERO);
+        effect.reset();
+        for _ in 0..LIVE_BLOCK * 2 {
+            effect.process(StereoFrame::ZERO);
+        }
+        let events = events_of(&mut worker);
+        assert!(
+            events.iter().all(|(_, _, value)| *value == 0.0),
+            "{events:?}"
         );
     }
 }

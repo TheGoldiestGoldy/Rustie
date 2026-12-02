@@ -42,6 +42,10 @@ fn channel_device_count(track: &Track) -> usize {
 
 impl Studio {
     fn channel_panel(&mut self, ui: &mut egui::Ui) {
+        if self.master_selected() {
+            self.master_channel_panel(ui);
+            return;
+        }
         let Some((track_id, kind, cards, has_instrument, devices)) = self
             .selected_track
             .and_then(|id| self.project.tracks.iter().find(|track| track.id == id))
@@ -281,6 +285,7 @@ mod channel_tests {
         }
         if plugin {
             track.live_inserts.push(ClapLiveInsert {
+                uid: 0,
                 bundle: PathBuf::from("/usr/lib/clap/X.clap"),
                 class_id: "x".into(),
                 enabled: true,

@@ -13,7 +13,7 @@ use daw_core::{
     BuiltinInstrument, CURRENT_SCHEMA_VERSION, ClapLiveInsert, Clip, ClipKind, ControllerLane,
     ControllerPoint, ControllerTarget, MidiClip, MidiNote, MusicalTime, PitchClass, Project,
     RecordInputChannels, ScaleDefinition, ScaleMode, SidechainConfig, Tempo, Track, TrackKind,
-    load_project_bytes, project_to_json,
+    TrackSend, load_project_bytes, project_to_json,
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -51,6 +51,7 @@ fn full_project() -> Project {
     group
         .effects
         .push(BuiltinEffect::new(BuiltinEffectKind::Eq3));
+    group.sends.push(TrackSend::post_fader(7, 0.25));
 
     let mut drums = Track::new(2, "Drums", TrackKind::Midi);
     drums.group_id = Some(1);
@@ -132,6 +133,7 @@ fn full_project() -> Project {
         ..BuiltinInstrument::new(daw_core::SYN1_BANK, "Init")
     });
     synth.live_inserts.push(ClapLiveInsert {
+        uid: 7001,
         bundle: PathBuf::from("/usr/lib/clap/Surge XT.clap"),
         class_id: "org.surge-synth-team.surge-xt".into(),
         enabled: false,
@@ -139,8 +141,15 @@ fn full_project() -> Project {
             PluginStateBlob::from_bytes("clap", "org.surge-synth-team.surge-xt", 48_000, b"state")
                 .unwrap(),
         ),
-        last_touched: None,
+        last_touched: Some(42),
     });
+    let mut cutoff = AutomationLane::new(AutomationTarget::PluginParam {
+        insert_uid: 7001,
+        param_id: 42,
+    });
+    cutoff.set_point(ticks(0), 0.2);
+    cutoff.set_point(ticks(960 * 4), 0.9);
+    synth.automation.push(cutoff);
 
     let mut vocal = Track::new(6, "Vocal", TrackKind::Audio);
     vocal.solo = true;
@@ -182,12 +191,38 @@ fn full_project() -> Project {
         scale_override: None,
         groove: None,
     });
-    project.tracks = vec![group, drums, keys, lnf, synth, vocal];
+    let mut return_track = Track::new(7, "A Return", TrackKind::Return);
+    let mut reverb = BuiltinEffect::new(BuiltinEffectKind::VocalReverb);
+    reverb.wet = 1.0;
+    return_track.effects.push(reverb);
+    // Returns take plug-ins too, and their parameters automate the same way.
+    return_track.live_inserts.push(ClapLiveInsert {
+        uid: 7101,
+        bundle: PathBuf::from("/usr/lib/clap/Dragonfly Room Reverb.clap"),
+        class_id: "michaelwillis.dragonfly-room-reverb".into(),
+        enabled: true,
+        state: None,
+        last_touched: Some(3),
+    });
+    let mut decay = AutomationLane::new(AutomationTarget::PluginParam {
+        insert_uid: 7101,
+        param_id: 3,
+    });
+    decay.set_point(ticks(0), 0.4);
+    return_track.automation.push(decay);
+    vocal.sends.push(TrackSend::post_fader(7, 0.5));
+    project.master.volume = 0.9;
+    project
+        .master
+        .effects
+        .push(BuiltinEffect::new(BuiltinEffectKind::Limiter));
+    project.tracks = vec![group, drums, keys, lnf, synth, vocal, return_track];
     // Effect ids are random per session; the fixture needs fixed ones.
     for (n, effect) in project
         .tracks
         .iter_mut()
         .flat_map(|track| &mut track.effects)
+        .chain(&mut project.master.effects)
         .enumerate()
     {
         effect.uid = 101 + n as u64;
@@ -289,6 +324,8 @@ fn old_shapes_keep_their_meaning() {
             .iter()
             .all(|t| t.group_id.is_none() && !t.muted && !t.solo)
     );
+    assert_eq!(pre_group.master, Default::default());
+    assert!(pre_group.tracks.iter().all(|track| track.sends.is_empty()));
     let pre_channels = open("v0-pre-input-channels.slate.json");
     let vocal = pre_channels
         .tracks
@@ -314,6 +351,37 @@ fn old_shapes_keep_their_meaning() {
         "org.surge-synth-team.surge-xt"
     );
     assert!(synth.live_inserts[0].state.is_some());
+    // Schema 2 inserts had no uid; migration gives each a fixed one.
+    let v2 = open("v2-current.slate.json");
+    let synth = v2.tracks.iter().find(|t| t.name == "Synth").unwrap();
+    assert_eq!(
+        synth.live_inserts[0].uid,
+        daw_core::model::legacy_insert_uid(synth.id, 0)
+    );
+    assert_eq!(
+        open("v2-current.slate.json").tracks,
+        v2.tracks,
+        "migration is deterministic"
+    );
+    // Schema 3 (launch 06) had returns, sends and a master channel but no
+    // insert uids: migration to 4 keeps the mix and gives every insert,
+    // including any on a return, a fixed uid.
+    let v3 = open("v3-current.slate.json");
+    let synth = v3.tracks.iter().find(|t| t.name == "Synth").unwrap();
+    assert_eq!(
+        synth.live_inserts[0].uid,
+        daw_core::model::legacy_insert_uid(synth.id, 0)
+    );
+    let ret = v3
+        .tracks
+        .iter()
+        .find(|t| t.kind == TrackKind::Return)
+        .unwrap();
+    assert_eq!(ret.name, "A Return");
+    let vocal = v3.tracks.iter().find(|t| t.name == "Vocal").unwrap();
+    assert_eq!(vocal.sends, vec![TrackSend::post_fader(ret.id, 0.5)]);
+    assert!(!v3.master.effects.is_empty());
+    assert!((v3.master.volume - 0.9).abs() < 1e-6);
     let wave1 = open("v0-wave1.slate.json");
     assert!(
         wave1

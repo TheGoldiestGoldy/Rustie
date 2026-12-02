@@ -20,6 +20,8 @@ enum ParamGesture {
     Commit(u32, f64),
     /// The gesture finished without a further move.
     End(u32),
+    /// Right-click → Show automation.
+    ShowAutomation(u32),
 }
 
 impl Studio {
@@ -85,6 +87,8 @@ impl Studio {
             return;
         };
         let search = self.param_search.to_lowercase();
+        let automated = self.automated_params(track_id, index);
+        let automated_only = self.param_automated_only;
         let Some((loaded, total, rows)) = control.with_params(|table| {
             let rows: Vec<usize> = table
                 .params
@@ -95,6 +99,7 @@ impl Studio {
                         || param.info.name.to_lowercase().contains(&search)
                         || param.info.module.to_lowercase().contains(&search)
                 })
+                .filter(|(_, param)| !automated_only || automated.contains(&param.info.id))
                 .map(|(at, _)| at)
                 .collect();
             (table.loaded, table.params.len(), rows)
@@ -116,6 +121,19 @@ impl Studio {
                     .desired_width(170.0),
             )
             .help("SEARCH", "Show only parameters whose name contains this text.");
+            if eg_key(
+                ui,
+                ("plugin-automated-only", track_id, index),
+                Vec2::new(84.0, 20.0),
+                "AUTOMATED",
+                self.param_automated_only,
+                EgKeyStyle::Toggle,
+            )
+            .help("AUTOMATED ONLY", "List only parameters that have an automation lane on this track.")
+            .clicked()
+            {
+                self.param_automated_only = !self.param_automated_only;
+            }
             ui.label(
                 egui::RichText::new(format!("{} / {total} PARAMS", rows.len()))
                     .font(eg_mono(9.0))
@@ -163,6 +181,10 @@ impl Studio {
                 id
             }
             ParamGesture::End(id) => id,
+            ParamGesture::ShowAutomation(id) => {
+                self.show_plugin_automation(track_id, index, id);
+                return;
+            }
         };
         if let Some(insert) = self
             .project
@@ -191,6 +213,112 @@ impl Studio {
             && control.with_params(|table| table.revision).unwrap_or(0) == before
         {
             std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+impl Studio {
+    /// The graph node that carries a track's plug-in inserts in Arrangement.
+    fn plugin_node(track: &Track) -> Option<u32> {
+        match track.kind {
+            TrackKind::Midi => Self::track_midi_node(track.id).ok(),
+            TrackKind::Audio => Self::live_audio_bus_node(track.id).ok(),
+            TrackKind::Group => Self::group_node(track.id).ok(),
+            TrackKind::Return | TrackKind::Master => None,
+        }
+    }
+
+    /// A running insert's parameter, by insert uid.
+    fn plugin_param_now(
+        &self,
+        track_id: u64,
+        insert_uid: u64,
+        param_id: u32,
+    ) -> Option<daw_engine::plugin_params::PluginParam> {
+        let index = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)?
+            .live_inserts
+            .iter()
+            .position(|insert| insert.uid == insert_uid)?;
+        self.plugin_control(track_id, index)?
+            .with_params(|table| table.get(param_id).cloned())?
+    }
+
+    /// The name an automation lane shows: VOLUME, PAN or the parameter.
+    fn automation_lane_label(&self, track_id: u64, target: AutomationTarget) -> String {
+        match target {
+            AutomationTarget::PluginParam { insert_uid, param_id } => self
+                .plugin_param_now(track_id, insert_uid, param_id)
+                .map_or_else(
+                    || format!("PARAM {param_id}"),
+                    |param| param.info.name.to_uppercase(),
+                ),
+            other => other.label().to_owned(),
+        }
+    }
+
+    /// Parameter ids of insert `index` that have a lane on the track.
+    fn automated_params(&self, track_id: u64, index: usize) -> Vec<u32> {
+        let Some(track) = self.project.tracks.iter().find(|track| track.id == track_id) else {
+            return Vec::new();
+        };
+        let Some(uid) = track.live_inserts.get(index).map(|insert| insert.uid) else {
+            return Vec::new();
+        };
+        track
+            .automation
+            .iter()
+            .filter_map(|lane| match lane.target {
+                AutomationTarget::PluginParam { insert_uid, param_id } if insert_uid == uid => {
+                    Some(param_id)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn show_plugin_automation(&mut self, track_id: u64, index: usize, param_id: u32) {
+        self.project.ensure_insert_uids();
+        let Some(insert) = self
+            .project
+            .track_mut(track_id)
+            .and_then(|track| track.live_inserts.get_mut(index))
+        else {
+            return;
+        };
+        insert.last_touched = Some(param_id);
+        let insert_uid = insert.uid;
+        self.add_automation_lane(
+            track_id,
+            AutomationTarget::PluginParam {
+                insert_uid,
+                param_id,
+            },
+        );
+    }
+
+    /// The track menu's "+ automation" for the plug-in parameter moved last.
+    fn add_last_touched_automation(&mut self, track_id: u64) {
+        let touched = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .and_then(|track| {
+                track
+                    .live_inserts
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, insert)| insert.last_touched.map(|id| (index, id)))
+            });
+        match touched {
+            Some((index, param_id)) => self.show_plugin_automation(track_id, index, param_id),
+            None => {
+                self.status = "Move a plug-in parameter on this track first".into();
+            }
         }
     }
 }
@@ -252,6 +380,15 @@ fn plugin_param_row(
                 gesture = Some(ParamGesture::End(info.id));
             }
             response.context_menu(|ui| {
+                if info.automatable()
+                    && ui
+                        .button("Show automation")
+                        .help("SHOW AUTOMATION", "Add a lane for this parameter under the track.")
+                        .clicked()
+                {
+                    gesture = Some(ParamGesture::ShowAutomation(info.id));
+                    ui.close();
+                }
                 if ui
                     .button("Reset to default")
                     .help("RESET", "Set this parameter back to the plug-in's default.")
@@ -344,6 +481,7 @@ mod plugin_param_tests {
 
     pub(super) fn fixture_insert(clap: PathBuf) -> ClapLiveInsert {
         ClapLiveInsert {
+            uid: 0,
             bundle: clap,
             class_id: "org.rusty.test.dc-param".into(),
             enabled: true,
@@ -481,6 +619,7 @@ mod real_plugin_param_tests {
             super::plugin_param_tests::with_fixture(|_| {});
         }
         let insert = ClapLiveInsert {
+            uid: 0,
             bundle,
             class_id,
             enabled: true,
@@ -552,5 +691,145 @@ mod real_plugin_param_tests {
     fn real_surge_xt_vst3_lists_and_moves_parameters() {
         let bundle = std::env::var_os("RUSTIE_SURGE_VST3").map(PathBuf::from).unwrap();
         exercise(bundle, "ABCDEF019182FAEB566D624153675854".into(), true);
+    }
+}
+
+#[cfg(test)]
+mod plugin_automation_tests {
+    use super::plugin_param_tests::{fixture_insert, with_fixture};
+    use super::*;
+
+    #[test]
+    fn a_plugin_parameter_lane_compiles_to_a_curve_on_the_insert_node() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        let midi = studio
+            .project
+            .tracks
+            .iter()
+            .find(|t| t.kind == TrackKind::Midi)
+            .map(|t| t.id)
+            .unwrap();
+        let mut insert = fixture_insert(PathBuf::from("/nowhere/plugin.clap"));
+        insert.last_touched = Some(7);
+        studio.project.track_mut(midi).unwrap().live_inserts.push(insert);
+        // "+ automation" for the last-moved parameter: uid assigned, lane added.
+        studio.add_last_touched_automation(midi);
+        let track = studio.project.track_mut(midi).unwrap();
+        let uid = track.live_inserts[0].uid;
+        assert_ne!(uid, 0);
+        let target = AutomationTarget::PluginParam {
+            insert_uid: uid,
+            param_id: 7,
+        };
+        assert_eq!(track.automation.len(), 1);
+        assert_eq!(track.automation[0].target, target);
+        track.automation[0].set_point(MusicalTime::from_ticks(PPQ), 0.9);
+        let curves = studio.compiled_automation_curves();
+        assert_eq!(curves.len(), 1);
+        assert_eq!(curves[0].node, Studio::track_midi_node(midi).unwrap());
+        assert_eq!(
+            curves[0].param,
+            AutomationParam::Plugin {
+                insert: uid,
+                param: 7
+            }
+        );
+        assert_eq!(studio.automation_lane_label(midi, target), "PARAM 7");
+        assert_eq!(studio.automated_params(midi, 0), [7]);
+        // A bypassed insert's lane plays nothing.
+        studio.project.track_mut(midi).unwrap().live_inserts[0].enabled = false;
+        assert!(studio.compiled_automation_curves().is_empty());
+        // Without a moved parameter the menu item explains itself.
+        let other = studio.project.tracks[0].id;
+        if other != midi {
+            studio.add_last_touched_automation(other);
+            assert!(studio.status.contains("Move a plug-in parameter"));
+        }
+    }
+
+    #[test]
+    fn plugin_automation_lands_on_its_frame_in_export_and_export_matches_playback() {
+        with_fixture(|clap| {
+            let mut studio = Studio::with_sample_rate(48_000);
+            studio.project.metronome_enabled = false;
+            studio.add_audio_track();
+            // Only this track sounds: the fixture's DC is the whole mix.
+            let only = studio.project.tracks.pop().unwrap();
+            studio.project.tracks = vec![only];
+            let track = studio.project.tracks[0].id;
+            let mut insert = fixture_insert(clap);
+            insert.uid = 77;
+            let target = AutomationTarget::PluginParam {
+                insert_uid: 77,
+                param_id: rusty_level_param(),
+            };
+            let step = PPQ * 2;
+            let mut lane = AutomationLane::new(target);
+            lane.set_point(MusicalTime::ZERO, 0.5);
+            lane.set_point(MusicalTime::from_ticks(step), 0.5);
+            lane.set_point(MusicalTime::from_ticks(step + 1), 1.0);
+            {
+                let t = studio.project.track_mut(track).unwrap();
+                t.live_inserts.push(insert);
+                t.automation.push(lane);
+            }
+            let step_frame = studio.tick_to_frame(step + 1) as usize;
+            let frames = (step_frame + 4_000) as u64;
+            let schedule = studio.compiled_arrangement_schedule();
+
+            let export = studio.compiled_plugin_export_graph().unwrap();
+            assert_eq!(export.latency_frames, daw_engine::live_plugin::LIVE_DELAY as u64);
+            let file = std::env::temp_dir()
+                .join(format!("rusty-plugin-automation-{}.wav", std::process::id()));
+            render_mix_to_wav_compensated(
+                export.graph,
+                &schedule,
+                frames,
+                export.latency_frames,
+                &file,
+                48_000,
+                export.runtimes,
+            )
+            .unwrap();
+            let exported: Vec<f32> = hound::WavReader::open(&file)
+                .unwrap()
+                .into_samples::<f32>()
+                .map(Result::unwrap)
+                .collect();
+            let _ = fs::remove_file(&file);
+            let left: Vec<f32> = exported.iter().step_by(2).copied().collect();
+            let first_nonzero = left.iter().position(|s| s.abs() > 1e-6);
+            assert!(left[..step_frame].iter().all(|s| s.abs() < 1e-6), "level 0 before: step {step_frame}, first {first_nonzero:?}, {:?}", &left[first_nonzero.unwrap_or(0)..first_nonzero.unwrap_or(0) + 4]);
+            assert!(left[step_frame] > 0.5, "the step is in the WAV on its frame");
+            assert!(left[step_frame..].iter().all(|s| (*s - left[step_frame]).abs() < 1e-6));
+
+            // Playback: a second fresh graph driven by device-sized callbacks.
+            let playback = studio.compiled_plugin_export_graph().unwrap();
+            let latency = playback.latency_frames as usize;
+            let mut graph = playback.graph;
+            graph.set_sequencer(ArrangementSequencer::new(&schedule));
+            let (mut controller, mut engine) = daw_engine::create_engine(graph);
+            controller
+                .immediate(EngineCommand::SetGain { node: METRONOME_ID, gain: 0.0 })
+                .unwrap();
+            controller.seek_arrangement(0, 1).unwrap();
+            controller.immediate(EngineCommand::Play).unwrap();
+            let mut played = Vec::new();
+            let mut buffer = vec![0.0_f32; 441 * 2];
+            while played.len() < exported.len() + latency * 2 {
+                engine.process_interleaved(&mut buffer, 2);
+                played.extend_from_slice(&buffer);
+            }
+            drop(engine);
+            drop(controller);
+            let _ = finish_offline_plugins(playback.runtimes);
+            let played = &played[latency * 2..latency * 2 + exported.len()];
+            let first = exported.iter().zip(played).position(|(a, b)| a != b);
+            assert_eq!(first, None, "export and playback differ");
+        });
+    }
+
+    fn rusty_level_param() -> u32 {
+        7
     }
 }

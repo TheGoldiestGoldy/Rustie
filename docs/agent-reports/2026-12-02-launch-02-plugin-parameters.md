@@ -41,3 +41,17 @@ Not verified: GUI by hand, audio by ear, Surge XT (not installed on this PC; onl
 ## 6. Git state
 
 Branch `launch/02-plugin-params`, pushed; PR "Launch 02A: plug-in parameters". Project format: unchanged version 2; one optional additive field.
+
+---
+
+# Launch 02B: plug-in parameter automation (branch `launch/02b-plugin-automation`, stacked on 02A)
+
+| Area | Exact files | Change | Status |
+| --- | --- | --- | --- |
+| Model + format | `crates/daw-core/src/model.rs`, `migrate.rs`, fixtures `v3-current.slate.json`, `schema-v3-keys.txt` | `ClapLiveInsert::uid`, `AutomationTarget::PluginParam { insert_uid, param_id }`, schema 2 → 3 (`legacy_insert_uid`), `Project::ensure_insert_uids` | Working, fixture-tested |
+| Engine | `arrangement_schedule.rs`, `engine.rs`, `graph.rs`, `effects.rs`, `live_plugin.rs` | `AutomationParam::Plugin`, `SetPluginParam`/`RampPluginParam`, bridge key + 8 ramps (32-frame pacing, exact end frame) | Working, unit + rt tested |
+| UI | `studio_automation.rs`, `studio_plugin_params.rs`, `studio_views.rs`, `studio_track_management.rs`, `studio_live_plugins.rs`, `studio.rs` | Lanes named after the parameter; right-click knob → Show automation; track menu → last-moved parameter; AUTOMATED filter key | Headless-tested; not hand-tested |
+
+Tests: `a_step_reaches_the_plugin_on_its_exact_frame_and_ramps_are_paced`, `a_seek_drops_running_ramps`, `a_plugin_parameter_lane_compiles_to_a_curve_on_the_insert_node`, `plugin_automation_lands_on_its_frame_in_export_and_export_matches_playback` (real worker + test CLAP: the step is in the WAV on its exact frame and export equals device-callback playback sample for sample), fixture migration assertions, rt case `plugin_parameter_automation_lane_plays_chases_and_wraps_without_allocating`.
+
+Format: **changed**, version 2 → 3. Brief 06 also plans a version 3; whichever merges second renumbers its step.

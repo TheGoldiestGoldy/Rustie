@@ -44,7 +44,7 @@ fn check_project_file(path: &std::path::Path) -> Result<(), String> {
         serde_json::from_slice(&bytes).map_err(|e| format!("Invalid project JSON: {e}"))?;
     project
         .validate_groups()
-        .map_err(|e| format!("Invalid project group routing: {e}"))?;
+        .map_err(|e| format!("Invalid project routing: {e}"))?;
     project.prepare_session()?;
     let mut ids = HashSet::new();
     let arrangement_clips: usize = project.tracks.iter().map(|t| t.clips.len()).sum();

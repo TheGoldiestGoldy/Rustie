@@ -2,7 +2,7 @@
 
 ## Current project persistence
 
-The egui app saves/loads the `daw_core::model::Project` struct as human-readable **JSON**, using `serde_json`. Since 30 November 2026 every file carries a top-level `schema_version` and loads through a migration chain (below). The field list here is a summary; the authoritative list of saved keys is `crates/daw-core/tests/fixtures/projects/schema-v1-keys.txt`. Main fields:
+The egui app saves/loads the `daw_core::model::Project` struct as human-readable **JSON**, using `serde_json`. Since 30 November 2026 every file carries a top-level `schema_version` and loads through a migration chain (below). The field list here is a summary; the authoritative list of saved keys is `crates/daw-core/tests/fixtures/projects/schema-v4-keys.txt`. Main fields:
 
 ```text
 Project
@@ -11,30 +11,34 @@ Project
   tempo_map
   time_signature
   global_scale? (root and mode)
+  master (volume, native effects[])
   tracks[]
     id, name, kind, volume, pan, muted, solo
+    sends[] (return_id, level, pre_fader)
     clips[]
       id, start (ticks), duration (ticks), scale_override?
       kind: Audio { source: PathBuf, warped: bool }
          or Midi { notes[]: pitch, start, duration, velocity, muted }
 ```
 
-**Caveats:** Audio files are linked to external paths; bytes/caches are not embedded. A saved project cannot be assumed portable across machines. The `warped` model flag does **not** mean there is an implemented warp renderer. Hardware/plugin/mixer-rack state is not persisted. Do not hand-edit arbitrary files unless you validate expected fields. Older project files relied on serde defaults for `muted` and `solo`.
+**Caveats:** Audio files are linked to external paths; bytes/caches are not embedded. A saved project cannot be assumed portable across machines. The `warped` model flag does **not** mean there is an implemented warp renderer. Do not hand-edit arbitrary files unless you validate expected fields. Older project files relied on serde defaults for `muted` and `solo`.
 
 ## Schema versions and migrations
 
-- `schema_version` is a whole number at the top of the document. Files written before 30 November 2026 have none and are **version 0**. This build writes **version 1** (`daw_core::CURRENT_SCHEMA_VERSION`).
+- `schema_version` is a whole number at the top of the document. Files written before 30 November 2026 have none and are **version 0**. This build writes **version 4** (`daw_core::CURRENT_SCHEMA_VERSION`).
 - Loading (`daw_core::load_project_bytes`): a current file deserializes directly. Any other file is parsed to a JSON tree, run through `migrate(value, from)` one step at a time (`v0_to_v1`, `v1_to_v2`, ...), then deserialized. Version 0 → 1 changes no shape; it makes two old fix-ups explicit: a blank `record_input`/`record_input_id` means automatic input, and a missing `name` becomes "Untitled".
+- Version 2 → 3 (launch 06): adds an empty unity-gain `master` channel; tracks default to no sends and there are no Return tracks.
+- Version 3 → 4 (launch 02B): every plug-in insert on every track (Audio, MIDI, Group and Return alike) gets a `uid` (`legacy_insert_uid(track id, place)` for migrated inserts; new ones get a fresh id), and automation lanes may target `{"PluginParam": {"insert_uid": …, "param_id": …}}` with normalized 0..1 points. Returns, sends and the master channel from version 3 are kept unchanged. A version 2 file runs both steps. Older Rusty builds open a version 4 file read-only.
 - A file from a **newer** Rusty (higher `schema_version`) opens read-only with a message: fields this build knows load, the rest are ignored, and **Save refuses to overwrite that file**. Save As writes a copy in this build's format.
 - Saving always writes the current version (`ProjectSnapshot::to_json` / `project_to_json`). Downgrading to an older format is not supported.
 
 ### Rules for model changes (every agent)
 
-1. Adding a field **with a serde default** needs no migration. Run `cargo test -p daw-core --test project_fixtures -- --ignored regenerate` to update the current fixture and key list, and commit both.
-2. **Renaming or removing** a field, or **changing what a value means** (units, ranges, enum meaning), needs: a bumped `CURRENT_SCHEMA_VERSION`, a `vN_to_vN+1` function in `crates/daw-core/src/migrate.rs` that rewrites old documents, a copy of the previous current fixture kept as `vN-<name>.slate.json`, and the regenerated current fixture and key list.
+1. A persisted model shape change needs a bumped `CURRENT_SCHEMA_VERSION`, a `vN_to_vN+1` function in `crates/daw-core/src/migrate.rs`, the previous current fixture retained, and a regenerated current fixture and key list. New fields still require `#[serde(default)]` so newer files can be viewed safely by older readers.
+2. **Renaming or removing** a field, or **changing what a value means** (units, ranges, enum meaning), additionally requires the migration step to rewrite old documents explicitly.
 3. `renaming_or_removing_a_saved_field_needs_a_migration` fails when a saved key disappears without these steps, and `every_fixture_opens_saves_and_reopens_identically` opens every fixture, saves it and compares the reopened project.
 
-Fixtures in `crates/daw-core/tests/fixtures/projects/`: `v1-current` (every saved field: groups, mute/solo, effects with sidechain, input routing and channels, live plug-in state, drum rack, sampler, LNF-1, native params, automation, controller lanes, clip groove, Session slots, loop, tempo change, scale) and version 0 shapes derived from it: `v0-pre-group`, `v0-pre-input-channels`, `v0-pre-plugin-state`, `v0-wave1` (no loop, Session, groove or controller lanes) and `v0-blank-input-no-name`. They were generated from the model, not saved by old app builds.
+Fixtures in `crates/daw-core/tests/fixtures/projects/`: `v1-current` (every saved field: groups, mute/solo, effects with sidechain, input routing and channels, live plug-in state, drum rack, sampler, LNF-1, native params, automation, controller lanes, clip groove, Session slots, loop, tempo change, scale) and version 0 shapes derived from it: `v0-pre-group`, `v0-pre-input-channels`, `v0-pre-plugin-state`, `v0-wave1` (no loop, Session, groove or controller lanes) and `v0-blank-input-no-name`. `v2-current` (plug-in inserts without a `uid`), `v3-current` (launch 06: a Return track, sends and a master chain, inserts still without a `uid`) and `v4-current` (adds insert uids and plug-in parameter lanes, including one on a Return track) record each later version. They were generated from the model, not saved by old app builds.
 
 ## Saving, autosave and recovery
 
