@@ -17,7 +17,7 @@ use crate::model::Project;
 use serde_json::Value;
 
 /// The schema version this build writes.
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 
 const VERSION_KEY: &str = "schema_version";
 
@@ -55,6 +55,7 @@ pub fn migrate(mut value: Value, from: u32) -> Result<Value, String> {
         value = match version {
             0 => v0_to_v1(value)?,
             1 => v1_to_v2(value)?,
+            2 => v2_to_v3(value)?,
             _ => unreachable!("missing migration step from {version}"),
         };
     }
@@ -107,6 +108,33 @@ fn v1_to_v2(mut value: Value) -> Result<Value, String> {
                 && !track.contains_key("live_inserts")
             {
                 track.insert("live_inserts".into(), Value::Array(vec![insert]));
+            }
+        }
+    }
+    Ok(value)
+}
+
+/// Version 3 (launch 02B): automation lanes can drive plug-in parameters,
+/// addressed by a stable per-insert `uid`. Every insert without one gets
+/// `legacy_insert_uid(track, index)`.
+fn v2_to_v3(mut value: Value) -> Result<Value, String> {
+    let object = value
+        .as_object_mut()
+        .ok_or("A project file must be a JSON object")?;
+    if let Some(tracks) = object.get_mut("tracks").and_then(Value::as_array_mut) {
+        for track in tracks.iter_mut().filter_map(Value::as_object_mut) {
+            let id = track.get("id").and_then(Value::as_u64).unwrap_or(0);
+            if let Some(inserts) = track.get_mut("live_inserts").and_then(Value::as_array_mut) {
+                for (index, insert) in inserts.iter_mut().enumerate() {
+                    if let Some(insert) = insert.as_object_mut()
+                        && insert.get("uid").and_then(Value::as_u64).unwrap_or(0) == 0
+                    {
+                        insert.insert(
+                            "uid".into(),
+                            Value::from(crate::model::legacy_insert_uid(id, index)),
+                        );
+                    }
+                }
             }
         }
     }

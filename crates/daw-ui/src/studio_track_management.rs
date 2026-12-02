@@ -12,6 +12,8 @@ enum TrackAction {
     MoveToGroup(u64, u64),
     Ungroup(u64),
     AddAutomation(u64, daw_core::AutomationTarget),
+    /// Lane for the plug-in parameter last moved on this track.
+    AddLastTouchedAutomation(u64),
     Remove(u64),
     CopyChannel(u64),
     DuplicateChannel(u64),
@@ -78,11 +80,18 @@ fn track_context_menu(
     }
     if matches!(kind, TrackKind::Midi | TrackKind::Audio | TrackKind::Group) {
         ui.menu_button("Automation ▸", |ui| {
-            for target in [daw_core::AutomationTarget::Volume, daw_core::AutomationTarget::Pan] {
-                let label = match target {
-                    daw_core::AutomationTarget::Volume => "Show volume automation",
-                    daw_core::AutomationTarget::Pan => "Show pan automation",
-                };
+            if ui
+                .button("Show last-moved plug-in parameter")
+                .help("PLUG-IN AUTOMATION", "Add a lane for the plug-in parameter you moved last on this track.")
+                .clicked()
+            {
+                *action = Some(TrackAction::AddLastTouchedAutomation(track_id));
+                ui.close();
+            }
+            for (target, label) in [
+                (daw_core::AutomationTarget::Volume, "Show volume automation"),
+                (daw_core::AutomationTarget::Pan, "Show pan automation"),
+            ] {
                 if ui.button(label).clicked() {
                     *action = Some(TrackAction::AddAutomation(track_id, target));
                     ui.close();
@@ -124,6 +133,7 @@ impl Studio {
             TrackAction::PasteChannel(id) => self.paste_channel(Some(id)),
             TrackAction::AddMidi => self.add_midi_track(),
             TrackAction::AddAutomation(id, target) => self.add_automation_lane(id, target),
+            TrackAction::AddLastTouchedAutomation(id) => self.add_last_touched_automation(id),
             TrackAction::AddAudio => self.add_audio_track(),
             TrackAction::ImportAudioToTrack(id) => {
                 if let Some(path) = Self::pick_path(false, true) {

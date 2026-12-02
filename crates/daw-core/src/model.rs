@@ -88,6 +88,22 @@ impl Project {
     /// used in this project (pasted or duplicated inserts) a fresh one.
     /// Returns whether anything changed. Ids that are already unique are
     /// kept, so this is idempotent.
+    /// Give every plug-in insert a uid unique within its track. Returns
+    /// whether anything changed.
+    pub fn ensure_insert_uids(&mut self) -> bool {
+        let mut changed = false;
+        for track in &mut self.tracks {
+            let mut seen = std::collections::HashSet::new();
+            for insert in &mut track.live_inserts {
+                while insert.uid == 0 || !seen.insert(insert.uid) {
+                    insert.uid = fresh_effect_uid();
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     pub fn ensure_effect_uids(&mut self) -> bool {
         let mut seen = std::collections::HashSet::new();
         let mut changed = false;
@@ -291,6 +307,9 @@ pub enum AutomationTarget {
     Volume,
     /// Track pan, -1 (left) ..= 1 (right).
     Pan,
+    /// A parameter of one of the track's plug-in inserts (schema 3), as a
+    /// normalized 0..=1 value. `insert_uid` is `ClapLiveInsert::uid`.
+    PluginParam { insert_uid: u64, param_id: u32 },
 }
 
 impl AutomationTarget {
@@ -298,6 +317,7 @@ impl AutomationTarget {
         match self {
             Self::Volume => "VOLUME",
             Self::Pan => "PAN",
+            Self::PluginParam { .. } => "PLUG-IN",
         }
     }
 
@@ -305,6 +325,7 @@ impl AutomationTarget {
         match self {
             Self::Volume => (0.0, 2.0),
             Self::Pan => (-1.0, 1.0),
+            Self::PluginParam { .. } => (0.0, 1.0),
         }
     }
 
@@ -389,6 +410,11 @@ impl AutomationLane {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ClapLiveInsert {
+    /// Stable identity of this insert inside its track, for automation lanes
+    /// (schema 3). Projects from before it get one in the v2 → v3 migration;
+    /// new inserts get one from `Project::ensure_insert_uids`.
+    #[serde(default, skip_serializing_if = "is_zero_uid")]
+    pub uid: u64,
     pub bundle: PathBuf,
     #[serde(default)]
     pub class_id: String,
@@ -407,6 +433,25 @@ pub struct ClapLiveInsert {
 
 fn default_enabled() -> bool {
     true
+}
+
+fn is_zero_uid(uid: &u64) -> bool {
+    *uid == 0
+}
+
+/// The uid the v2 → v3 migration gives an insert: fixed for its track and
+/// place, so migrating the same file twice gives the same ids.
+pub fn legacy_insert_uid(track_id: u64, index: usize) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in track_id
+        .to_le_bytes()
+        .into_iter()
+        .chain((index as u64).to_le_bytes())
+    {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash.max(1)
 }
 
 impl ClapLiveInsert {
@@ -1107,6 +1152,7 @@ mod live_clap_persistence_tests {
         let mut project = Project::new("Live CLAP session", Tempo::default());
         let mut track = Track::new(100, "Guitar", TrackKind::Audio);
         track.live_inserts.push(ClapLiveInsert {
+            uid: 0,
             bundle: PathBuf::from("/usr/lib/clap/lsp-plugins.clap"),
             class_id: "in.lsp-plug.compressor_stereo".into(),
             enabled: true,
@@ -1154,6 +1200,7 @@ mod live_clap_persistence_tests {
     #[test]
     fn the_runtime_key_follows_the_instance_not_its_settings() {
         let insert = ClapLiveInsert {
+            uid: 0,
             bundle: PathBuf::from("/usr/lib/clap/a.clap"),
             class_id: "a".into(),
             enabled: true,
@@ -1186,6 +1233,7 @@ mod live_clap_persistence_tests {
         let mut project = Project::new("Old", Tempo::default());
         let mut track = Track::new(100, "Guitar", TrackKind::Audio);
         let insert = ClapLiveInsert {
+            uid: 0,
             bundle: PathBuf::from("/usr/lib/clap/a.clap"),
             class_id: "a".into(),
             enabled: false,

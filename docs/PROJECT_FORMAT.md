@@ -25,6 +25,7 @@ Project
 
 - `schema_version` is a whole number at the top of the document. Files written before 30 November 2026 have none and are **version 0**. This build writes **version 1** (`daw_core::CURRENT_SCHEMA_VERSION`).
 - Loading (`daw_core::load_project_bytes`): a current file deserializes directly. Any other file is parsed to a JSON tree, run through `migrate(value, from)` one step at a time (`v0_to_v1`, `v1_to_v2`, ...), then deserialized. Version 0 → 1 changes no shape; it makes two old fix-ups explicit: a blank `record_input`/`record_input_id` means automatic input, and a missing `name` becomes "Untitled".
+- Version 2 → 3 (launch 02B): every plug-in insert gets a `uid` (`legacy_insert_uid(track id, place)` for migrated inserts; new ones get a fresh id), and automation lanes may target `{"PluginParam": {"insert_uid": …, "param_id": …}}` with normalized 0..1 points. Older Rusty builds open a version 3 file read-only. If brief 06 lands its own version 3 first, this step is renumbered.
 - A file from a **newer** Rusty (higher `schema_version`) opens read-only with a message: fields this build knows load, the rest are ignored, and **Save refuses to overwrite that file**. Save As writes a copy in this build's format.
 - Saving always writes the current version (`ProjectSnapshot::to_json` / `project_to_json`). Downgrading to an older format is not supported.
 

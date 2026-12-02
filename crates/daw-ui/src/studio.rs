@@ -368,6 +368,8 @@ pub struct Studio {
     /// whether an idle engine may start to load a card's parameters (the app
     /// does; headless tests do not), and the inserts already tried.
     param_search: String,
+    /// "AUTOMATED" key of the parameter cards: list only automated ones.
+    param_automated_only: bool,
     plugin_autoload: bool,
     plugin_autoload_tried: HashSet<(u64, usize)>,
     /// TAP key burst (studio_tap_tempo.rs).
@@ -811,6 +813,7 @@ impl Studio {
             loop_drag: None,
             automation_drag: None,
             param_search: String::new(),
+            param_automated_only: false,
             plugin_autoload: false,
             plugin_autoload_tried: HashSet::new(),
             tap: TapTempo::default(),
@@ -1195,6 +1198,8 @@ impl Studio {
         // Pasted or hand-built inserts may lack a unique id; live parameters
         // are addressed by it.
         self.project.ensure_effect_uids();
+        // Plug-in automation lanes address inserts by uid.
+        self.project.ensure_insert_uids();
         if enable_live {
             self.prune_effect_params();
         }

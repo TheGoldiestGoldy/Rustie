@@ -1,5 +1,12 @@
 # Changelog
 
+## 2 December 2026: Plug-in parameter automation (launch 02B)
+
+- Any automatable plug-in parameter can now have an automation lane under its track, drawn and edited like volume and pan. Right-click a parameter knob in the plug-in card and choose Show automation, or use the track menu's Automation ▸ Show last-moved plug-in parameter.
+- Automation reaches the plug-in on the exact sample, follows seeks and loops, and is in exported WAV files exactly as you hear it. The knob in the card follows the lane while it plays.
+- The card's AUTOMATED key lists only the parameters that have a lane.
+- Project files are now format version 3: each plug-in gets a fixed id the lanes point at. Projects saved before this open normally; a version 3 project opens read-only in older Rusty builds.
+
 ## 2 December 2026: Plug-in parameters (launch 02A)
 
 - Each CLAP or VST3 plug-in card in the CHANNEL tab now lists the plug-in's parameters, with a search field. Continuous ones get a knob, stepped ones a step slider, and the value text comes from the plug-in itself ("-6.0 dB", "Saw"). Hidden or non-automatable parameters are listed but greyed. Double-click or right-click a knob to reset it.

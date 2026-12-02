@@ -259,6 +259,7 @@ impl Studio {
         let midi = track.kind == TrackKind::Midi;
         let name = bundle.file_stem().unwrap_or_default().to_string_lossy().to_string();
         let insert = ClapLiveInsert {
+            uid: 0,
             bundle,
             class_id,
             enabled: true,

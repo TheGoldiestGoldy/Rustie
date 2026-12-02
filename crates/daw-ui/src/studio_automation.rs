@@ -80,6 +80,7 @@ fn automation_value_text(target: AutomationTarget, value: f32) -> String {
                 format!("{:.0}R", value * 100.0)
             }
         }
+        AutomationTarget::PluginParam { .. } => format!("{:.0}%", value * 100.0),
     }
 }
 
@@ -91,6 +92,7 @@ fn automation_lane_ui(
     ui: &mut egui::Ui,
     painter: &egui::Painter,
     track: &Track,
+    label: &str,
     lane_index: usize,
     rect: Rect,
     lane_left: f32,
@@ -112,7 +114,7 @@ fn automation_lane_ui(
         Vec2::new(1.0, rect.height())), 0.0, EG_LINE2);
     let accent = if lane.enabled { EG_EMBER } else { EG_SMOKE };
     eg_label(painter, rect.min + Vec2::new(40.0, 14.0), egui::Align2::LEFT_CENTER,
-        &format!("AUTO · {}", lane.target.label()), if lane.enabled { EG_ASH } else { EG_SMOKE });
+        &format!("AUTO · {label}"), if lane.enabled { EG_ASH } else { EG_SMOKE });
     painter.text(rect.min + Vec2::new(40.0, 32.0), egui::Align2::LEFT_CENTER,
         format!("{:02} PTS", lane.points.len()), eg_mono(9.0), EG_SMOKE);
 
@@ -162,14 +164,17 @@ fn automation_lane_ui(
     let points: Vec<Pos2> = lane.points.iter()
         .map(|p| Pos2::new(x_of(p.time.ticks()), automation_value_to_y(lane.target, p.value, rect)))
         .collect();
-    // Neutral reference: unity gain or centre pan.
+    // Neutral reference: unity gain or centre pan (none for a plug-in).
     let neutral = match lane.target {
-        AutomationTarget::Volume => 1.0,
-        AutomationTarget::Pan => 0.0,
+        AutomationTarget::Volume => Some(1.0),
+        AutomationTarget::Pan => Some(0.0),
+        AutomationTarget::PluginParam { .. } => None,
     };
-    let neutral_y = automation_value_to_y(lane.target, neutral, rect);
-    painter.line_segment([Pos2::new(body.left(), neutral_y), Pos2::new(body.right(), neutral_y)],
-        Stroke::new(1.0_f32, EG_LINE));
+    if let Some(neutral) = neutral {
+        let neutral_y = automation_value_to_y(lane.target, neutral, rect);
+        painter.line_segment([Pos2::new(body.left(), neutral_y), Pos2::new(body.right(), neutral_y)],
+            Stroke::new(1.0_f32, EG_LINE));
+    }
     if let (Some(first), Some(last)) = (points.first(), points.last()) {
         let mut path = Vec::with_capacity(points.len() + 2);
         path.push(Pos2::new(body.left(), first.y));
@@ -188,7 +193,7 @@ fn automation_lane_ui(
 
     let response = ui.interact(body, egui::Id::new(("automation-lane", track.id, lane_index)),
         Sense::click_and_drag());
-    help_at(ui, header, "AUTOMATION", format!("{} changes over time on this track.", lane.target.label()));
+    help_at(ui, header, "AUTOMATION", format!("{label} changes over time on this track."));
     help_at(ui, body, "AUTOMATION", "Click adds a point, drag moves, right-click removes.");
     let pointer = response.interact_pointer_pos().or(response.hover_pos());
     let hit = pointer.and_then(|pos| {
@@ -455,6 +460,23 @@ impl Studio {
                         AutomationParam::Gain
                     }
                     AutomationTarget::Pan => AutomationParam::Pan,
+                    AutomationTarget::PluginParam { insert_uid, param_id } => {
+                        // The lane drives the insert's running bridge on the
+                        // node that carries the track's plug-ins.
+                        if !track.live_inserts.iter().any(|i| i.uid == insert_uid && i.enabled) {
+                            continue;
+                        }
+                        let Some(node) = Self::plugin_node(track) else { continue };
+                        let points: Vec<(u64, f32)> = lane.points.iter()
+                            .map(|p| (self.tick_to_frame(p.time.ticks()), lane.target.clamp(p.value)))
+                            .collect();
+                        curves.push(AutomationCurve {
+                            node,
+                            param: AutomationParam::Plugin { insert: insert_uid, param: param_id },
+                            points,
+                        });
+                        continue;
+                    }
                 };
                 let points: Vec<(u64, f32)> = lane
                     .points
@@ -576,6 +598,12 @@ impl Studio {
 
     fn add_automation_lane(&mut self, track_id: u64, target: AutomationTarget) {
         let playhead = self.tick_at_frame(self.playhead_frame);
+        let plugin_value = match target {
+            AutomationTarget::PluginParam { insert_uid, param_id } => self
+                .plugin_param_now(track_id, insert_uid, param_id)
+                .map(|param| param.value as f32),
+            _ => None,
+        };
         let Some(track) = self.project.track_mut(track_id) else {
             return;
         };
@@ -587,12 +615,16 @@ impl Studio {
         let value = match target {
             AutomationTarget::Volume => track.volume,
             AutomationTarget::Pan => track.pan,
+            AutomationTarget::PluginParam { .. } => plugin_value.unwrap_or(0.5),
         };
         lane.set_point(MusicalTime::from_ticks(playhead.max(0)), value);
         track.automation.push(lane);
         self.selected_track = Some(track_id);
         self.dirty = true;
-        self.status = format!("Added {} automation", target.label().to_lowercase());
+        self.status = format!(
+            "Added {} automation",
+            self.automation_lane_label(track_id, target).to_lowercase()
+        );
         self.refresh_arrangement_schedule();
     }
 

@@ -18,6 +18,11 @@ pub type TimedCommand = (u64, EngineCommand);
 pub enum AutomationParam {
     Gain,
     Pan,
+    /// A plug-in parameter (normalized) of the live insert `insert`.
+    Plugin {
+        insert: u64,
+        param: u32,
+    },
 }
 
 /// One automation lane compiled to sample frames for one graph node.
@@ -72,6 +77,12 @@ impl AutomationCurve {
                 node: self.node,
                 pan: value,
             },
+            AutomationParam::Plugin { insert, param } => EngineCommand::SetPluginParam {
+                node: self.node,
+                insert,
+                param,
+                value,
+            },
         }
     }
 
@@ -86,6 +97,13 @@ impl AutomationCurve {
             AutomationParam::Pan => EngineCommand::RampPan {
                 node: self.node,
                 target_pan: value,
+                duration_frames,
+            },
+            AutomationParam::Plugin { insert, param } => EngineCommand::RampPluginParam {
+                node: self.node,
+                insert,
+                param,
+                target: value,
                 duration_frames,
             },
         }

@@ -355,6 +355,7 @@ mod channel_clipboard_tests {
         track.effects.push(eq);
         track.instrument = Some(BuiltinInstrument::drum_rack(default_drum_rack()));
         track.live_inserts = vec![ClapLiveInsert {
+            uid: 0,
             bundle: PathBuf::from("/usr/lib/clap/X.clap"),
             class_id: "x".into(),
             enabled: false,

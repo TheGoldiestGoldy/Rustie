@@ -1223,6 +1223,13 @@ impl AudioGraph {
         }
     }
 
+    /// Automation for a plug-in parameter on node `id` (any node kind).
+    pub fn plugin_param(&mut self, id: u32, insert: u64, param: u32, value: f32, frames: u32) {
+        if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
+            node.effects.plugin_param(insert, param, value, frames);
+        }
+    }
+
     pub fn control_change(&mut self, id: u32, channel: u8, controller: u8, value: u8) {
         self.live_midi(
             id,

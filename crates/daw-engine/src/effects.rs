@@ -251,6 +251,17 @@ impl EffectRack {
         self.live_midi(0, LiveMidiMessage::Panic);
     }
 
+    /// Automation for a parameter of the live plug-in whose key is `insert`.
+    pub fn plugin_param(&mut self, insert: u64, param: u32, value: f32, frames: u32) {
+        for unit in &mut self.units {
+            if let EffectUnit::Live(plugin) = &mut unit.unit
+                && plugin.key() == insert
+            {
+                plugin.automate(param, f64::from(value), frames);
+            }
+        }
+    }
+
     pub fn live_midi(&mut self, channel: u8, message: LiveMidiMessage) {
         for unit in &mut self.units {
             if let EffectUnit::Live(plugin) = &mut unit.unit {

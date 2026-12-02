@@ -132,6 +132,7 @@ fn full_project() -> Project {
         ..BuiltinInstrument::new(daw_core::SYN1_BANK, "Init")
     });
     synth.live_inserts.push(ClapLiveInsert {
+        uid: 7001,
         bundle: PathBuf::from("/usr/lib/clap/Surge XT.clap"),
         class_id: "org.surge-synth-team.surge-xt".into(),
         enabled: false,
@@ -139,8 +140,15 @@ fn full_project() -> Project {
             PluginStateBlob::from_bytes("clap", "org.surge-synth-team.surge-xt", 48_000, b"state")
                 .unwrap(),
         ),
-        last_touched: None,
+        last_touched: Some(42),
     });
+    let mut cutoff = AutomationLane::new(AutomationTarget::PluginParam {
+        insert_uid: 7001,
+        param_id: 42,
+    });
+    cutoff.set_point(ticks(0), 0.2);
+    cutoff.set_point(ticks(960 * 4), 0.9);
+    synth.automation.push(cutoff);
 
     let mut vocal = Track::new(6, "Vocal", TrackKind::Audio);
     vocal.solo = true;
@@ -314,6 +322,18 @@ fn old_shapes_keep_their_meaning() {
         "org.surge-synth-team.surge-xt"
     );
     assert!(synth.live_inserts[0].state.is_some());
+    // Schema 2 inserts had no uid; migration gives each a fixed one.
+    let v2 = open("v2-current.slate.json");
+    let synth = v2.tracks.iter().find(|t| t.name == "Synth").unwrap();
+    assert_eq!(
+        synth.live_inserts[0].uid,
+        daw_core::model::legacy_insert_uid(synth.id, 0)
+    );
+    assert_eq!(
+        open("v2-current.slate.json").tracks,
+        v2.tracks,
+        "migration is deterministic"
+    );
     let wave1 = open("v0-wave1.slate.json");
     assert!(
         wave1
