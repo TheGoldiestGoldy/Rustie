@@ -77,6 +77,32 @@ fn is_sixteenth(grid: &GrooveGrid) -> bool {
     *grid == GrooveGrid::Sixteenth
 }
 
+/// A span of a pad's sample: the pad plays only these frames. Lets "Slice to
+/// Drum Rack" point every pad at one shared source file instead of writing a
+/// WAV per slice. Frames are counted at `rate` (the project rate the slice was
+/// cut at) and rescaled when the project rate differs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PadRegion {
+    pub start_frame: u64,
+    pub end_frame: u64,
+    pub rate: u32,
+}
+
+impl PadRegion {
+    /// The region as `start..end` frame indices at `target_rate`, clipped to a
+    /// buffer of `len` frames. Never panics; an empty span returns `0..0`.
+    pub fn frame_range(&self, target_rate: u32, len: usize) -> std::ops::Range<usize> {
+        let scale = if self.rate == 0 || target_rate == 0 {
+            1.0
+        } else {
+            f64::from(target_rate) / f64::from(self.rate)
+        };
+        let start = ((self.start_frame as f64 * scale).round() as usize).min(len);
+        let end = ((self.end_frame as f64 * scale).round() as usize).clamp(start, len);
+        start..end
+    }
+}
+
 /// One drum pad.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DrumPad {
@@ -84,6 +110,9 @@ pub struct DrumPad {
     pub note: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample: Option<SampleRef>,
+    /// Plays only this span of `sample` (sliced loops). `None` plays it all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<PadRegion>,
     /// Linear gain, 0..=2.
     #[serde(default = "unity")]
     pub gain: f32,
@@ -119,6 +148,7 @@ impl DrumPad {
         Self {
             note,
             sample: None,
+            region: None,
             gain: 1.0,
             pan: 0.0,
             tune_st: 0.0,
@@ -189,6 +219,32 @@ mod tests {
         // Missing optional fields fall back to sensible defaults.
         let pad: DrumPad = serde_json::from_str(r#"{"note":40}"#).unwrap();
         assert_eq!(pad, DrumPad::empty(40));
+    }
+
+    #[test]
+    fn pad_region_round_trips_is_omitted_when_unset_and_rescales() {
+        let plain = serde_json::to_string(&DrumPad::empty(36)).unwrap();
+        assert!(!plain.contains("region"));
+        let mut pad = DrumPad::empty(36);
+        pad.region = Some(PadRegion {
+            start_frame: 1000,
+            end_frame: 3000,
+            rate: 48_000,
+        });
+        let text = serde_json::to_string(&pad).unwrap();
+        assert_eq!(serde_json::from_str::<DrumPad>(&text).unwrap(), pad);
+        let region = pad.region.unwrap();
+        assert_eq!(region.frame_range(48_000, 10_000), 1000..3000);
+        assert_eq!(region.frame_range(96_000, 10_000), 2000..6000);
+        // Clipped to the buffer; an inverted or oversized span never panics.
+        assert_eq!(region.frame_range(48_000, 2000), 1000..2000);
+        assert_eq!(region.frame_range(48_000, 500), 500..500);
+        let inverted = PadRegion {
+            start_frame: 50,
+            end_frame: 10,
+            rate: 0,
+        };
+        assert_eq!(inverted.frame_range(48_000, 100), 50..50);
     }
 
     #[test]

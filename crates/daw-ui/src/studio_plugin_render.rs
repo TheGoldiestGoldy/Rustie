@@ -11,6 +11,7 @@ struct AudioRenderInput {
     gain: f32,
     fade_in_ms: u32,
     fade_out_ms: u32,
+    play: daw_engine::ClipPlayback,
 }
 
 fn write_audio_clip_input(path: &Path, clip: &AudioRenderInput) -> Result<(), String> {
@@ -28,6 +29,7 @@ fn write_audio_clip_input(path: &Path, clip: &AudioRenderInput) -> Result<(), St
             gain: clip.gain,
             fade_in_frames: clip.fade_in_ms as u64 * clip.rate as u64 / 1000,
             fade_out_frames: clip.fade_out_ms as u64 * clip.rate as u64 / 1000,
+            play: clip.play,
         },
     ));
     builder.add_node(NodeSpec::master(MASTER_ID));
@@ -100,6 +102,7 @@ impl Studio {
                     gain: audio.gain,
                     fade_in_ms: audio.fade_in_ms,
                     fade_out_ms: audio.fade_out_ms,
+                    play: daw_engine::ClipPlayback::new(audio.reversed, audio.playback_rate()),
                 };
                 (if is_clap {"render-clap-effect"} else if is_vst3 { "render-effect" }
                     else { "render-vst2-effect" },
@@ -439,7 +442,7 @@ mod plugin_input_tests {
             .map(|i| StereoFrame { left: i as f32 / 100.0, right: -(i as f32 / 100.0) })
             .collect::<Vec<_>>().into();
         let clip = AudioRenderInput { samples, rate:48_000,frames:20,offset:30,
-            gain:0.5,fade_in_ms:0,fade_out_ms:0 };
+            gain:0.5,fade_in_ms:0,fade_out_ms:0, play: daw_engine::ClipPlayback::NORMAL };
         let file=std::env::temp_dir().join(format!("rustie-plugin-input-{}.wav",std::process::id()));
         write_audio_clip_input(&file,&clip).unwrap();
         let mut reader=hound::WavReader::open(&file).unwrap();

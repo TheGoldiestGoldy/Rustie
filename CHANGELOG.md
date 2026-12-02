@@ -1,11 +1,13 @@
 # Changelog
 
-## 2 December 2026: Plug-in parameter automation (launch 02B)
+## 2 December 2026: Audio clip tools: reverse, repitch, slice to Drum Rack (launch 09)
 
-- Any automatable plug-in parameter can now have an automation lane under its track, drawn and edited like volume and pan. Right-click a parameter knob in the plug-in card and choose Show automation, or use the track menu's Automation ▸ Show last-moved plug-in parameter.
-- Automation reaches the plug-in on the exact sample, follows seeks and loops, and is in exported WAV files exactly as you hear it. The knob in the card follows the lane while it plays.
-- The card's AUTOMATED key lists only the parameters that have a lane.
-- Project files are now format version 4 (after launch 06's version 3): each plug-in, including plug-ins on Return and group tracks, gets a fixed id the lanes point at. Projects saved before this, with or without returns and sends, open normally; a version 4 project opens read-only in older Rusty builds.
+- **Reverse.** Right-click an audio clip, Reverse (or press R on selected audio clips; the audio editor has a Reverse box). The clip plays backwards, nothing is rewritten, and the clip shows a REV tag with a mirrored waveform. Fades stay at the same ends of the clip. Works in Session too.
+- **Repitch.** The audio editor has PITCH (-24 to +24 semitones) and FINE (-50 to +50 cents); Ctrl+Up / Ctrl+Down change selected clips by a semitone, Ctrl+Shift by an octave. This is varispeed, like a tape speed change: higher is faster and shorter, so an Arrangement clip's length changes with it (+12 st halves it). A Session clip keeps its loop length. Pitch without length change is not part of this stage.
+- **Trim and split** of a reversed or repitched clip work in source frames: trimming the right edge of a reversed clip cuts the end of what you hear.
+- **Slice to Drum Rack.** Right-click an audio clip or a Library sample, Slice to Drum Rack: 4, 8 or 16 equal slices, by grid (1/8 or 1/16 at the project tempo), or by transients (up to 16 slices at least 50 ms apart, with a sensitivity slider). One new MIDI track appears with a DRUM RACK whose pads each play a span of the one source file (nothing is copied into the project), plus a MIDI clip that plays the slices in the original order and timing. Cuts are moved to the nearest MIDI tick so the notes land on the slice starts to the sample. Undo removes the whole track in one step. A clip that is reversed has to be un-reversed first.
+- Playback, Session, export and offline plug-in rendering share the same reading code, so an export of a reversed or repitched clip is sample-identical to playback.
+- **Project files:** no format change. The new clip fields (`reversed`, `pitch_semitones`, `fine_cents`) and the pad `region` are optional and left out when unused, so files saved before open unchanged and a clip you never touch saves exactly as before. Still format version 3.
 
 ## 2 December 2026: Sends, returns and master chain (launch 06)
 

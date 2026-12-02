@@ -1049,7 +1049,7 @@ impl Studio {
                         id, start: MusicalTime::from_ticks(start_ticks),
                         duration: MusicalTime::from_ticks(ticks),
                         kind: ClipKind::Audio(AudioClip { source: path.clone(), warped: false, source_offset_frames: 0,
-                gain: 1.0, fade_in_ms: 0, fade_out_ms: 0 }),
+                gain: 1.0, fade_in_ms: 0, fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0 }),
                         scale_override: None,
                         groove: None,
                     });
@@ -1646,7 +1646,7 @@ mod recorder_tests {
                 source_offset_frames: 0,
                 gain: 1.0,
                 fade_in_ms: 0,
-                fade_out_ms: 0,
+                fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
             }),
             scale_override: None,
             groove: None,
@@ -1709,6 +1709,7 @@ mod recorder_tests {
                 gain: 1.0,
                 fade_in_frames: 0,
                 fade_out_frames: 0,
+                play: daw_engine::ClipPlayback::NORMAL,
             },
         ));
         builder.add_node(NodeSpec::master(MASTER_ID));

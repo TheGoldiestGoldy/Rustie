@@ -284,6 +284,8 @@ pub struct Studio {
     track_rename: Option<(u64, String)>,
     track_delete: Option<u64>,
     clip_delete: Option<(u64, u64)>,
+    /// The open "Slice to Drum Rack" window, if any.
+    slice_dialog: Option<SliceDialog>,
     fold: bool,
     scale_highlight: bool,
     scale_lock: bool,
@@ -754,6 +756,7 @@ impl Studio {
             track_rename: None,
             track_delete: None,
             clip_delete: None,
+            slice_dialog: None,
             fold: false,
             scale_highlight: true,
             scale_lock: false,
@@ -986,6 +989,9 @@ impl Studio {
                 gain: 1.0,
                 fade_in_ms: 0,
                 fade_out_ms: 0,
+                reversed: false,
+                pitch_semitones: 0.0,
+                fine_cents: 0.0,
             }),
             scale_override: None,
             groove: None,
@@ -1683,6 +1689,10 @@ impl Studio {
                                     / 1000,
                                 fade_out_frames: audio.fade_out_ms as u64 * self.sample_rate as u64
                                     / 1000,
+                                play: daw_engine::ClipPlayback::new(
+                                    audio.reversed,
+                                    audio.playback_rate(),
+                                ),
                             });
                         }
                         let id = Self::track_audio_node(track.id)?;
@@ -1732,6 +1742,10 @@ impl Studio {
                             frames: Arc::clone(&prepared.samples),
                             start_frame: self.playhead_frame,
                             loop_frames,
+                            play: daw_engine::ClipPlayback::new(
+                                audio.reversed,
+                                audio.playback_rate(),
+                            ),
                         };
                         voices
                             .push(daw_engine::session::SessionVoice::new(clip).with_audio(source));
@@ -2709,6 +2723,7 @@ impl eframe::App for Studio {
                 input.key_pressed(egui::Key::L),
                 input.key_pressed(egui::Key::ArrowUp),
                 input.key_pressed(egui::Key::ArrowDown),
+                input.key_pressed(egui::Key::R),
             )
         });
         if !ctx.wants_keyboard_input() {
@@ -2731,9 +2746,16 @@ impl eframe::App for Studio {
                 key_l,
                 key_up,
                 key_down,
+                key_r,
             ) = keys;
             if command {
                 self.edit_shortcut(key_c, key_v, key_x, key_d);
+                // Ctrl+Up / Ctrl+Down repitch the selected audio clips by a
+                // semitone, Ctrl+Shift by an octave.
+                if (key_up || key_down) && !self.selected_audio_clips().is_empty() {
+                    let step = if shift { 12.0 } else { 1.0 };
+                    self.nudge_selected_pitch(if key_up { step } else { -step });
+                }
                 if key_zoom_in || key_zoom_out {
                     let pointer = ctx.input(|input| input.pointer.latest_pos());
                     self.request_keyboard_zoom(pointer, key_zoom_in);
@@ -2759,6 +2781,16 @@ impl eframe::App for Studio {
                 }
                 if key_q {
                     self.snap = !self.snap;
+                }
+                // R reverses the selected audio clips (R is a note while the
+                // instrument rack's typing keyboard is live, see `L` below).
+                let typing_rack = self.show_devices
+                    && matches!(self.device_tab, DeviceTab::Instrument | DeviceTab::Native);
+                if key_r && !typing_rack {
+                    let clips = self.selected_audio_clips();
+                    if !clips.is_empty() {
+                        self.toggle_reverse(&clips);
+                    }
                 }
                 // L is a note while the instrument rack's typing keyboard is live.
                 let typing_keyboard = self.show_devices
@@ -2993,6 +3025,7 @@ impl eframe::App for Studio {
         self.draw_rename_window(ctx);
         self.draw_delete_window(ctx);
         self.draw_clip_delete_window(ctx);
+        self.draw_slice_dialog(ctx);
         egui::CentralPanel::default().show(ctx, |ui| {
             help_region(
                 ui,
@@ -3153,6 +3186,7 @@ include!("ember_grid.rs");
 include!("theme.rs");
 include!("studio_track_management.rs");
 include!("studio_clip_management.rs");
+include!("studio_clip_tools.rs");
 include!("studio_history.rs");
 include!("studio_live_edit.rs");
 include!("studio_live_params.rs");

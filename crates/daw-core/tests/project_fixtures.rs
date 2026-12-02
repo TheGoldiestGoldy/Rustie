@@ -187,6 +187,9 @@ fn full_project() -> Project {
             gain: 0.9,
             fade_in_ms: 10,
             fade_out_ms: 25,
+            reversed: false,
+            pitch_semitones: 0.0,
+            fine_cents: 0.0,
         }),
         scale_override: None,
         groove: None,
@@ -414,4 +417,44 @@ fn regenerate_current_fixture() {
         keys + "\n",
     )
     .unwrap();
+}
+
+/// Launch 09: reverse, repitch and pad regions are additive. A project that
+/// uses them round-trips at the current schema version, and one that does
+/// not writes none of the new keys (so existing fixtures stay byte-stable).
+#[test]
+fn clip_tool_fields_are_additive_and_round_trip_without_a_schema_bump() {
+    let plain = String::from_utf8(project_to_json(&full_project(), false).unwrap()).unwrap();
+    for key in ["reversed", "pitch_semitones", "fine_cents", "\"region\""] {
+        assert!(!plain.contains(key), "{key} must be omitted at its default");
+    }
+    let mut project = full_project();
+    let audio = project
+        .tracks
+        .iter_mut()
+        .flat_map(|track| track.clips.iter_mut())
+        .find_map(|clip| match &mut clip.kind {
+            ClipKind::Audio(audio) => Some(audio),
+            ClipKind::Midi(_) => None,
+        })
+        .expect("the fixture has an audio clip");
+    audio.reversed = true;
+    audio.pitch_semitones = -5.0;
+    audio.fine_cents = 20.0;
+    let pad = &mut project
+        .tracks
+        .iter_mut()
+        .find_map(|track| track.instrument.as_mut()?.drum_rack.as_mut())
+        .expect("the fixture has a drum rack")
+        .pads[3];
+    pad.region = Some(daw_core::PadRegion {
+        start_frame: 4800,
+        end_frame: 9600,
+        rate: 48_000,
+    });
+    let saved = project_to_json(&project, true).unwrap();
+    let loaded = load_project_bytes(&saved).unwrap();
+    assert_eq!(loaded.file_version, CURRENT_SCHEMA_VERSION);
+    assert!(loaded.read_only.is_none());
+    assert_eq!(loaded.project, project);
 }

@@ -79,6 +79,7 @@ impl Studio {
         let mut select_plugin = None;
         let mut add_native: Option<&'static str> = None;
         let mut open_in_sampler: Option<PathBuf> = None;
+        let mut slice_sample: Option<PathBuf> = None;
         let mut import_midi: Option<PathBuf> = None;
         let query = self.search.trim().to_lowercase();
 
@@ -308,6 +309,13 @@ impl Studio {
                                         open_in_sampler = Some(path.clone());
                                         ui.close();
                                     }
+                                    if ui.button("Slice to Drum Rack…")
+                                        .on_hover_text("Cut this sample into pads on a new DRUM RACK track, with a MIDI clip that plays it back.")
+                                        .clicked()
+                                    {
+                                        slice_sample = Some(path.clone());
+                                        ui.close();
+                                    }
                                     if ui.button("Import to an audio track")
                                         .on_hover_text("Place this file on an audio track.")
                                         .clicked()
@@ -384,6 +392,9 @@ impl Studio {
             self.load_native_device(target, bank);
         }
         if let Some(path) = open_in_sampler { self.open_in_sampler(path); }
+        if let Some(path) = slice_sample {
+            self.slice_dialog = Some(SliceDialog::new(SliceTarget::Sample(path)));
+        }
         if let Some(path) = import_midi { self.import_midi_file(&path, None); }
         if let Some(path) = select_plugin {
             self.request_plugin_insert(path);

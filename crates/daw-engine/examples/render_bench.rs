@@ -114,6 +114,7 @@ fn track_lanes(builder: &mut GraphBuilder, tracks: u32, clips_per_track: u64, ef
                 gain: 1.0,
                 fade_in_frames: 64,
                 fade_out_frames: 64,
+                play: daw_engine::ClipPlayback::NORMAL,
             })
             .collect();
         let mut node = NodeSpec::audio(id, Source::clip_lane(clips));
