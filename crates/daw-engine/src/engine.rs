@@ -109,6 +109,22 @@ pub enum EngineCommand {
         target_pan: f32,
         duration_frames: u32,
     },
+    /// Set a plug-in parameter (normalized) of the live insert `insert` on
+    /// `node`, at this frame.
+    SetPluginParam {
+        node: u32,
+        insert: u64,
+        param: u32,
+        value: f32,
+    },
+    /// Ramp a plug-in parameter linearly to `target` over duration_frames.
+    RampPluginParam {
+        node: u32,
+        insert: u64,
+        param: u32,
+        target: f32,
+        duration_frames: u32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -951,6 +967,21 @@ impl RenderEngine {
             } => {
                 self.begin_ramp(node, RampParam::Pan, target_pan, duration_frames);
             }
+            EngineCommand::SetPluginParam {
+                node,
+                insert,
+                param,
+                value,
+            } => self.graph.plugin_param(node, insert, param, value, 0),
+            EngineCommand::RampPluginParam {
+                node,
+                insert,
+                param,
+                target,
+                duration_frames,
+            } => self
+                .graph
+                .plugin_param(node, insert, param, target, duration_frames),
             EngineCommand::SetArrangementLoop {
                 start,
                 end,

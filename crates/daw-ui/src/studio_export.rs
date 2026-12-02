@@ -626,6 +626,7 @@ mod export_tests {
 
     fn test_insert(name: &str) -> daw_core::ClapLiveInsert {
         daw_core::ClapLiveInsert {
+            uid: 0,
             bundle: PathBuf::from(name),
             class_id: name.into(),
             enabled: true,
@@ -744,6 +745,7 @@ mod export_tests {
         studio.import_audio(source);
         let track = studio.selected_track.unwrap();
         studio.project.track_mut(track).unwrap().live_inserts = vec![daw_core::ClapLiveInsert {
+            uid: 0,
             bundle: PathBuf::from("/usr/lib/clap/lsp-plugins.clap"),
             class_id: "in.lsp-plug.limiter_stereo".into(),
             enabled: true,
@@ -813,6 +815,7 @@ mod export_tests {
         studio.import_audio(source);
         let track = studio.selected_track.unwrap();
         studio.project.track_mut(track).unwrap().live_inserts = vec![daw_core::ClapLiveInsert {
+            uid: 0,
             bundle: PathBuf::from("/usr/lib/clap/lsp-plugins.clap"),
             class_id: "in.lsp-plug.limiter_stereo".into(),
             enabled: true,
@@ -894,6 +897,7 @@ mod export_tests {
         studio.project.tracks.clear();
         let mut track = Track::new(1, "Surge", TrackKind::Midi);
         track.live_inserts.push(daw_core::ClapLiveInsert {
+            uid: 0,
             bundle,
             class_id,
             enabled: true,

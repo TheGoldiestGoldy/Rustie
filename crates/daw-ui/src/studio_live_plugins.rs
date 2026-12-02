@@ -240,6 +240,8 @@ fn prepare_live_plugin(
     };
 
     let (mut effect, mut worker) = live_plugin_pair();
+    // Automation finds this bridge in its node's rack by the insert's uid.
+    effect.set_key(insert.uid);
     if offline {
         effect.enable_offline_wait();
     }
@@ -580,6 +582,7 @@ mod live_clap_tests {
     #[test]
     fn rejects_missing_clap_without_starting_child() {
         let config = ClapLiveInsert {
+            uid: 0,
             bundle: PathBuf::from("/no/such/rustie-live-plugin.clap"),
             class_id: "example".into(),
             enabled: true,
@@ -593,6 +596,7 @@ mod live_clap_tests {
     fn native_state_rejects_another_plugins_identity_before_worker_spawn() {
         use daw_core::plugin_state::{FORMAT_CLAP, FORMAT_VST3, PluginStateBlob};
         let mut insert = ClapLiveInsert {
+            uid: 0,
             bundle: PathBuf::from("/not/a/real/plugin.clap"),
             class_id: "our.class".to_owned(),
             enabled: true,
@@ -631,6 +635,7 @@ mod live_clap_tests {
     fn real_lsp_clap_limiter_processes_non_realtime_without_fallback() {
         run_real_offline_plugin(
             ClapLiveInsert {
+                uid: 0,
                 bundle: PathBuf::from("/usr/lib/clap/lsp-plugins.clap"),
                 class_id: "in.lsp-plug.limiter_stereo".into(),
                 enabled: true,
@@ -651,6 +656,7 @@ mod live_clap_tests {
             .unwrap_or_else(|_| "org.surge-synth-team.surge-xt".into());
         run_real_offline_plugin(
             ClapLiveInsert {
+                uid: 0,
                 bundle,
                 class_id,
                 enabled: true,
@@ -671,6 +677,7 @@ mod live_clap_tests {
             .unwrap_or_else(|_| "ABCDEF019182FAEB566D624153675854".into());
         run_real_offline_plugin(
             ClapLiveInsert {
+                uid: 0,
                 bundle,
                 class_id,
                 enabled: true,
@@ -686,6 +693,7 @@ mod live_clap_tests {
 /// CLAP/VST3 worker + bounded graph bridge. This does NOT produce speaker sound.
 pub(crate) fn probe_live_clap(path: &Path, class_id: &str, rate: u32) -> Result<(), String> {
     let binding = ClapLiveInsert {
+        uid: 0,
         bundle: path.to_path_buf(),
         class_id: class_id.into(),
         enabled: true,
@@ -735,6 +743,7 @@ pub(crate) fn probe_live_clap(path: &Path, class_id: &str, rate: u32) -> Result<
 /// Headless: verifies output from the MIDI graph without touching any sound device.
 pub(crate) fn probe_live_clap_instrument(path: &Path, class_id: &str, rate: u32) -> Result<(), String> {
     let binding = ClapLiveInsert {
+        uid: 0,
         bundle: path.to_path_buf(),
         class_id: class_id.into(),
         enabled: true,

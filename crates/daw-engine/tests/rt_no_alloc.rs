@@ -1717,6 +1717,59 @@ fn arrangement_sequencer_dispatch_chase_wrap_and_replacement_do_not_allocate() {
 }
 
 #[test]
+fn plugin_parameter_automation_lane_plays_chases_and_wraps_without_allocating() {
+    use daw_engine::live_plugin::live_plugin_pair;
+    use daw_engine::{ArrangementSchedule, ArrangementSequencer, AutomationCurve, AutomationParam};
+    let (mut bridge, _worker) = live_plugin_pair();
+    bridge.set_key(77);
+    let mut node = NodeSpec::audio(2, Source::Silence);
+    node.effects.add_live(bridge);
+    let mut builder = GraphBuilder::new(48_000);
+    builder.add_node(node).add_node(NodeSpec::master(9));
+    builder.route(2, 9, 1.0);
+    let mut graph = builder.build().unwrap();
+    // Several lanes on one insert: steps, long ramps, more than fit at once.
+    let curves = (0..12_u32)
+        .map(|param| AutomationCurve {
+            node: 2,
+            param: AutomationParam::Plugin { insert: 77, param },
+            points: vec![
+                (0, 0.0),
+                (4_000 + u64::from(param), 0.0),
+                (4_001 + u64::from(param), 1.0),
+                (90_000, 0.3),
+            ],
+        })
+        .collect();
+    graph.set_sequencer(ArrangementSequencer::new(&ArrangementSchedule::new(
+        Vec::new(),
+        curves,
+    )));
+    let (mut controller, mut engine) = create_engine(graph);
+    controller
+        .immediate(EngineCommand::SetArrangementLoop {
+            start: 20_000,
+            end: 30_000,
+            enabled: true,
+        })
+        .unwrap();
+    controller.seek_arrangement(0, 1).unwrap();
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut output = [0.0_f32; 512];
+    assert_no_alloc(|| {
+        for _ in 0..200 {
+            engine.process_interleaved(&mut output, 2);
+        }
+    });
+    controller.seek_arrangement(25_000, 2).unwrap();
+    assert_no_alloc(|| {
+        for _ in 0..100 {
+            engine.process_interleaved(&mut output, 2);
+        }
+    });
+}
+
+#[test]
 fn loop_wrap_crossfade_on_clip_lanes_does_not_allocate() {
     let wave: std::sync::Arc<[StereoFrame]> = (0..8_000)
         .map(|i| StereoFrame {
