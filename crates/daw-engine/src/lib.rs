@@ -22,6 +22,7 @@ pub mod offline;
 pub mod parallel;
 pub mod params;
 pub mod plugin_params;
+pub mod preview_render;
 pub mod realtime;
 pub mod sampler;
 pub mod sequencer;

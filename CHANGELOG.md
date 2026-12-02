@@ -1,5 +1,15 @@
 # Changelog
 
+## 2 December 2026: Factory sound previews and Library player (launch 22a)
+
+- **Hear a factory sound before loading it.** Every factory instrument, drum kit, one-shot, loop and built-in PNO-1/EPN-1/SYN-1/FM-1 preset can have a short Ogg Vorbis demo. Single-clicking a Factory row starts it immediately; dragging still inserts the sound.
+- **A real player under the factory credits panel.** PLAY/STOP, LOOP, a thin progress bar, the item name and the shared preview volume. Escape stops the preview when no text field has focus. Clicking another sound stops the previous voice.
+- **Real renders, not mock audio.** Musical previews use the normal offline engine path and the actual native instrument, SFZ multisample or drum-rack engine. Lead/FX get an original melody, keys/harmony the Am–F–C–G chords, bass the matching bass line and kits the same beat. One-shots and loops use their own audio. The four two-bar phrases are original Rusty data in `tools/content/demo-phrases/`.
+- **Bounded and reproducible.** Previews are stereo 48 kHz Ogg Vorbis at about 96 kbps, normalized to roughly −6 dBFS, with a manifest fingerprint over content/preset/phrase/renderer/codec inputs. The 9-item fixture batch is 503 KB; rerendering produced byte-identical files. One-shots are capped at 12 s; loops at two bars.
+- **No project mutation.** The preview voice has its own output stream and never enters the project graph, undo history, master settings or export. A missing preview is reported explicitly instead of showing fake playback.
+- **Generation CLI:** `cargo run -p daw-engine --bin render-previews -- --set fixtures`, then `--set native`, or `--set factory --pack <id>`. Full-catalog runs require `--pack`/`--limit` or an explicit `--yes`. See `tools/content/PREVIEWS.md`.
+- **New dependency:** `vorbis-enc` 0.1.1 (BSD-3-Clause, pure Rust, aoTuV port); notices regenerated. No project schema or `.slate.json` change.
+
 ## 2 December 2026: Licensing and compliance guard (launch 29, first pass)
 
 - CI now runs `cargo deny check` against an explicit GPL-compatible licence allowlist, RustSec advisories, duplicate-version warnings and source restrictions.

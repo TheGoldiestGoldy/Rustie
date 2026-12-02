@@ -73,7 +73,7 @@ impl Studio {
         let mut import: Option<PathBuf> = None;
         let mut add_folder = false;
         let mut add_instrument: Option<InstrumentPreset> = None;
-        let mut add_builtin: Option<(daw_engine::NativeKind, usize)> = None;
+        let mut preview_builtin: Option<(daw_engine::NativeKind, usize)> = None;
         let mut rescan_soundfonts = false;
         let mut add_fx = None;
         let mut refresh = false;
@@ -190,6 +190,17 @@ impl Studio {
                 let section = self.browser_section;
                 if section == BrowserSection::Factory {
                     self.factory_browser(ui, &query);
+                    if self.factory.previewer.track().is_some() {
+                        let rect = ui.max_rect();
+                        let width = (rect.width() - 8.0).max(120.0);
+                        egui::Area::new(egui::Id::new("factory_preview_overlay"))
+                            .order(egui::Order::Foreground)
+                            .fixed_pos(Pos2::new(rect.left() + 4.0, rect.bottom() - 48.0))
+                            .show(ui.ctx(), |ui| {
+                                ui.set_width(width);
+                                self.factory_preview_player(ui);
+                            });
+                    }
                     return;
                 }
                 let show_instruments = matches!(section,
@@ -211,7 +222,7 @@ impl Studio {
                         if show_instruments {
                             // Rusty built-in instruments: always available, no files needed.
                             eg_group_row(ui, "built-in instruments", Some(daw_engine::NativeKind::ALL.len()));
-                            self.native_instrument_browser(ui, &query, &mut add_builtin);
+                            self.native_instrument_browser(ui, &query, &mut preview_builtin);
                             ui.add_space(10.0);
                             eg_group_row(ui, "instruments", None);
                             // Native devices first: they need no SoundFont.
@@ -364,6 +375,17 @@ impl Studio {
                             });
                         }
                     });
+            if self.factory.previewer.track().is_some() {
+                let rect = ui.max_rect();
+                let width = (rect.width() - 8.0).max(120.0);
+                egui::Area::new(egui::Id::new("factory_preview_overlay"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(Pos2::new(rect.left() + 4.0, rect.bottom() - 48.0))
+                    .show(ui.ctx(), |ui| {
+                        ui.set_width(width);
+                        self.factory_preview_player(ui);
+                    });
+            }
             });
 
         if add_folder
@@ -380,8 +402,8 @@ impl Studio {
         }
         if refresh { self.refresh_library(); }
         if rescan_soundfonts { self.rescan_soundfonts(); }
-        if let Some((kind, preset)) = add_builtin {
-            self.assign_native_device(kind, preset);
+        if let Some((kind, preset)) = preview_builtin {
+            self.start_native_preview(kind, preset);
         }
         if let Some(preset) = add_instrument {
             self.assign_preset_to_selected_or_new(preset);

@@ -356,7 +356,8 @@
         "instruments": [
           {
             "sfz_glob": "**/*.sfz",
-            "family": "Piano"
+            "family": "Piano",
+            "preview_role": "keys"
           }
         ]
       }
@@ -398,7 +399,8 @@
         "instruments": [
           {
             "sfz_glob": "**/*.sfz",
-            "family": "Guitar"
+            "family": "Guitar",
+            "preview_role": "lead"
           }
         ]
       }
@@ -440,7 +442,8 @@
         "instruments": [
           {
             "sfz_glob": "**/*.sfz",
-            "family": "Guitar"
+            "family": "Guitar",
+            "preview_role": "lead"
           }
         ]
       }
@@ -526,7 +529,8 @@
         "instruments": [
           {
             "sfz_glob": "**/*.sfz",
-            "family": "Piano"
+            "family": "Piano",
+            "preview_role": "keys"
           }
         ]
       }
@@ -566,7 +570,8 @@
         "instruments": [
           {
             "sfz_glob": "**/*.sfz",
-            "family": "Drums"
+            "family": "Drums",
+            "preview_role": "kit"
           }
         ]
       }
@@ -636,23 +641,28 @@
         "instruments": [
           {
             "sfz_glob": "Aerophones/**.sfz",
-            "family": "Winds"
+            "family": "Winds",
+            "preview_role": "lead"
           },
           {
             "sfz_glob": "Chordophones/**.sfz",
-            "family": "Strings"
+            "family": "Strings",
+            "preview_role": "keys"
           },
           {
             "sfz_glob": "Electrophones/**.sfz",
-            "family": "Electronic"
+            "family": "Electronic",
+            "preview_role": "lead"
           },
           {
             "sfz_glob": "Idiophones/**.sfz",
-            "family": "Mallets & Percussion"
+            "family": "Mallets & Percussion",
+            "preview_role": "kit"
           },
           {
             "sfz_glob": "Membranophones/**.sfz",
-            "family": "Drums"
+            "family": "Drums",
+            "preview_role": "kit"
           }
         ]
       }
@@ -736,7 +746,8 @@
         "instruments": [
           {
             "sfz_glob": "*.sfz",
-            "family": "Orchestral"
+            "family": "Orchestral",
+            "preview_role": "lead"
           }
         ]
       }
@@ -794,7 +805,8 @@
         "instruments": [
           {
             "sfz_glob": "*.sfz",
-            "family": "Bass"
+            "family": "Bass",
+            "preview_role": "bass"
           }
         ]
       }
@@ -850,7 +862,8 @@
         "instruments": [
           {
             "sfz_glob": "*.sfz",
-            "family": "Bass"
+            "family": "Bass",
+            "preview_role": "bass"
           }
         ]
       }
@@ -905,7 +918,8 @@
         "instruments": [
           {
             "sfz_glob": "*.sfz",
-            "family": "Bass"
+            "family": "Bass",
+            "preview_role": "bass"
           }
         ]
       }
@@ -957,7 +971,8 @@
         "instruments": [
           {
             "sfz_glob": "*.sfz",
-            "family": "Guitar"
+            "family": "Guitar",
+            "preview_role": "lead"
           }
         ]
       }

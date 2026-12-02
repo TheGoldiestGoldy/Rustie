@@ -2406,6 +2406,7 @@ impl Studio {
     ) {
         self.error = None;
         self.stop_playback();
+        self.factory.previewer.clear();
         self.history = ProjectHistory::new(&project);
         self.autosaved_revision = self.history.revision();
         self.read_only = None;

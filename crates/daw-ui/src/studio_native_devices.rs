@@ -126,8 +126,8 @@ impl Studio {
         self.dirty = true;
     }
 
-    /// Library rows for the native devices. Clicking a row (or one of its
-    /// presets) loads it; dragging carries it onto a track.
+    /// Library rows for the native devices. Clicking a row or preset auditions
+    /// its generated preview; dragging carries the device onto a track.
     fn native_instrument_browser(
         &self,
         ui: &mut egui::Ui,
@@ -158,12 +158,12 @@ impl Studio {
                 ui,
                 EgGlyph::Square,
                 &format!("{}  {}", device.name, kind.role().to_lowercase()),
-                "+ ADD",
+                "DRAG",
                 false,
                 idle,
             )
             .on_hover_text(format!(
-                "{} · {} presets · Click to load on the selected MIDI track, or drag onto a track",
+                "{} · {} presets · Click to hear a preview, or drag onto a MIDI track to load it",
                 device.summary,
                 kind.presets().len()
             ))
@@ -191,7 +191,7 @@ impl Studio {
                                 .frame(false)
                                 .sense(Sense::click_and_drag()),
                         )
-                        .on_hover_text(format!("Load {} {name}", device.name));
+                        .on_hover_text(format!("Preview {} {name}; drag onto a MIDI track to load it", device.name));
                     button.dnd_set_drag_payload(LibraryItem::Device(kind, index));
                     if button.clicked() {
                         *add = Some((kind, index));

@@ -492,7 +492,8 @@ def build_group_kits(kit: dict, pool: list[str], group: int | None) -> list[dict
         n = v + 1 if group is None else group + 1
         name = kit["name"] if (kit.get("variants", 1) == 1 and group is None) else f"{kit['name']} {n}"
         kits.append({"name": name, "pads": sorted(pads.values(), key=lambda p: p["note"]),
-                     "mapping": "inferred from file and folder names by rusty_content.py"})
+                     "mapping": "inferred from file and folder names by rusty_content.py",
+                     "preview_role": kit.get("preview_role", "")})
     return kits
 
 
@@ -591,6 +592,7 @@ def build_pack(src: dict, tree: Path, content: Path, dedup: dict) -> dict:
             "duration_s": info.get("duration_s"),
             "modified": False,
             "verification": "licence-verified,header-read",
+            "preview_role": rule.get("preview_role", ""),
         }
         for key in ("loop_start", "loop_end", "root_note_file"):
             if key in info:
@@ -618,7 +620,9 @@ def build_pack(src: dict, tree: Path, content: Path, dedup: dict) -> dict:
                     skipped.append({"sfz": rel, "reason": f"upstream does not ship its samples ({missing})"})
                     log(f"{src['id']}: skipping {rel}: samples missing upstream ({missing})")
                     continue
-                instruments.append({"name": sfz.stem.replace("_", " "), "sfz": rel, "family": rule.get("family", "")})
+                instruments.append({"name": sfz.stem.replace("_", " "), "sfz": rel,
+                                    "family": rule.get("family", ""),
+                                    "preview_role": rule.get("preview_role", "")})
     kits = build_kits(spec, audio_rel)
     sharealike = "SA" in src["license"]
     licence_text = next((p for p in sorted(staging.rglob("LICENSE*"), key=lambda p: len(p.parts)) if p.is_file()), None)
