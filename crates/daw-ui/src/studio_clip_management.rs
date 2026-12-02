@@ -6,6 +6,10 @@ enum ClipAction {
     Duplicate { track: u64, clip: u64 },
     SplitAtPlayhead { track: u64, clip: u64 },
     Delete { track: u64, clip: u64 },
+    /// Reverse (toggle) an audio clip.
+    ToggleReverse { track: u64, clip: u64 },
+    /// Open the Slice to Drum Rack window for an audio clip.
+    SliceToDrumRack { track: u64, clip: u64 },
     Copy { track: u64, clip: u64 },
     /// Time-stretch a MIDI clip by `factor_num / factor_den`.
     Stretch { track: u64, clip: u64, factor_num: u32, factor_den: u32 },
@@ -26,13 +30,15 @@ struct ClipMenuTarget {
     parent: Option<u64>,
     can_split: bool,
     can_paste_channel: bool,
+    /// `Some(reversed)` for an audio clip, `None` for MIDI.
+    audio_reversed: Option<bool>,
 }
 
 fn clip_context_menu(ui: &mut egui::Ui, target: ClipMenuTarget,
     groups: &[(u64,String)], track_action: &mut Option<TrackAction>,
     clip_action: &mut Option<ClipAction>,
 ) {
-    let ClipMenuTarget { track, clip, kind, parent, can_split, can_paste_channel } = target;
+    let ClipMenuTarget { track, clip, kind, parent, can_split, can_paste_channel, audio_reversed } = target;
     track_context_menu(ui, track, kind, parent, groups, can_paste_channel, track_action);
     ui.separator();
     ui.label(egui::RichText::new("CLIP ACTIONS").size(10.0).color(STUDIO_DIM));
@@ -45,6 +51,20 @@ fn clip_context_menu(ui: &mut egui::Ui, target: ClipMenuTarget,
         "Place a copy right after this clip.").clicked() {
         *clip_action = Some(ClipAction::Duplicate { track, clip });
         ui.close();
+    }
+    if let Some(reversed) = audio_reversed {
+        if ui.add(egui::Button::new(if reversed { "Reverse  ✓" } else { "Reverse" })
+            .shortcut_text("R")).help("REVERSE",
+            "Play this clip backwards. The audio file is not changed. Click again to undo.").clicked() {
+            *clip_action = Some(ClipAction::ToggleReverse { track, clip });
+            ui.close();
+        }
+        if ui.button("Slice to Drum Rack…").help("SLICE TO DRUM RACK",
+            "Cut this clip into pads on a new DRUM RACK track with a MIDI clip that plays it back.")
+            .clicked() {
+            *clip_action = Some(ClipAction::SliceToDrumRack { track, clip });
+            ui.close();
+        }
     }
     if kind == TrackKind::Midi {
         ui.menu_button("Stretch ▸", |ui| {
@@ -139,6 +159,9 @@ fn clamped_right_duration(
 struct SplitPlan {
     left_ticks: i64,
     source_advance_frames: u64,
+    /// Timeline frames of the right-hand part (reversed clips split their
+    /// source from the far end).
+    right_frames: u64,
 }
 
 fn plan_split(
@@ -159,6 +182,7 @@ fn plan_split(
     Some(SplitPlan {
         left_ticks: split_tick - begin,
         source_advance_frames: frame_at_tick(split_tick).saturating_sub(start_frame),
+        right_frames: frame_at_tick(end).saturating_sub(frame_at_tick(split_tick)),
     })
 }
 
@@ -358,9 +382,19 @@ fn split_clip_in_project(
     right.start = MusicalTime::from_ticks(begin + plan.left_ticks);
     right.duration = MusicalTime::from_ticks(end - (begin + plan.left_ticks));
     match (&mut track.clips[index].kind, &mut right.kind) {
-        (ClipKind::Audio(_), ClipKind::Audio(audio)) => {
-            audio.source_offset_frames = audio.source_offset_frames
-                .saturating_add(plan.source_advance_frames);
+        (ClipKind::Audio(left), ClipKind::Audio(audio)) => {
+            let rate = audio.playback_rate();
+            let scaled = |frames: u64| if rate == 1.0 { frames }
+                else { (frames as f64 * rate).round() as u64 };
+            if audio.reversed {
+                // Reversed playback starts at the source end, so the first
+                // (left) part owns the end of the region.
+                left.source_offset_frames = left.source_offset_frames
+                    .saturating_add(scaled(plan.right_frames));
+            } else {
+                audio.source_offset_frames = audio.source_offset_frames
+                    .saturating_add(scaled(plan.source_advance_frames));
+            }
         }
         (ClipKind::Midi(left), ClipKind::Midi(second)) => {
             let (a, b) = split_midi_notes(&left.notes, plan.left_ticks);
@@ -421,6 +455,18 @@ impl Studio {
             let duration = clip.duration.ticks().max(1);
             match edge {
                 ClipTrimEdge::Right => {
+                    // Reversed or repitched audio trims in source frames.
+                    if let ClipKind::Audio(audio) = &mut clip.kind
+                        && !audio.is_plain_playback()
+                    {
+                        let len = self.media.get(&audio.source)
+                            .map_or(i64::MAX as u64, |cache| cache.samples.len() as u64);
+                        let requested = duration.saturating_add(tick_delta).max(1) - duration;
+                        let Some(plan) = plan_audio_trim(audio, len, edge, requested,
+                            start, duration, &frame_at_tick) else { return };
+                        audio.source_offset_frames = plan.offset;
+                        clip.duration = MusicalTime::from_ticks(duration + plan.applied);
+                    } else {
                     let max_ticks = match &clip.kind {
                         ClipKind::Audio(a) => self.media.get(&a.source).map_or(i64::MAX, |cache| {
                             let available = (cache.samples.len() as u64)
@@ -449,11 +495,20 @@ impl Studio {
                     // past the new end stay stored (hidden, silent) so that
                     // dragging the edge out again brings them back.
                     clip.duration = MusicalTime::from_ticks(new_duration);
+                    }
                 }
                 ClipTrimEdge::Left => {
                     let mut applied = clamped_left_trim(tick_delta, start, duration);
                     if applied == 0 { return; }
                     match &mut clip.kind {
+                        ClipKind::Audio(audio) if !audio.is_plain_playback() => {
+                            let len = self.media.get(&audio.source)
+                                .map_or(i64::MAX as u64, |cache| cache.samples.len() as u64);
+                            let Some(plan) = plan_audio_trim(audio, len, edge, applied,
+                                start, duration, &frame_at_tick) else { return };
+                            applied = plan.applied;
+                            audio.source_offset_frames = plan.offset;
+                        }
                         ClipKind::Audio(audio) => {
                             let old_frame = frame_at_tick(start);
                             if applied > 0 {
@@ -835,6 +890,15 @@ impl Studio {
                 }
             }
             ClipAction::Delete { track, clip } => self.clip_delete = Some((track, clip)),
+            ClipAction::ToggleReverse { track, clip } => {
+                // Right-clicking a clip inside a multi-selection reverses them all.
+                let mut targets = self.selected_audio_clips();
+                if !targets.contains(&(track, clip)) { targets = vec![(track, clip)]; }
+                self.toggle_reverse(&targets);
+            }
+            ClipAction::SliceToDrumRack { track, clip } => {
+                self.slice_dialog = Some(SliceDialog::new(SliceTarget::Clip { track, clip }));
+            }
             ClipAction::Duplicate { track, clip } => {
                 if let Some(source) = self.project.track_mut(track)
                     .and_then(|item| item.playback_clips(self.view == View::Session)
@@ -1332,7 +1396,7 @@ mod clip_edit_tests {
             kind: ClipKind::Midi(midi), scale_override: None, groove: None,
         });
         project.tracks.push(track);
-        let plan = SplitPlan { left_ticks: 2 * PPQ, source_advance_frames: 0 };
+        let plan = SplitPlan { left_ticks: 2 * PPQ, source_advance_frames: 0, right_frames: 0 };
         assert!(split_clip_in_project(&mut project, 1, 2, 3, 8 * PPQ, 12 * PPQ, plan));
         let clips = &project.tracks[0].clips;
         let ClipKind::Midi(left) = &clips[0].kind else { panic!("left MIDI") };

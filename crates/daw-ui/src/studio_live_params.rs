@@ -51,19 +51,23 @@ fn midi_source_state_key(
         None => "sine".hash(&mut hasher),
         Some(instrument) if instrument.native_device().is_some() => {
             instrument.bank.hash(&mut hasher);
-            let mut sample = |reference: Option<&SampleRef>| {
+            let mut sample = |reference: Option<&SampleRef>,
+                              region: Option<daw_core::PadRegion>| {
                 let frames = reference.and_then(|r| samples.frames(r, !enable_live));
                 frames
                     .map_or(0, |frames| frames.as_ptr() as usize)
                     .hash(&mut hasher);
+                // A sliced pad plays a span of a shared buffer: moving the
+                // span must replace the running node.
+                region.hash(&mut hasher);
             };
             if let Some(rack) = &instrument.drum_rack {
                 for pad in &rack.pads {
-                    sample(pad.sample.as_ref());
+                    sample(pad.sample.as_ref(), pad.region);
                 }
             }
             if let Some(sampler) = &instrument.sampler {
-                sample(sampler.sample.as_ref());
+                sample(sampler.sample.as_ref(), None);
             }
         }
         Some(_) => return daw_engine::graph::STATE_KEY_NEVER,

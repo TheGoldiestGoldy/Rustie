@@ -136,16 +136,35 @@ fn detect_onsets(frames: &[StereoFrame], rate: u32, sensitivity: f32) -> Vec<u64
         .collect()
 }
 
-/// The first loud sample of the window that saw the jump, backed up a little.
+/// Where the attack that peaked in the window at `window_start` really began:
+/// walk back from the loudest sample until the local envelope drops under a
+/// few percent of that peak, then back up a little more so the first samples
+/// are not cut. The detector's window ends after the attack has filled it, so
+/// the true onset can sit before the window start.
 fn refine_attack(frames: &[StereoFrame], window_start: usize, window: usize) -> u64 {
+    const BLOCK: usize = 16;
     let end = (window_start + window).min(frames.len());
-    let block = &frames[window_start..end];
-    let peak = block.iter().map(|f| mono(*f).abs()).fold(0.0_f32, f32::max);
-    let first = block
-        .iter()
-        .position(|f| mono(*f).abs() >= peak * 0.25)
-        .unwrap_or(0);
-    ((window_start + first) as u64).saturating_sub(PRE_ROLL_FRAMES)
+    let (peak_at, peak) = (window_start..end)
+        .map(|i| (i, mono(frames[i]).abs()))
+        .fold((window_start, 0.0_f32), |best, item| {
+            if item.1 > best.1 { item } else { best }
+        });
+    let threshold = peak * 0.04;
+    let floor = peak_at.saturating_sub(3 * window);
+    let mut onset = peak_at;
+    while onset > floor {
+        let from = onset.saturating_sub(BLOCK);
+        let envelope = frames[from..onset]
+            .iter()
+            .map(|f| mono(*f).abs())
+            .fold(0.0_f32, f32::max);
+        if envelope < threshold {
+            break;
+        }
+        onset = from;
+    }
+    // `onset` now sits at most one block after the true start.
+    (onset as u64).saturating_sub(PRE_ROLL_FRAMES)
 }
 
 #[cfg(test)]

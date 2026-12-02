@@ -90,6 +90,33 @@ impl Studio {
                 self.restart_for_edit();
             }
         });
+        ui.horizontal_wrapped(|ui| {
+            let mut reversed = audio.reversed;
+            if ui.checkbox(&mut reversed, "Reverse").help("REVERSE",
+                "Play the clip backwards. The audio file is not changed. Shortcut: R.").changed() {
+                self.toggle_reverse(&[(track_id, clip.id)]);
+            }
+            ui.separator();
+            let mut semitones = audio.pitch_semitones.round() as i32;
+            let mut cents = audio.fine_cents.round() as i32;
+            ui.label("Pitch").help("PITCH",
+                "Raise or lower the clip in semitones. Like a tape speed change: higher is faster and shorter. Ctrl+Up / Ctrl+Down on a selected clip.");
+            let pitch_changed = ui.add(egui::DragValue::new(&mut semitones)
+                .range(-24..=24).speed(0.1).suffix(" st"))
+                .help("PITCH", "Semitones, -24 to +24. The clip's length changes with its speed.").changed();
+            ui.label("Fine").help("FINE", "Fine tune in cents (100 cents is one semitone).");
+            let fine_changed = ui.add(egui::DragValue::new(&mut cents)
+                .range(-50..=50).speed(0.2).suffix(" ct"))
+                .help("FINE", "Cents, -50 to +50.").changed();
+            if pitch_changed || fine_changed {
+                self.set_audio_pitch(track_id, clip.id, semitones as f32, cents as f32);
+            }
+            if audio.pitch_semitones != 0.0 || audio.fine_cents != 0.0 {
+                ui.label(egui::RichText::new(format!("speed ×{:.3}", audio.playback_rate()))
+                    .size(10.0).color(STUDIO_DIM))
+                    .help("SPEED", "Source frames played per output frame.");
+            }
+        });
         ui.separator();
         let key_zoom = self.take_key_zoom(ZoomTarget::Detail);
         let pending_scroll = self.pending_audio_scroll.take();
@@ -139,10 +166,20 @@ impl Studio {
                 let clip_frames = (clip.duration.ticks() as f64 / PPQ as f64
                     * 60.0 / bpm * self.sample_rate as f64).round().max(1.0) as u64;
                 let start_frame = audio.source_offset_frames.min(prepared.samples.len() as u64);
-                let shown_frames = clip_frames.min(prepared.samples.len() as u64 - start_frame);
+                let rate = audio.playback_rate();
+                // Source frames the clip shows: its timeline length times the
+                // repitch rate, cut at the end of the file.
+                let region = (((clip_frames as f64 * rate).round() as u64)
+                    .min(prepared.samples.len() as u64 - start_frame)).max(1);
+                let shown_frames = if rate == 1.0 { clip_frames.min(region) }
+                    else { ((region as f64 / rate).round() as u64).max(1) };
                 for x in first_col..last_col {
-                    let source_frame = start_frame.saturating_add(
-                        shown_frames.saturating_mul(x as u64) / count as u64);
+                    let along = region.saturating_mul(x as u64) / count as u64;
+                    let source_frame = if audio.reversed {
+                        start_frame.saturating_add(region.saturating_sub(1).saturating_sub(along))
+                    } else {
+                        start_frame.saturating_add(along)
+                    };
                     let index = ((source_frame as u128 * peaks.len() as u128)
                         / prepared.samples.len().max(1) as u128) as usize;
                     let peak = peaks[index.min(peaks.len()-1)].clamp(0.0, 1.0);

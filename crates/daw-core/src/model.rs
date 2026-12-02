@@ -766,6 +766,11 @@ impl AudioClip {
         }
     }
 
+    /// True when the clip plays forward at the source speed.
+    pub fn is_plain_playback(&self) -> bool {
+        !self.reversed && self.playback_rate() == 1.0
+    }
+
     /// Source frames consumed per timeline frame: 2^((st + cents/100)/12).
     /// Always finite and within the clamped repitch range.
     pub fn playback_rate(&self) -> f64 {
