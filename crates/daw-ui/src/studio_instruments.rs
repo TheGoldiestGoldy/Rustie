@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Built-in SoundFont instrument rack: bank discovery/loading, track preset
 // assignment, live tone controls, on-screen mini-keyboard, computer-keyboard
 // triggering, and the Devices "Instrument" tab. All file parsing happens on a

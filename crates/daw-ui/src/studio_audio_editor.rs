@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Non-destructive audio clip editing and waveform preview.
 impl Studio {
     fn audio_detail_editor(&mut self, ui: &mut egui::Ui, track_id: u64,

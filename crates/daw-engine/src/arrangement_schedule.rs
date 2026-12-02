@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Arrangement event schedule with loop unrolling and automation chase.
 //!
 //! Built and walked on the control thread only. The render engine wraps its

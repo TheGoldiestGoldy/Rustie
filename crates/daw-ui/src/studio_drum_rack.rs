@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // DRUM RACK device panel, the shared native-sample cache, and the chassis
 // widgets the DRUM RACK and SAMPLER panels share.
 //

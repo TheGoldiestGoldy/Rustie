@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // LNF-1 native device panel. Ember/Grid gives native devices a light chassis
 // (EG_CHASSIS) inside the black DAW, with a black display and light knobs
 // whose value arcs glow ember. Parameters are applied by rebuilding only after

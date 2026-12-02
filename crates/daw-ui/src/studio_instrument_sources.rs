@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // One factory for every built-in instrument source on a MIDI track node.
 //
 // Native devices are listed in `daw_core::NATIVE_DEVICES` and selected by the

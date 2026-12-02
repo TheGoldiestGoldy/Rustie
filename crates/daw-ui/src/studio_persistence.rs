@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Durable project saves and recoverable background snapshots. No project
 // or audio data is overwritten until a complete temporary file is synced.
 use std::io::Write;

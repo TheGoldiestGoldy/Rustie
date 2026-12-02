@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Fails immediately if render code allocates *or frees* inside the guarded RT section.
 //! Tests the engine callback body, not the implementation inside ALSA/JACK/CPAL.
 //! Runs in debug and release builds (`assert_no_alloc` is used without its

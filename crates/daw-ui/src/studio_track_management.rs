@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Track management used by BOTH Arrangement and Session. Group strips are
 // actual graph return buses, not labels or duplicated child faders.
 #[derive(Debug, Clone, PartialEq, Eq)]

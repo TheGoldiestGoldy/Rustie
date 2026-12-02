@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Bundle selection for isolated live inserts and offline clip renders.
 use std::sync::mpsc;
 

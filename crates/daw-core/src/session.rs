@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Sparse Session cells have the stable identity (track ID, scene ID).
 use std::collections::HashSet;
 

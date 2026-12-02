@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Drag and drop from the Library onto tracks, the FX chain tab and mixer
 // strips. Library rows stay clickable (click = add to the selected track);
 // dragging a row carries a `LibraryItem` that the drop targets accept.
