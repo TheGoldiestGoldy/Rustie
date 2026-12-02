@@ -273,6 +273,7 @@ mod channel_tests {
         }
         if plugin {
             track.live_inserts.push(ClapLiveInsert {
+                uid: 0,
                 bundle: PathBuf::from("/usr/lib/clap/X.clap"),
                 class_id: "x".into(),
                 enabled: true,

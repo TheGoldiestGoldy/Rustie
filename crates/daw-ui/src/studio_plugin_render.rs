@@ -392,6 +392,7 @@ impl Studio {
                     && let Some(track) = self.project.track_mut(id) {
                         track.live_inserts.clear();
                         track.live_inserts.push(ClapLiveInsert {
+                            uid: 0,
                             bundle, class_id, enabled: true, state: None,
                             last_touched: None,
                         });

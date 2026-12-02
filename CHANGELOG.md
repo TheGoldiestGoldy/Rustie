@@ -1,5 +1,12 @@
 # Changelog
 
+## 2 December 2026: Plug-in parameter automation (launch 02B)
+
+- Any automatable plug-in parameter can now have an automation lane under its track, drawn and edited like volume and pan. Right-click a parameter knob in the plug-in card and choose Show automation, or use the track menu's Automation ▸ Show last-moved plug-in parameter.
+- Automation reaches the plug-in on the exact sample, follows seeks and loops, and is in exported WAV files exactly as you hear it. The knob in the card follows the lane while it plays.
+- The card's AUTOMATED key lists only the parameters that have a lane.
+- Project files are now format version 4 (after launch 06's version 3): each plug-in, including plug-ins on Return and group tracks, gets a fixed id the lanes point at. Projects saved before this, with or without returns and sends, open normally; a version 4 project opens read-only in older Rusty builds.
+
 ## 2 December 2026: Sends, returns and master chain (launch 06)
 
 - **Return tracks.** Mixer `+ RETURN` (or "Add return track" in any track menu) adds "A Return" … "H Return", at most eight, each starting with VOCAL REVERB 100% wet. Returns have effects, plug-ins, fader, pan, mute and solo, sit between the tracks and MASTER in the mixer, and stay at the bottom of the Arrangement as clipless tracks with volume/pan automation.

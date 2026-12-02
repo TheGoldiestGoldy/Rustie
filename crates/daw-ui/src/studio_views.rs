@@ -935,6 +935,12 @@ impl Studio {
         let key_zoom = self.take_key_zoom(ZoomTarget::Arrangement);
         let primary = self.selected_clip;
         let master_meter = self.master_meter_mono();
+        // Lane names read the running plug-ins' parameter tables.
+        let lane_labels: Vec<Vec<String>> = self.project.tracks.iter()
+            .map(|track| track.automation.iter()
+                .map(|lane| self.automation_lane_label(track.id, lane.target))
+                .collect())
+            .collect();
         let selected_ids = &self.arrangement_selection;
         let is_clip_selected = |id| {
             primary == Some(id)
@@ -1558,16 +1564,17 @@ impl Studio {
 
                 // Automation lanes sit under their track's clip row.
                 let mut lane_y = canvas.top() + TIMELINE_TOP;
-                for track in &self.project.tracks {
+                for (track_at, track) in self.project.tracks.iter().enumerate() {
                     lane_y += arrangement_track_height(track);
-                    for lane_index in 0..track.automation.len() {
+                    for (lane_index, label) in lane_labels[track_at].iter().enumerate() {
                         let rect = Rect::from_min_size(Pos2::new(canvas.left(), lane_y),
                             Vec2::new(canvas.width(), AUTOMATION_LANE_H));
                         lane_y += AUTOMATION_LANE_H;
                         if !ui.is_rect_visible(rect) {
                             continue;
                         }
-                        if let Some(edit) = automation_lane_ui(ui, &painter, track, lane_index, rect,
+                        if let Some(edit) = automation_lane_ui(ui, &painter, track,
+                            label, lane_index, rect,
                             canvas.left() + TRACK_HEADER_W, self.zoom, self.snap,
                             &mut self.automation_drag)
                         {
