@@ -718,6 +718,13 @@ def cmd_build(args) -> None:
         tree = fetch_source(src, work, lock, int(args.budget_gb * 1e9))
         build_pack(src, tree, content, dedup)
     write_registry(content)
+    # A failed renderer must fail the build, rather than advertise a
+    # complete factory library with missing auditions.
+    renderer = os.environ.get("RUSTY_PREVIEW_RENDERER") or shutil.which("render-previews")
+    command = ([renderer] if renderer else [
+        "cargo", "run", "--release", "--locked", "-p", "daw-engine", "--bin", "render-previews", "--"
+    ])
+    subprocess.run(command + ["--root", str(content), "--set", "all", "--yes"], cwd=REPO, check=True)
 
 
 def write_registry(content: Path) -> None:

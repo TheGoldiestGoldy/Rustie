@@ -10,6 +10,12 @@ project file.
 
 From the repository, with the installed content as the default root:
 
+`rusty_content.py build` generates previews for installed packs and native
+presets after updating the registry. It uses `RUSTY_PREVIEW_RENDERER` or a
+`render-previews` executable on PATH, otherwise builds the renderer with Cargo.
+Rendering errors fail the content build. Packaging must include the resulting
+`previews` directory alongside the content packs.
+
 ```bash
 # Small representative batch (9 items; about 0.5 MB and 20 s on this PC)
 cargo run -p daw-engine --bin render-previews -- --set fixtures
@@ -76,7 +82,7 @@ presented as an instrument.
 | `pack` / `source` | pack id and source path or preset name; no user path |
 | `path` | `previews/...ogg`, validated as relative and contained |
 | `duration_s`, `peak_dbfs`, `silent` | measured after render |
-| `fingerprint` | SHA-256 of content hashes, preset values, phrase version, renderer version and codec id |
+| `fingerprint` | SHA-256 of content hashes, preset values, phrase data and version, renderer version and codec id |
 | `pcm_sha256` | hash of the normalized PCM before encoding |
 | `bytes` | file size |
 

@@ -100,23 +100,17 @@ impl PreviewCandidate {
     /// version and codec identity are included so a code change invalidates
     /// old previews even when the sample bytes did not move.
     pub fn fingerprint(&self) -> String {
-        let phrase = self
-            .item
-            .role
-            .phrase()
-            .map_or("sample", |phrase| match phrase {
-                PreviewPhrase::Lead => "lead",
-                PreviewPhrase::Keys => "keys",
-                PreviewPhrase::Bass => "bass",
-                PreviewPhrase::Drums => "drums",
-            });
+        self.fingerprint_with_phrase_data(phrase_data(self.item.role))
+    }
+
+    fn fingerprint_with_phrase_data(&self, phrase_data: &str) -> String {
         fingerprint(&[
             "renderer",
             RENDERER_VERSION,
             "phrase",
             PHRASE_VERSION,
             "phrase-set",
-            phrase,
+            phrase_data,
             "codec",
             CODEC_ID,
             "source",
@@ -173,6 +167,16 @@ const LEAD_JSON: &str = include_str!("../../../tools/content/demo-phrases/lead.j
 const KEYS_JSON: &str = include_str!("../../../tools/content/demo-phrases/keys.json");
 const BASS_JSON: &str = include_str!("../../../tools/content/demo-phrases/bass.json");
 const DRUMS_JSON: &str = include_str!("../../../tools/content/demo-phrases/drums.json");
+
+fn phrase_data(role: PreviewRole) -> &'static str {
+    match role.phrase() {
+        Some(PreviewPhrase::Lead) => LEAD_JSON,
+        Some(PreviewPhrase::Keys) => KEYS_JSON,
+        Some(PreviewPhrase::Bass) => BASS_JSON,
+        Some(PreviewPhrase::Drums) => DRUMS_JSON,
+        None => "sample",
+    }
+}
 
 #[derive(Deserialize)]
 struct RawPhrase {
@@ -972,6 +976,23 @@ mod tests {
             candidate.fingerprint(),
             candidate.fingerprint(),
             "the fingerprint is stable for unchanged inputs"
+        );
+    }
+
+    #[test]
+    fn changed_phrase_data_invalidates_preview() {
+        let candidate = native_candidates()
+            .into_iter()
+            .find(|candidate| candidate.item.role.phrase().is_some())
+            .expect("musical native preset");
+        let data = phrase_data(candidate.item.role);
+        assert_eq!(
+            candidate.fingerprint(),
+            candidate.fingerprint_with_phrase_data(data)
+        );
+        assert_ne!(
+            candidate.fingerprint(),
+            candidate.fingerprint_with_phrase_data(&format!("{data} "))
         );
     }
 

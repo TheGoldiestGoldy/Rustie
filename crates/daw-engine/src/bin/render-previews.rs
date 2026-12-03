@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Render deterministic Ogg Vorbis previews for factory sounds.
 //!
 //!     cargo run -p daw-engine --bin render-previews -- --set fixtures
