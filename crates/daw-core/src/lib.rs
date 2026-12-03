@@ -19,6 +19,7 @@ pub mod native_params;
 pub mod params;
 pub mod plugin_state;
 pub mod sampler;
+pub mod sampler_params;
 pub mod scales;
 pub mod session;
 pub mod sfz;

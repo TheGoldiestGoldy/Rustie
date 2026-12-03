@@ -53,6 +53,7 @@ pub enum ParamUnit {
     Bits,
     Multiplier,
     Cents,
+    Semitones,
 }
 
 /// Mapping between a parameter's stored range and normalized 0.0..=1.0.
@@ -66,13 +67,13 @@ pub enum ParamTaper {
     Stepped,
 }
 
-/// Stable metadata for one parameter exposed by a built-in effect kind.
+/// Stable metadata for one parameter exposed by a built-in device kind.
 ///
-/// `index` is the existing [`EffectParam`] bank index and is the durable
-/// identity within that device kind. Values and defaults remain in the
+/// `index` is the durable identity within that device kind; effect indices
+/// match the existing [`EffectParam`] bank. Values and defaults remain in the
 /// engine's native units; normalization is only an interchange/display view.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct EffectParamInfo {
+pub struct DeviceParamInfo {
     pub index: u16,
     pub name: &'static str,
     pub min: f32,
@@ -82,7 +83,10 @@ pub struct EffectParamInfo {
     pub taper: ParamTaper,
 }
 
-impl EffectParamInfo {
+/// Backward-compatible name for built-in effect metadata.
+pub type EffectParamInfo = DeviceParamInfo;
+
+impl DeviceParamInfo {
     /// Convert a stored value to normalized 0.0..=1.0, clamping values that
     /// are outside the contract. Non-finite input uses this parameter's
     /// default so malformed automation cannot propagate NaNs.
