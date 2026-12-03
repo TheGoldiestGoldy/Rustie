@@ -10,7 +10,8 @@ use daw_engine::plugin_editor::{
 };
 use daw_engine::plugin_params::decode_param_list;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::os::fd::AsRawFd;
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
@@ -51,6 +52,9 @@ fn fixture_clap() -> PathBuf {
 struct Xvfb {
     child: Child,
     display: String,
+    // Keep a client connected while the worker is killed/restarted so the
+    // server does not reset while the test is inspecting its window tree.
+    _connection: Option<x11rb::rust_connection::RustConnection>,
 }
 
 impl Drop for Xvfb {
@@ -61,34 +65,64 @@ impl Drop for Xvfb {
 }
 
 fn start_xvfb() -> Option<Xvfb> {
-    for number in 87..120 {
-        if Path::new(&format!("/tmp/.X{number}-lock")).exists() {
-            continue;
-        }
-        let Ok(child) = Command::new("Xvfb")
-            .arg(format!(":{number}"))
-            .args(["-screen", "0", "1280x800x24", "-nolisten", "tcp"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
-            return None;
+    // Let Xvfb choose and reserve its own display atomically. Checking the
+    // lock file and spawning separately races parallel test processes.
+    let child = Command::new("Xvfb")
+        .args([
+            "-displayfd",
+            "1",
+            "-screen",
+            "0",
+            "1280x800x24",
+            "-nolisten",
+            "tcp",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut server = Xvfb {
+        child,
+        display: String::new(),
+        _connection: None,
+    };
+    let mut output = server.child.stdout.take()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut number = Vec::new();
+    while Instant::now() < deadline {
+        let mut fd = libc::pollfd {
+            fd: output.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
         };
-        let mut server = Xvfb {
-            child,
-            display: format!(":{number}"),
-        };
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if x11rb::connect(Some(&server.display)).is_ok() {
+        // SAFETY: fd points to one initialized pollfd and remains valid for the call.
+        let ready = unsafe { libc::poll(&mut fd, 1, 100) };
+        if ready > 0 {
+            let mut buf = [0_u8; 16];
+            let count = output.read(&mut buf).ok()?;
+            if count == 0 {
+                return None;
+            }
+            number.extend_from_slice(&buf[..count]);
+            if number.len() > 16 {
+                return None;
+            }
+            if number.contains(&b'\n') {
+                let display = std::str::from_utf8(&number).ok()?.trim();
+                if display.is_empty() || !display.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                server.display = format!(":{display}");
+                let (connection, screen) = x11rb::connect(Some(&server.display)).ok()?;
+                let root = connection.setup().roots[screen].root;
+                connection.query_tree(root).ok()?.reply().ok()?;
+                server._connection = Some(connection);
                 return Some(server);
             }
-            if server.child.try_wait().ok().flatten().is_some() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
         }
-        let _ = server.child.kill();
+        if server.child.try_wait().ok().flatten().is_some() {
+            return None;
+        }
     }
     None
 }

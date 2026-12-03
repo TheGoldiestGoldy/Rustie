@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! CPAL native Linux audio layer: PulseAudio, JACK via PipeWire, and ALSA.
 //! Default preference is PulseAudio on hosts where it owns physical playback.
 //!

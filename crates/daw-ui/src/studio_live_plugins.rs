@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Experimental realtime CLAP audio insert, isolated from the DAW's callback.
 // Audio thread only exchanges fixed-size blocks over lock-free SPSC rings.
 // Blocking child-process pipes are exclusively owned by this worker thread.

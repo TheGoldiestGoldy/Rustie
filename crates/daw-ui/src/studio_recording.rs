@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // PulseAudio microphone capture. The capture sink enqueues frames for a
 // separate WAV worker without disk access, locks, or allocations.
 // All files are saved outside the application/repository under ~/Music.

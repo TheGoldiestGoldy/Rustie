@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Slate Studio built-in effects. Independent DSP code, original UI and
 // algorithms using conventional biquad/schroeder building blocks.
 // No dependency on third-party plugin binaries or proprietary audio assets.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Non-destructive clip editing operations. Audio split and left trim persist a
 // source offset, so the resulting clips play the correct part of the original
 // WAV. The source file itself is never rewritten.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
@@ -386,7 +387,7 @@ pub struct Studio {
     plugin_autoload_tried: HashSet<(u64, usize)>,
     /// Plug-in editor windows wanted open (studio_plugin_editors.rs); app
     /// session only, never saved.
-    plugin_editors: HashMap<(u64, usize), EditorWish>,
+    plugin_editors: HashMap<(u64, u64), EditorWish>,
     /// TAP key burst (studio_tap_tempo.rs).
     tap: TapTempo,
     dirty: bool,
@@ -2102,9 +2103,12 @@ impl Studio {
             self.playing = false;
             self.start_playback_with_sources(false);
             self.view = visible;
-        } else if self.midi_connection.is_some() || self.any_audio_armed() {
-            // Stopped with a live input open: rebuild the monitor stream's
-            // graph so new tracks or effects are heard at once.
+        } else if self.midi_connection.is_some()
+            || self.any_audio_armed()
+            || !self.plugin_editors.is_empty()
+        {
+            // Stopped with an active monitor or editor: rebuild its graph so
+            // insert changes cannot leave windows attached to stale workers.
             self.park_driver();
             self.start_monitor_driver();
         }

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Factory patches for SYN-1 (mda JX10) and FM-1 (mda DX10), transcribed
 //! from upstream (MIT, (c) 2008 Paul Kellett; JUCE edition (c) 2021-2025
 //! Matthijs Hollemans). Names marked [SA] and [ZF] credit upstream's patch

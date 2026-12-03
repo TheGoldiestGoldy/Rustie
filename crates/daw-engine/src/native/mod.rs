@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Rusty's built-in native instruments.
 //!
 //! Four devices are faithful Rust ports of Paul Kellett's open-source mda

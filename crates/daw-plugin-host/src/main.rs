@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Offline native VST2/VST3 rendering worker. The entire plugin runs OUTSIDE the GUI/audio
 //! engine process: a buggy plugin may abort this worker, but not Rustie.
 //! This is deliberately not advertised as live in-chain VST3 hosting.

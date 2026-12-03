@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Fixed-capacity control queue and sample-accurate real-time render loop.
 //!
 //! Absolute frame timestamps use the monotonic engine clock (not project time).

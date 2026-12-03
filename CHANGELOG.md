@@ -3,7 +3,7 @@
 ## 2 December 2026: Plug-in windows (launch 03A)
 
 - Every CLAP or VST3 plug-in card has an EDIT key: it opens the plug-in's own window, titled "<track> · <plug-in>", at the size the plug-in asks for (resizable when the plug-in allows it). Double-click the plug-in's name on the card for the same, or use Plug-ins > Show plug-in windows to open every window of the selected track. Instruments on MIDI tracks have the same key.
-- The window runs inside the plug-in's own worker process, on a thread of its own, to isolate editor work from audio streaming; a test opened and closed a plug-in window 20 times while audio streamed, with no late block. On a Wayland desktop the window runs through XWayland, as most Linux plug-in windows are X11 only.
+- The window runs inside the plug-in's own worker process, on a thread of its own. A test opened and closed a CLAP editor 20 times while audio streamed, with no late block. VST3 editor and audio calls still share a lock: a slow window operation can interrupt that insert's audio, and this needs further work. On a Wayland desktop the window runs through XWayland, as most Linux plug-in windows are X11 only.
 - Closing the window from its title bar is remembered; windows also open when the transport is stopped. Which windows are open is not saved in the project: a reopened song starts with them closed. If a plug-in crashes, its window goes with it and the card shows CRASHED with a RELOAD key; the track keeps playing dry (or silent for an instrument) meanwhile.
 - No change to the project file format.
 
@@ -13,6 +13,14 @@
 - Automation reaches the plug-in on the exact sample, follows seeks and loops, and is in exported WAV files exactly as you hear it. The knob in the card follows the lane while it plays.
 - The card's AUTOMATED key lists only the parameters that have a lane.
 - Project files are now format version 4 (after launch 06's version 3): each plug-in, including plug-ins on Return and group tracks, gets a fixed id the lanes point at. Projects saved before this, with or without returns and sends, open normally; a version 4 project opens read-only in older Rusty builds.
+
+## 2 December 2026: Licensing and compliance guard (launch 29, first pass)
+
+- CI now runs `cargo deny check` against an explicit GPL-compatible licence allowlist, RustSec advisories, duplicate-version warnings and source restrictions.
+- Every tracked Rust source has an SPDX GPL-3.0-or-later header. A repository content register and guard cover factory/demo audio, mda tables and the generated QA SoundFont fixture.
+- Fixture tests negative-test the guard: uncovered and duplicate content, unsupported licences, lost mda attribution, unresolved metadata paths, malformed JSON and missing release notices all fail; the valid fixture passes.
+- Generated notices now enumerate vendored non-Cargo source and dynamically linked Linux system interfaces. Release documentation requires licence files in archives and `/usr/share/licenses/rusty/`, corresponding source at the release tag and a CycloneDX SBOM.
+- This is an engineering audit, not legal advice. The crate-scoped Ubuntu Font Licence exception, upstream maintenance advisories and the pre-existing RustyDAW/Rusty audio-name collisions remain explicit owner-review items.
 
 ## 2 December 2026: Audio clip tools: reverse, repitch, slice to Drum Rack (launch 09)
 

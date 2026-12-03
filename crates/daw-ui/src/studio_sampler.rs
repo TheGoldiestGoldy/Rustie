@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // SAMPLER device panel: waveform with draggable START / END / LOOP markers,
 // two knob rows (pitch and level, envelope and filter) and a small keyboard.
 // Knob and marker edits reach the running sampler through `SamplerHandle`

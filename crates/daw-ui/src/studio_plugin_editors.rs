@@ -30,12 +30,17 @@ impl Studio {
     }
 
     fn plugin_editor_wanted(&self, track_id: u64, index: usize) -> bool {
-        self.plugin_editors.contains_key(&(track_id, index))
+        self.project.tracks.iter().find(|track| track.id == track_id)
+            .and_then(|track| track.live_inserts.get(index))
+            .is_some_and(|insert| insert.uid != 0 && self.plugin_editors.contains_key(&(track_id, insert.uid)))
     }
 
     /// EDIT key / double-click: open the editor, or close it when open.
     fn toggle_plugin_editor(&mut self, track_id: u64, index: usize) {
-        if self.plugin_editors.remove(&(track_id, index)).is_some() {
+        self.project.ensure_insert_uids();
+        let Some(uid) = self.project.tracks.iter().find(|track| track.id == track_id)
+            .and_then(|track| track.live_inserts.get(index)).map(|insert| insert.uid) else { return; };
+        if self.plugin_editors.remove(&(track_id, uid)).is_some() {
             if let Some(control) = self.plugin_control(track_id, index) {
                 control.close_editor();
             }
@@ -45,8 +50,11 @@ impl Studio {
     }
 
     fn open_plugin_editor(&mut self, track_id: u64, index: usize) {
+        self.project.ensure_insert_uids();
+        let Some(uid) = self.project.tracks.iter().find(|track| track.id == track_id)
+            .and_then(|track| track.live_inserts.get(index)).map(|insert| insert.uid) else { return; };
         self.plugin_editors
-            .insert((track_id, index), EditorWish::default());
+            .insert((track_id, uid), EditorWish::default());
         if self.plugin_control(track_id, index).is_none() && !self.playing {
             // The editor lives in the running plug-in: start the idle engine
             // the way a MIDI keyboard would.
@@ -93,26 +101,25 @@ impl Studio {
         if self.plugin_editors.is_empty() {
             return;
         }
-        let keys: Vec<(u64, usize)> = self.plugin_editors.keys().copied().collect();
+        let keys: Vec<(u64, u64)> = self.plugin_editors.keys().copied().collect();
         let mut forget = Vec::new();
         let mut failed = None;
-        for (track_id, index) in keys {
-            let exists = self
+        for (track_id, uid) in keys {
+            let index = self
                 .project
                 .tracks
                 .iter()
                 .find(|track| track.id == track_id)
-                .and_then(|track| track.live_inserts.get(index))
-                .is_some_and(|insert| insert.enabled);
-            if !exists {
-                forget.push((track_id, index));
+                .and_then(|track| track.live_inserts.iter().position(|insert| insert.uid == uid && insert.enabled));
+            let Some(index) = index else {
+                forget.push((track_id, uid));
                 continue;
-            }
+            };
             let Some(control) = self.plugin_control(track_id, index) else {
                 continue;
             };
             let title = self.plugin_editor_title(track_id, index);
-            let Some(wish) = self.plugin_editors.get_mut(&(track_id, index)) else {
+            let Some(wish) = self.plugin_editors.get_mut(&(track_id, uid)) else {
                 continue;
             };
             if wish.worker != Some(control.worker_id()) {
@@ -128,11 +135,11 @@ impl Studio {
                 EditorState::Open => wish.seen_open = true,
                 EditorState::Closed if wish.seen_open && !control.editor_command_pending() => {
                     // Closed in its own title bar.
-                    forget.push((track_id, index));
+                    forget.push((track_id, uid));
                 }
                 EditorState::Failed => {
                     failed = control.editor_failure();
-                    forget.push((track_id, index));
+                    forget.push((track_id, uid));
                 }
                 EditorState::Closed | EditorState::Opening => {}
             }
@@ -271,6 +278,7 @@ mod plugin_editor_tests {
         studio.project.tracks.clear();
         let mut track = Track::new(5, "Bass", TrackKind::Midi);
         track.live_inserts.push(ClapLiveInsert {
+            uid: 101,
             bundle: PathBuf::from("/usr/lib/clap/Surge XT.clap"),
             class_id: "org.surge-synth-team.surge-xt".into(),
             enabled: true,
@@ -291,6 +299,7 @@ mod plugin_editor_tests {
         studio.project.tracks.clear();
         let mut track = Track::new(5, "Bass", TrackKind::Midi);
         track.live_inserts.push(ClapLiveInsert {
+            uid: 101,
             bundle: PathBuf::from("/no/such/Rusty Test.clap"),
             class_id: "x".into(),
             enabled: true,
@@ -299,14 +308,37 @@ mod plugin_editor_tests {
         });
         studio.project.tracks.push(track);
         let before = serde_json::to_string(&studio.project).unwrap();
-        studio.plugin_editors.insert((5, 0), EditorWish::default());
+        studio.plugin_editors.insert((5, 101), EditorWish::default());
         assert!(studio.plugin_editor_wanted(5, 0));
         studio.toggle_plugin_editor(5, 0);
         assert!(!studio.plugin_editor_wanted(5, 0));
         assert_eq!(serde_json::to_string(&studio.project).unwrap(), before);
         // A removed insert forgets its window.
-        studio.plugin_editors.insert((5, 3), EditorWish::default());
+        studio.plugin_editors.insert((5, 303), EditorWish::default());
         studio.sync_plugin_editors();
-        assert!(!studio.plugin_editor_wanted(5, 3));
+        assert!(!studio.plugin_editors.contains_key(&(5, 303)));
+    }
+
+    #[test]
+    fn editor_wishes_follow_insert_uids_after_removal_and_reordering() {
+        let ctx = eg_test_context();
+        let creation = eframe::CreationContext::_new_kittest(ctx);
+        let mut studio = Studio::new(&creation, None);
+        studio.project.tracks.clear();
+        let mut track = Track::new(5, "Bass", TrackKind::Audio);
+        for uid in [101, 202] {
+            track.live_inserts.push(ClapLiveInsert {
+                uid, bundle: PathBuf::from(format!("/no/such/{uid}.clap")),
+                class_id: format!("test.{uid}"), enabled: true, state: None, last_touched: None,
+            });
+        }
+        studio.project.tracks.push(track);
+        studio.plugin_editors.insert((5, 101), EditorWish::default());
+        studio.plugin_editors.insert((5, 202), EditorWish::default());
+        studio.project.track_mut(5).unwrap().live_inserts.remove(0);
+        studio.sync_plugin_editors();
+        assert!(!studio.plugin_editors.contains_key(&(5, 101)));
+        assert!(studio.plugin_editor_wanted(5, 0));
+        assert!(studio.plugin_editors.contains_key(&(5, 202)));
     }
 }
