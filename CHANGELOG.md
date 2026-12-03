@@ -1,5 +1,11 @@
 # Changelog
 
+## 3 December 2026: Stable native device IDs (launch 07A checkpoint)
+
+- Project format 5 adds persistent native instrument IDs and space for device, send and master automation lanes. Projects from format 4 and earlier retain their existing volume, pan and plug-in lanes.
+- Copying a channel gives its native devices new IDs and moves the copied lane links with them. Replacing a device of the same kind leaves the old lanes attached to their original ID.
+- A saved master volume lane runs in Arrangement playback and export. The lane picker and playback for the other new targets are still in development.
+
 ## 2 December 2026: Licensing and compliance guard (launch 29, first pass)
 
 - CI now runs `cargo deny check` against an explicit GPL-compatible licence allowlist, RustSec advisories, duplicate-version warnings and source restrictions.

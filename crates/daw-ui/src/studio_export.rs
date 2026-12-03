@@ -625,6 +625,65 @@ mod export_tests {
             "faded out");
     }
 
+    #[test]
+    fn master_fader_automation_matches_export_and_chases_at_seek_and_loop() {
+        let (mut studio, frames) = automated_studio();
+        studio.project.track_mut(91).unwrap().automation.clear();
+        let mut lane = AutomationLane::new(AutomationTarget::MasterVolume);
+        lane.set_point(MusicalTime::ZERO, 1.0);
+        lane.set_point(MusicalTime::from_ticks(4 * PPQ), 0.0);
+        studio.project.master.automation.push(lane);
+        let schedule = studio.compiled_arrangement_schedule();
+        let file = std::env::temp_dir()
+            .join(format!("rusty-export-master-parity-{}.wav", std::process::id()));
+        let graph = studio.compiled_graph_with_live(false).unwrap();
+        render_mix_to_wav(graph, &schedule, frames, &file, 48_000).unwrap();
+        let exported: Vec<f32> = hound::WavReader::open(&file).unwrap()
+            .into_samples::<f32>().map(Result::unwrap).collect();
+        fs::remove_file(&file).unwrap();
+        let silent = studio.tick_to_frame(5 * PPQ) as usize;
+        assert!(exported[..silent * 2].iter().any(|sample| sample.abs() > 0.02));
+        assert!(exported[silent * 2..].iter().all(|sample| *sample == 0.0));
+
+        for block_frames in [1, 64, 128, 512] {
+            let mut graph = studio.compiled_graph_with_live(false).unwrap();
+            graph.set_sequencer(ArrangementSequencer::new(&schedule));
+            let (mut controller, mut engine) = daw_engine::create_engine(graph);
+            controller.immediate(EngineCommand::SetGain { node: METRONOME_ID, gain: 0.0 }).unwrap();
+            controller.seek_arrangement(0, 1).unwrap();
+            controller.immediate(EngineCommand::Play).unwrap();
+            let mut block = vec![0.0; block_frames * 2];
+            for expected in exported.chunks(block.len()) {
+                engine.process_interleaved(&mut block[..expected.len()], 2);
+                assert_eq!(&block[..expected.len()], expected, "{block_frames}-frame callback");
+            }
+
+            let end = studio.tick_to_frame(6 * PPQ);
+            controller.immediate(EngineCommand::SetArrangementLoop {
+                start: 0, end, enabled: true,
+            }).unwrap();
+            controller.seek_arrangement(silent as u64, 2).unwrap();
+            let mut to_wrap = vec![0.0; (end as usize - silent) * 2];
+            for chunk in to_wrap.chunks_mut(block.len()) {
+                engine.process_interleaved(chunk, 2);
+            }
+            assert!(to_wrap.iter().all(|sample| *sample == 0.0), "seek chases gain to zero");
+            let mut after_wrap = vec![0.0; 2048];
+            for chunk in after_wrap.chunks_mut(block.len()) {
+                engine.process_interleaved(chunk, 2);
+            }
+            assert!(after_wrap.iter().any(|sample| sample.abs() > 0.02), "loop chases gain back to unity");
+        }
+
+        studio.schedule = schedule;
+        studio.playing = true;
+        studio.playback_view = View::Arrangement;
+        assert!(studio.mixer_route_commands().is_empty(), "mixer updates leave the lane in control");
+        studio.playback_view = View::Session;
+        assert!(matches!(studio.mixer_route_commands().as_slice(),
+            [EngineCommand::RampGain { node: MASTER_ID, .. }]));
+    }
+
     fn test_insert(name: &str) -> daw_core::ClapLiveInsert {
         daw_core::ClapLiveInsert {
             uid: 0,

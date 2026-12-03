@@ -96,15 +96,23 @@ impl Studio {
         }
     }
 
-    /// The commands [`Self::push_mixer_routes`] sends: the master fader,
-    /// then each live route whose gain changed (remembered as sent).
+    /// Update the master fader when the sequencer doesn't own it, then
+    /// update each live route whose gain changed (remembered as sent).
     fn mixer_route_commands(&mut self) -> Vec<EngineCommand> {
         let cut = self.project.direct_outputs_cut();
-        let mut commands = vec![EngineCommand::RampGain {
-            node: MASTER_ID,
-            target_gain: master_gain(&self.project.master),
-            duration_frames: 128,
-        }];
+        let master_automated = self.playing
+            && self.playback_view == View::Arrangement
+            && self.schedule.curves().iter().any(|curve| {
+                curve.node == MASTER_ID && curve.param == AutomationParam::Gain
+            });
+        let mut commands = Vec::new();
+        if !master_automated {
+            commands.push(EngineCommand::RampGain {
+                node: MASTER_ID,
+                target_gain: master_gain(&self.project.master),
+                duration_frames: 128,
+            });
+        }
         for route in &mut self.live_routes {
             let wanted = match route.send {
                 Some((track_id, return_id)) => self

@@ -446,6 +446,17 @@ impl Studio {
 
     fn compiled_automation_curves(&self) -> Vec<AutomationCurve> {
         let mut curves = Vec::new();
+        if let Some(lane) = self.project.master.automation.iter().find(|lane| {
+            lane.enabled && lane.target == AutomationTarget::MasterVolume && !lane.points.is_empty()
+        }) {
+            curves.push(AutomationCurve {
+                node: MASTER_ID,
+                param: AutomationParam::Gain,
+                points: lane.points.iter()
+                    .map(|point| (self.tick_to_frame(point.time.ticks()), lane.target.clamp(point.value)))
+                    .collect(),
+            });
+        }
         for track in &self.project.tracks {
             for lane in track.automation.iter().filter(|l| l.enabled && !l.points.is_empty()) {
                 let param = match lane.target {
@@ -479,7 +490,7 @@ impl Studio {
                         });
                         continue;
                     }
-                    // Schema 5 targets remain dormant until graph dispatch supports them.
+                    // Track device and send targets await their graph dispatch.
                     _ => continue,
                 };
                 let points: Vec<(u64, f32)> = lane
