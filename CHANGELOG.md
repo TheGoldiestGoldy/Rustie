@@ -14,6 +14,17 @@
 - The card's AUTOMATED key lists only the parameters that have a lane.
 - Project files are now format version 4 (after launch 06's version 3): each plug-in, including plug-ins on Return and group tracks, gets a fixed id the lanes point at. Projects saved before this, with or without returns and sends, open normally; a version 4 project opens read-only in older Rusty builds.
 
+## 2 December 2026: Approved layout phase 2 (launch 01a)
+
+- **Library is drag-only for devices.** Single-clicking an instrument, native device, effect or plug-in row now only selects it; dragging inserts on the chosen track, group, return, master or the CHANNEL tab. Rows that used to say `+ ADD` say `DRAG`. A click never inserts, pushes an undo step or recompiles the graph. Sample rows audition through the real previewer on click; dragging a sample still places/imports it. MIDI-file rows select on click and import on drop.
+- **Session drops and feedback.** Drop Library devices onto Session tracks; audio and MIDI files dropped on a slot go to that empty slot. MIDI imports no longer overwrite an occupied Session slot. VST2 drops keep the selected clip on that track for offline rendering, and failed sample decodes report the error.
+- **Duplicate controls removed.** Session no longer repeats MIXER or `+ MIDI`/`+ AUDIO`/`+ GROUP`; Mixer no longer repeats the three add-track keys (its `+ RETURN` stays). The approved top-bar creation keys, `+ SCENE`, empty-slot creation, track context menus and mixer/master controls remain. The Arrangement header no longer repeats SNAP or LOOP; the top GRID/SNAP, transport LOOP and directly editable ruler loop bracket remain. File no longer repeats New MIDI/New Group; Edit no longer carries Import audio/Create MIDI; View no longer nests Settings (top-level Settings, Ctrl+, and F3 still work).
+- **Less permanent prose.** The Arrangement seek/loop sentence and the piano-roll draw/move sentence are gone; the existing hover help, footer and context menus carry the same guidance.
+- **Clip menu prioritises the clip.** Copy, Duplicate, Reverse/Slice (audio), Stretch (MIDI), Split and Delete come first; track-wide operations are under `Track ▸`.
+- **1280 px MIDI lane.** The velocity tools move behind a local `TOOLS ▾` menu in narrow editors, so every tool stays reachable without clipping; wide windows keep them inline.
+- **Top bar unchanged.** Row 1 and row 2 are pixel-identical at 1280×800 and 1920×1080 before/after this change; clip trim, GRID/SNAP and the approved positions did not move.
+- No project-format, audio-engine or plug-in-host change. Focused UI tests cover selection vs insertion, duplicate removal, clip-menu order and the narrow tools menu.
+
 ## 2 December 2026: Licensing and compliance guard (launch 29, first pass)
 
 - CI now runs `cargo deny check` against an explicit GPL-compatible licence allowlist, RustSec advisories, duplicate-version warnings and source restrictions.

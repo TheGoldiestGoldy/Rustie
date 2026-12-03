@@ -154,7 +154,10 @@ impl SamplePreviewer {
                     self.loading = None;
                 }
                 Err(TryRecvError::Empty) => return true,
-                Err(TryRecvError::Disconnected) => self.loading = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.error = Some("Preview decoding stopped unexpectedly".into());
+                    self.loading = None;
+                }
             }
         }
         self.shared.playing.load(Ordering::Relaxed)
@@ -642,8 +645,17 @@ impl Studio {
         if self.factory.poll() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
+        let library_sample = self.factory.previewer.loading.as_ref().is_some_and(|(path, _)|
+            self.library_selected.as_deref() == Some(format!("sample:{}", path.display()).as_str()));
         if self.factory.previewer.poll() {
             ctx.request_repaint_after(Duration::from_millis(33));
+        }
+        if library_sample && self.factory.previewer.loading.is_none() {
+            self.status = if let Some(error) = &self.factory.previewer.error {
+                format!("Sample selected · preview unavailable: {error}")
+            } else {
+                "Auditioning sample · drag it onto an audio track or pad to place it".into()
+            };
         }
         let used = project_multisamplers(&self.project);
         for sfz in &used {
@@ -799,8 +811,7 @@ impl Studio {
 
         // ---- virtualised list
         let list_height = (ui.available_height() - 190.0).max(160.0);
-        let selected_track = self.selected_track;
-        let mut action: Option<(FactoryRow, bool)> = None; // (row, activate)
+        let mut selected_row: Option<FactoryRow> = None;
         egui::ScrollArea::vertical()
             .id_salt("factory_rows")
             .max_height(list_height)
@@ -815,7 +826,7 @@ impl Studio {
                         FactoryRow::Instrument(_, i) => {
                             let inst = &pack.manifest.instruments[i as usize];
                             let r = eg_list_row(ui, EgGlyph::Square, &format!("{} · {}", pack.manifest.name, inst.name), "INSTR", selected, true)
-                                .help("INSTRUMENT", format!("{} ({}, {}). Click to select, double-click or drag onto a MIDI track to play it in a MULTI-SAMPLER.",
+                                .help("INSTRUMENT", format!("{} ({}, {}). Click to select; drag onto a MIDI track to play it in a MULTI-SAMPLER.",
                                     inst.name, pack.manifest.name, lic));
                             r.dnd_set_drag_payload(LibraryItem::FactoryInstrument(pack.manifest.id.clone(), inst.sfz.clone(), format!("{} {}", pack.manifest.name, inst.name)));
                             r
@@ -823,7 +834,7 @@ impl Studio {
                         FactoryRow::Kit(_, k) => {
                             let kit = &pack.manifest.kits[k as usize];
                             let r = eg_list_row(ui, EgGlyph::Circle, &kit.name, "KIT", selected, true)
-                                .help("DRUM KIT", format!("{} pads from {} ({}). Double-click or drag onto a MIDI track to load it in a DRUM RACK.",
+                                .help("DRUM KIT", format!("{} pads from {} ({}). Click to select; drag onto a MIDI track to load it in a DRUM RACK.",
                                     kit.pads.len(), pack.manifest.name, lic));
                             r.dnd_set_drag_payload(LibraryItem::FactoryKit(pack.manifest.id.clone(), k as usize));
                             r
@@ -837,7 +848,7 @@ impl Studio {
                                 _ => lic.clone(),
                             };
                             let r = eg_list_row(ui, EgGlyph::Wave, &format!("{star}{}", asset.name), &tag, selected, true)
-                                .help("SAMPLE", format!("{} · {} · {}. Click to audition. Drag onto an audio track, a drum pad or the Sampler. Double-click to place it on an audio track.",
+                                .help("SAMPLE", format!("{} · {} · {}. Click to audition when Auto is enabled. Drag onto an audio track, a drum pad or the Sampler.",
                                     asset.name, pack.manifest.name, lic));
                             if let Some(path) = pack.file(&asset.path) {
                                 r.dnd_set_drag_payload(LibraryItem::FactorySample(pack.manifest.id.clone(), asset.path.clone(), path));
@@ -845,41 +856,19 @@ impl Studio {
                             r
                         }
                     };
-                    if response.double_clicked() {
-                        action = Some((*row, true));
-                    } else if response.clicked() {
-                        action = Some((*row, false));
+                    if response.clicked() {
+                        selected_row = Some(*row);
                     }
                 }
             });
-        if let Some((row, activate)) = action {
+        if let Some(row) = selected_row {
             self.factory.selected = Some(row);
-            let pack = row_pack(&library, row);
-            let pack_id = pack.manifest.id.clone();
-            match row {
-                FactoryRow::Sound(_, a) => {
-                    let asset = &pack.assets[a as usize];
-                    let id = asset.id.clone();
-                    if let Some(path) = pack.file(&asset.path) {
-                        if activate {
-                            self.import_audio(path);
-                            self.factory.remember(&id);
-                        } else if self.factory.auto_audition {
-                            self.factory.previewer.set_volume(self.factory.volume);
-                            self.factory.previewer.play(path);
-                        }
-                    }
+            if let FactoryRow::Sound(_, a) = row {
+                let pack = row_pack(&library, row);
+                if self.factory.auto_audition && let Some(path) = pack.file(&pack.assets[a as usize].path) {
+                    self.factory.previewer.set_volume(self.factory.volume);
+                    self.factory.previewer.play(path);
                 }
-                FactoryRow::Instrument(_, i) if activate => {
-                    let inst = pack.manifest.instruments[i as usize].clone();
-                    let name = format!("{} {}", pack.manifest.name, inst.name);
-                    self.load_factory_instrument(selected_track, &pack_id, &inst.sfz, name.trim());
-                }
-                FactoryRow::Kit(_, k) if activate => {
-                    let kit = pack.manifest.kits[k as usize].clone();
-                    self.load_factory_kit(selected_track, &pack_id, &kit);
-                }
-                _ => {}
             }
         }
         ui.add_space(6.0);
@@ -1165,7 +1154,69 @@ fn build_multisampler_source(
 #[cfg(test)]
 mod factory_tests {
     use super::*;
-    use daw_core::content::{KitDef, KitPadDef};
+    use daw_core::content::{InstrumentDef, KitDef, KitPadDef};
+
+    #[test]
+    fn library_sample_async_decode_failure_reaches_the_status() {
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(44_100);
+        let path = PathBuf::from("/tmp/broken-preview.wav");
+        studio.library_selected = Some(format!("sample:{}", path.display()));
+        let (send, receive) = mpsc::channel();
+        studio.factory.previewer.loading = Some((path, receive));
+        send.send(Err("invalid WAV".into())).unwrap();
+        studio.poll_factory(&ctx);
+        assert!(studio.status.contains("preview unavailable: invalid WAV"), "{}", studio.status);
+    }
+
+    #[test]
+    fn double_clicking_factory_rows_never_changes_the_project() {
+        use egui::{Event, PointerButton, RawInput};
+        let ctx = eg_test_context();
+        install_midnight_ember_theme(&ctx);
+        let mut studio = Studio::with_sample_rate(44_100);
+        studio.factory.auto_audition = false;
+        studio.factory.library = Some(Arc::new(ContentLibrary {
+            root: PathBuf::from("/test"),
+            packs: vec![InstalledPack {
+                dir: PathBuf::from("/test/p"),
+                manifest: daw_core::content::PackManifest {
+                    id: "p".into(), name: "Fixture".into(),
+                    instruments: vec![InstrumentDef { name: "Test Piano".into(), sfz: "p.sfz".into(), family: "Keys".into() }],
+                    kits: vec![KitDef { name: "Test Kit".into(), pads: vec![], mapping: String::new() }],
+                    ..Default::default()
+                },
+                assets: vec![AssetRecord { id: "p:s".into(), name: "Test Sample".into(), path: "s.wav".into(), kind: "one-shot".into(), ..Default::default() }],
+            }],
+            errors: vec![],
+        }));
+        let before = studio.project.clone();
+        let mut time = 0.0;
+        for (label, expected) in [("Fixture · Test Piano", FactoryRow::Instrument(0, 0)),
+            ("Test Kit", FactoryRow::Kit(0, 0)), ("Test Sample", FactoryRow::Sound(0, 0))] {
+            let mut frame = |events: Vec<Event>| {
+                time += 0.05;
+                ctx.run(RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(700.0, 900.0))),
+                    time: Some(time), events, ..Default::default()
+                }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| studio.factory_browser(ui, ""));
+                })
+            };
+            let output = frame(vec![]);
+            let pos = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) if text.galley.text() == label => Some(text.pos + Vec2::new(4.0, 5.0)),
+                _ => None,
+            }).unwrap_or_else(|| panic!("missing factory row {label}"));
+            let _ = frame(vec![Event::PointerMoved(pos)]);
+            for _ in 0..2 {
+                let _ = frame(vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+                let _ = frame(vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+            }
+            assert_eq!(studio.factory.selected, Some(expected), "click must select {label}");
+            assert_eq!(studio.project, before, "double-clicking {label} must not insert content");
+        }
+    }
 
     #[test]
     fn content_kits_fill_gm_pads_and_keep_chokes() {

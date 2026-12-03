@@ -314,6 +314,9 @@ pub struct Studio {
     browser_section: BrowserSection,
     browser_ready: bool,
     browser_width: f32,
+    /// The Library row selected by a single click. UI-only state: selecting
+    /// never mutates the project; dropping the row does.
+    library_selected: Option<String>,
     /// Bottom editor height chosen by dragging its grip.
     detail_height: f32,
     sample_roots: Vec<PathBuf>,
@@ -783,6 +786,7 @@ impl Studio {
             browser_section: BrowserSection::Instruments,
             browser_ready: false,
             browser_width: 252.0,
+            library_selected: None,
             detail_height: DETAIL_DEFAULT_HEIGHT,
             sample_roots: vec![
                 home.join("Music"),

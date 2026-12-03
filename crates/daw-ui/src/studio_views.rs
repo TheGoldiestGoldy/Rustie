@@ -505,12 +505,6 @@ impl Studio {
                         if ui.button("Export all MIDI tracks…")
                             .on_hover_text("Save every MIDI track of the Arrangement as one Type 1 .mid file with tempo")
                             .clicked() { action = Some("export_midi_all"); ui.close(); }
-                        if ui.button("New MIDI track").help("NEW MIDI TRACK", "Add a MIDI instrument track.").clicked() {
-                            action = Some("midi"); ui.close();
-                        }
-                        if ui.button("New group bus").help("NEW GROUP", "Add an empty group bus that tracks can feed.").clicked() {
-                            action = Some("group"); ui.close();
-                        }
                     }).response.help("FILE", "Open, save, recover, import and export.");
                     ui.menu_button("Edit", |ui| {
                         if ui.add_enabled(self.history.can_undo(),
@@ -542,13 +536,6 @@ impl Studio {
                             egui::Button::new("Delete selection    Del"))
                             .help("DELETE", "Delete the selected clips. Ctrl+Z brings them back.")
                             .clicked() { action = Some("delete_clip"); ui.close(); }
-                        ui.separator();
-                        if ui.button("Import audio").help("IMPORT", "Add an audio file to the selected audio track.").clicked() {
-                            action = Some("audio"); ui.close();
-                        }
-                        if ui.button("Create MIDI track").help("NEW MIDI TRACK", "Add a MIDI instrument track.").clicked() {
-                            action = Some("midi"); ui.close();
-                        }
                     }).response.help("EDIT", "Undo, copy, paste, split and delete.");
                     ui.menu_button("View", |ui| {
                         if ui.button("Audio / MIDI devices…    F3")
@@ -557,15 +544,9 @@ impl Studio {
                             self.open_settings(SettingsSection::Devices);
                             ui.close();
                         }
-                        if ui.button("Settings…    Ctrl+,")
-                            .help("SETTINGS", "Audio driver, sample rate, buffer, devices, plug-in folders and general preferences.")
-                            .clicked() {
-                            self.open_settings(self.settings.section);
-                            ui.close();
-                        }
                         ui.separator();
                         self.hover_help_mode_menu(ui);
-                    }).response.help("VIEW", "Settings, Audio / MIDI devices and hover help.");
+                    }).response.help("VIEW", "Audio / MIDI devices and hover help.");
                     self.plugins_menu(ui);
                     if ui.selectable_label(self.settings.open, "Settings")
                         .help("SETTINGS", "All preferences: audio, devices, plug-in folders, general. Keys: Ctrl+, and F3 (devices).")
@@ -822,6 +803,17 @@ impl Studio {
         if let Some(choice) = choice {
             self.apply_grid_choice(choice);
         }
+        // Right-click keeps the grid-size menu that used to hang off the
+        // duplicate Arrangement SNAP key. Give the popup its own id so it
+        // cannot collide with the left-click GRID popup.
+        let mut context_choice = None;
+        let (grid_now, snap_now) = (self.grid, self.snap);
+        egui::Popup::context_menu(&response)
+            .id(egui::Id::new("arrangement_grid_context_menu"))
+            .show(|ui| grid_menu(ui, grid_now, snap_now, &mut context_choice));
+        if let Some(choice) = context_choice {
+            self.apply_grid_choice(choice);
+        }
         for _ in 0..scroll.unsigned_abs() {
             self.step_arrange_grid(scroll < 0);
         }
@@ -846,39 +838,10 @@ impl Studio {
             )).font(eg_mono(10.0)).color(EG_ASH))
                 .help("COUNT", "Number of tracks and clips in the song.");
             ui.add_space(8.0);
-            let snap_label = format!("SNAP {}", self.grid.label().to_uppercase());
-            let snap_key = eg_key(ui, "arrangement-snap",
-                Vec2::new(22.0 + snap_label.chars().count() as f32 * 7.0, 22.0), &snap_label,
-                self.snap, EgKeyStyle::Toggle)
-                .help("SNAP", "Snap to the grid. Key Q. Right-click: grid size.");
-            if snap_key.clicked() {
-                self.snap = !self.snap;
-            }
-            let mut snap_choice = None;
-            let (grid_now, snap_now) = (self.grid, self.snap);
-            snap_key.context_menu(|ui| grid_menu(ui, grid_now, snap_now, &mut snap_choice));
-            if let Some(choice) = snap_choice {
-                self.apply_grid_choice(choice);
-            }
-            ui.add_space(4.0);
-            let looping = self.project.arrangement_loop.is_some_and(|r| r.active());
-            let loop_text = format!("LOOP {}", self.loop_label());
-            let loop_width = 22.0 + loop_text.chars().count() as f32 * 7.0;
-            if eg_key(ui, "arrangement-loop", Vec2::new(loop_width, 22.0), &loop_text, looping,
-                EgKeyStyle::Toggle)
-                .help("LOOP", "Repeat the bracket in the ruler. Key: L.")
-                .clicked() {
-                self.toggle_arrangement_loop();
-            }
-            ui.add_space(8.0);
             ui.label(egui::RichText::new("ZOOM").font(eg_mono(9.0)).color(EG_ASH));
             ui.add(egui::Slider::new(&mut self.zoom, ARRANGE_ZOOM.0..=ARRANGE_ZOOM.1)
                 .logarithmic(true).show_value(false).trailing_fill(true))
                 .help("ZOOM", "Timeline zoom. Ctrl+scroll also zooms; Ctrl+0 resets.");
-            ui.add_space(8.0);
-            if ui.available_width() > 360.0 { ui.label(egui::RichText::new(
-                "CLICK RULER OR LANE TO SEEK · DRAG TOP OF RULER FOR LOOP · SHIFT-CLICK SELECTS"
-            ).font(eg_mono(8.5)).color(EG_SMOKE)); }
         });
         ui.add_space(4.0);
         let recording = self.recorder.is_some() || self.midi_take.is_some();
@@ -1859,6 +1822,30 @@ mod track_lane_context_tests {
         };
         top_bar_frame(ctx, studio, vec![egui::Event::PointerMoved(at), button(true)]);
         top_bar_frame(ctx, studio, vec![button(false)]);
+    }
+
+    #[test]
+    fn arrangement_header_keeps_zoom_without_duplicate_snap_loop_or_instruction() {
+        let ctx = eg_test_context();
+        install_midnight_ember_theme(&ctx);
+        let mut studio = Studio::with_sample_rate(44_100);
+        let output = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| studio.studio_arrangement(ui));
+        });
+        let labels = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert!(labels.iter().any(|label| label == "ZOOM"), "timeline-local Zoom stays");
+        assert!(!labels.iter().any(|label| label.starts_with("SNAP ")),
+            "the top-bar SNAP/GRID is the only visible snap control");
+        assert!(!labels.iter().any(|label| label.starts_with("LOOP ")),
+            "the transport LOOP is the only visible loop control");
+        assert!(!labels.iter().any(|label| label.contains("CLICK RULER OR LANE TO SEEK")),
+            "the persistent instruction line is gone");
     }
 
     #[test]
