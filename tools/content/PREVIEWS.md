@@ -61,7 +61,13 @@ presented as an instrument.
   Vorbis.
 - Non-silent previews are normalized to approximately −6 dBFS before
   encoding. Codec overshoot measured on the fixture set is −5.5 to −6.8 dBFS.
-  A silent source stays silent (`silent: true`, peak −120 dB).
+  Unusable or silent renders fail the build. `--check` also decodes the saved
+  Ogg files and rejects silent, invalid or legacy silence-flagged previews.
+  The manifest retains the `silent` field for reading legacy installs.
+- SFZ previews use loaded zones in the default articulation. The renderer
+  keeps the original register when possible, shifts the phrase by octaves
+  for other registers, and uses nearby mapped keys and velocities for
+  narrower instruments. Unplayable chord tones can collapse to one key.
 - Short fades prevent clicks. One-shots and loops use their natural duration;
   musical demos use the full two bars (4.8 s at 100 BPM) rather than truncating
   the last chord or fill to fit 4 s.

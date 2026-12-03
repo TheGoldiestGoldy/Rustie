@@ -16,7 +16,7 @@ use daw_core::content::{ContentLibrary, content_root};
 use daw_core::preview::{PREVIEW_DIR, PreviewItem, PreviewManifest};
 use daw_engine::preview_render::{
     PreviewCandidate, all_candidates, content_candidates, encode_ogg, fixture_candidates,
-    native_candidates, render_candidate, write_preview_file,
+    native_candidates, render_candidate, verify_preview_audio, write_preview_file,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,6 +190,7 @@ fn check(args: &Args, candidates: &[PreviewCandidate]) {
     let mut ok = 0;
     let mut stale = 0;
     let mut missing_files = 0;
+    let mut invalid_audio = 0;
     for candidate in candidates {
         let fingerprint = candidate.fingerprint();
         let Some(item) = manifest.item(&candidate.item.id) else {
@@ -210,15 +211,25 @@ fn check(args: &Args, candidates: &[PreviewCandidate]) {
         if !path.is_file() {
             println!("MISSING {} ({})", candidate.item.id, path.display());
             missing_files += 1;
-        } else {
-            ok += 1;
+            continue;
         }
+        let audio = if item.silent {
+            Err("manifest marks preview silent".into())
+        } else {
+            verify_preview_audio(&path)
+        };
+        if let Err(error) = audio {
+            println!("INVALID {} ({error})", candidate.item.id);
+            invalid_audio += 1;
+            continue;
+        }
+        ok += 1;
     }
     println!(
-        "checked {}: {ok} ok, {stale} stale, {missing_files} missing file(s)",
+        "checked {}: {ok} ok, {stale} stale, {missing_files} missing file(s), {invalid_audio} invalid audio",
         candidates.len()
     );
-    if stale > 0 || missing_files > 0 {
+    if stale > 0 || missing_files > 0 || invalid_audio > 0 {
         std::process::exit(1);
     }
 }
@@ -251,6 +262,7 @@ fn render(args: &Args, candidates: &[PreviewCandidate], missing: &[String]) {
         }
         if !args.force
             && let Some(existing) = items.get(&candidate.item.id)
+            && !existing.silent
             && existing.fingerprint == fingerprint
             && existing.path == relative
             && path.is_file()
@@ -279,7 +291,7 @@ fn render(args: &Args, candidates: &[PreviewCandidate], missing: &[String]) {
                 // sound. Drop its entry; a previously valid unchanged entry
                 // stays because the fingerprint still matches.
                 if let Some(old) = items.get(&candidate.item.id)
-                    && old.fingerprint != fingerprint
+                    && (old.silent || old.fingerprint != fingerprint)
                 {
                     previous_paths.push(old.path.clone());
                     items.remove(&candidate.item.id);
@@ -325,7 +337,7 @@ fn render_one(
     item.path = relative.to_string();
     item.duration_s = rendered.duration_s;
     item.peak_dbfs = rendered.peak_dbfs;
-    item.silent = rendered.silent;
+    item.silent = false;
     item.fingerprint = fingerprint.to_string();
     item.pcm_sha256 = rendered.pcm_sha256;
     item.bytes = bytes.len() as u64;

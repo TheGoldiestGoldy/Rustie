@@ -27,11 +27,40 @@ const MAX_PREVIEW_SECONDS: usize = 60;
 /// only reads atomics and `try_lock`s, so it never waits on the UI.
 #[derive(Default)]
 struct PreviewShared {
-    buffer: std::sync::Mutex<Option<Arc<[StereoFrame]>>>,
-    position: std::sync::atomic::AtomicUsize,
-    playing: std::sync::atomic::AtomicBool,
+    playback: std::sync::Mutex<PreviewPlayback>,
     looping: std::sync::atomic::AtomicBool,
     volume_bits: std::sync::atomic::AtomicU32,
+}
+
+#[derive(Default)]
+struct PreviewPlayback {
+    frames: Option<Arc<[StereoFrame]>>,
+    position: usize,
+    playing: bool,
+}
+
+impl PreviewShared {
+    fn stop(&self) {
+        let mut playback = self.playback.lock().unwrap();
+        playback.playing = false;
+        playback.position = 0;
+    }
+
+    fn render(&self, data: &mut [f32], channels: usize) {
+        let Ok(mut playback) = self.playback.try_lock() else {
+            data.fill(0.0);
+            return;
+        };
+        let PreviewPlayback { frames, position, playing } = &mut *playback;
+        let Some(frames) = frames.as_deref().filter(|_| *playing) else {
+            data.fill(0.0);
+            return;
+        };
+        let volume = f32::from_bits(self.volume_bits.load(Ordering::Relaxed));
+        let looping = self.looping.load(Ordering::Relaxed);
+        // Keep the cursor and playing flag under the same guard as Stop.
+        *playing = fill_preview_block(data, channels, frames, volume, looping, position);
+    }
 }
 
 type PreviewLoad = mpsc::Receiver<Result<Arc<[StereoFrame]>, String>>;
@@ -132,27 +161,7 @@ impl SamplePreviewer {
         let stream = device
             .build_output_stream(
                 config.config(),
-                move |data: &mut [f32], _| {
-                    data.fill(0.0);
-                    if !shared.playing.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    let Ok(guard) = shared.buffer.try_lock() else { return };
-                    let Some(frames) = guard.as_ref() else { return };
-                    let volume = f32::from_bits(shared.volume_bits.load(Ordering::Relaxed));
-                    let looping = shared.looping.load(Ordering::Relaxed);
-                    let mut position = shared.position.load(Ordering::Relaxed);
-                    let playing = fill_preview_block(
-                        data,
-                        channels,
-                        frames,
-                        volume,
-                        looping,
-                        &mut position,
-                    );
-                    shared.position.store(position, Ordering::Relaxed);
-                    shared.playing.store(playing, Ordering::Relaxed);
-                },
+                move |data: &mut [f32], _| shared.render(data, channels),
                 move |_error| {
                     stream_error.store(true, Ordering::Release);
                 },
@@ -203,9 +212,8 @@ impl SamplePreviewer {
     }
 
     fn stop(&mut self) {
-        self.shared.playing.store(false, Ordering::Relaxed);
         self.loading = None;
-        self.shared.position.store(0, Ordering::Relaxed);
+        self.shared.stop();
     }
 
     /// Stop and forget the named item (project switch or a missing preview).
@@ -233,7 +241,7 @@ impl SamplePreviewer {
     }
 
     fn is_playing(&self) -> bool {
-        self.shared.playing.load(Ordering::Relaxed)
+        self.shared.playback.lock().unwrap().playing
     }
 
     fn is_loading(&self) -> bool {
@@ -248,7 +256,7 @@ impl SamplePreviewer {
     fn poll(&mut self) -> bool {
         if self.stream_error.swap(false, Ordering::AcqRel) {
             self.stream = None;
-            self.shared.playing.store(false, Ordering::Relaxed);
+            self.stop();
             self.error = Some("audio output stopped; press PLAY to retry".into());
         }
         if let Some((path, receiver)) = &self.loading {
@@ -256,18 +264,18 @@ impl SamplePreviewer {
                 Ok(Ok(frames)) => {
                     let peaks = native_sample_peaks(&frames);
                     let length = frames.len();
-                    if let Ok(mut slot) = self.shared.buffer.lock() {
-                        *slot = Some(frames);
-                    }
-                    self.shared.position.store(0, Ordering::Relaxed);
-                    self.shared.playing.store(true, Ordering::Relaxed);
+                    let old = std::mem::replace(&mut *self.shared.playback.lock().unwrap(), PreviewPlayback {
+                        frames: Some(frames),
+                        position: 0,
+                        playing: true,
+                    });
+                    drop(old);
                     self.peaks = Some((path.clone(), peaks, length));
                     self.loading = None;
                 }
                 Ok(Err(error)) => {
                     self.error = Some(error);
                     self.loading = None;
-                    self.shared.playing.store(false, Ordering::Relaxed);
                 }
                 Err(TryRecvError::Empty) => return true,
                 Err(TryRecvError::Disconnected) => {
@@ -284,7 +292,7 @@ impl SamplePreviewer {
     fn progress_fraction(&self) -> Option<f32> {
         let (_, _, length) = self.peaks.as_ref()?;
         let length = (*length).max(1) as f32;
-        Some((self.shared.position.load(Ordering::Relaxed) as f32 / length).clamp(0.0, 1.0))
+        Some((self.shared.playback.lock().unwrap().position as f32 / length).clamp(0.0, 1.0))
     }
 
     /// Playback position as a fraction of the auditioned file.
@@ -878,16 +886,13 @@ impl Studio {
     /// raw sample file when no preview has been generated (one-shots/loops).
     /// This never touches the project, history or audio graph.
     fn start_factory_preview(&mut self, id: &str, name: &str, fallback: Option<PathBuf>) {
-        let item = self.factory.preview_item(id).cloned();
-        let generated = item.as_ref().and_then(|item| self.factory.preview_file(item));
+        let generated = self.factory.preview_item(id)
+            .filter(|item| !item.silent)
+            .and_then(|item| self.factory.preview_file(item));
         if let Some(path) = generated.filter(|path| path.is_file()) {
             self.factory.previewer.set_volume(self.factory.volume);
             self.factory.previewer.play_track(path, id.to_string(), name.to_string());
-            if item.is_some_and(|item| item.silent) {
-                self.status = format!("Previewing {name} · this preview is silent; check the source");
-            } else {
-                self.status = format!("Previewing {name}");
-            }
+            self.status = format!("Previewing {name}");
             return;
         }
         if let Some(path) = fallback {
@@ -1547,14 +1552,66 @@ mod factory_tests {
             path: path.clone(),
         });
         previewer.peaks = Some((path, Arc::from(vec![0.1_f32; 100]), 100));
-        previewer.shared.position.store(40, Ordering::Relaxed);
+        previewer.shared.playback.lock().unwrap().position = 40;
         assert_eq!(previewer.progress_fraction(), Some(0.4));
         previewer.set_loop(true);
         assert!(previewer.loop_enabled());
         previewer.stop();
-        assert_eq!(previewer.shared.position.load(Ordering::Relaxed), 0);
+        assert_eq!(previewer.shared.playback.lock().unwrap().position, 0);
         assert!(!previewer.is_playing());
         assert!(previewer.track().is_some(), "STOP keeps the item named for PLAY");
+    }
+
+    #[test]
+    fn stopping_wins_over_an_in_flight_preview_callback() {
+        let previewer = SamplePreviewer::default();
+        let shared = &previewer.shared;
+        // Hold the same guard a callback takes while it renders a block.
+        let mut in_flight = shared.playback.lock().unwrap();
+        in_flight.playing = true;
+        in_flight.frames = Some(Arc::from([StereoFrame { left: 1.0, right: 1.0 }; 8]));
+        let (stopping, started) = mpsc::channel();
+        let (stopped, done) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                stopping.send(()).unwrap();
+                shared.stop();
+                stopped.send(()).unwrap();
+            });
+            started.recv().unwrap();
+            let completed_before_callback = done.recv_timeout(Duration::from_millis(50));
+            in_flight.position = 4;
+            in_flight.playing = true;
+            drop(in_flight);
+            assert_eq!(completed_before_callback, Err(mpsc::RecvTimeoutError::Timeout));
+            done.recv().unwrap();
+        });
+        let mut output = [1.0; 4];
+        shared.render(&mut output, 2);
+        assert_eq!(output, [0.0; 4]);
+        assert_eq!(shared.playback.lock().unwrap().position, 0);
+        assert!(!previewer.is_playing());
+    }
+
+    #[test]
+    fn escape_cancels_a_preview_even_when_its_decode_is_ready() {
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(44_100);
+        let (send, receive) = mpsc::channel();
+        studio.factory.previewer.loading = Some((PathBuf::from("preview.ogg"), receive));
+        send.send(Ok(Arc::from([StereoFrame { left: 1.0, right: 1.0 }]))).unwrap();
+        let _ = ctx.run(egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        }, |ctx| studio.poll_factory(ctx));
+        assert!(!studio.factory.previewer.is_active());
+        assert_eq!(studio.status, "Preview stopped");
     }
 
     #[test]

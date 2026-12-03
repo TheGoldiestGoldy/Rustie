@@ -22,7 +22,7 @@ use crate::content::is_contained;
 /// Folder under the content root that holds previews and the manifest.
 pub const PREVIEW_DIR: &str = "previews";
 /// Bump when the renderer, phrase data or codec settings change.
-pub const RENDERER_VERSION: &str = "22a-render-1";
+pub const RENDERER_VERSION: &str = "22a-render-2";
 /// Version of the original demo phrases in `tools/content/demo-phrases`.
 pub const PHRASE_VERSION: &str = "am100-2bar-v1";
 /// Encoder identity written into every manifest record.

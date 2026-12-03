@@ -21,13 +21,14 @@ use daw_core::preview::{
     kit_id, native_kit_id, native_preset_id, parse_role, preview_rel_path, role_for_asset,
     role_for_family, role_for_native_preset, sha256_file,
 };
+use daw_core::sfz::Trigger;
 
 use crate::arrangement_schedule::ArrangementSchedule;
 use crate::drum_rack::{DrumRackParams, DrumRackShared};
 use crate::engine::EngineCommand;
 use crate::graph::{GraphBuilder, NodeSpec, Source, StereoFrame};
 use crate::multisample::{
-    LoadProgress, MultiSamplerInstrument, MultiSamplerShared, load_multisample,
+    LoadProgress, MultiSampleSet, MultiSamplerInstrument, MultiSamplerShared, load_multisample,
 };
 use crate::native::{NativeKind, NativeParamStore, build_native_instrument};
 use crate::render_offline;
@@ -41,6 +42,7 @@ const PREVIEW_MASTER: u32 = 2;
 const PREVIEW_GAIN: f32 = 0.5;
 /// Target peak for non-silent previews.
 pub const TARGET_PEAK_DBFS: f32 = -6.0;
+const SILENCE_PEAK: f32 = 1.0e-6;
 /// Short edge fades avoid clicks without eating a musical attack.
 const MUSICAL_FADE_IN_S: f32 = 0.005;
 const MUSICAL_FADE_OUT_S: f32 = 0.020;
@@ -134,7 +136,6 @@ pub struct RenderedPreview {
     pub pcm: Vec<f32>,
     pub duration_s: f32,
     pub peak_dbfs: f32,
-    pub silent: bool,
     pub phrase_id: String,
     pub pcm_sha256: String,
 }
@@ -582,10 +583,10 @@ pub fn render_candidate(
         }
         _ => {
             let role = candidate.item.role;
-            let phrase = phrase_for(role)?;
+            let mut phrase = phrase_for(role)?;
+            let source = build_source(candidate, rate, &mut phrase)?;
             let drum_notes = drum_note_map(candidate);
             let events = phrase_events(&phrase, rate, &drum_notes)?;
-            let source = build_source(candidate, rate)?;
             let mut builder = GraphBuilder::new(rate);
             let mut node = NodeSpec::midi(PREVIEW_NODE);
             node.source = source;
@@ -610,7 +611,11 @@ pub fn render_candidate(
     }
 }
 
-fn build_source(candidate: &PreviewCandidate, rate: u32) -> Result<Source, String> {
+fn build_source(
+    candidate: &PreviewCandidate,
+    rate: u32,
+    phrase: &mut DemoPhrase,
+) -> Result<Source, String> {
     match &candidate.source {
         PreviewSource::NativePreset { kind, values, .. } => {
             let store = NativeParamStore::new(values);
@@ -622,6 +627,7 @@ fn build_source(candidate: &PreviewCandidate, rate: u32) -> Result<Source, Strin
             let progress = LoadProgress::default();
             let set = load_multisample(sfz, Some(boundary), &progress)
                 .map_err(|error| format!("Load {}: {error}", sfz.display()))?;
+            fit_multisample_phrase(phrase, &set)?;
             let shared = MultiSamplerShared::new(&daw_core::MultiSamplerState::default());
             Ok(Source::SoundFont {
                 instrument: Box::new(MultiSamplerInstrument::new(rate, Arc::new(set), shared)),
@@ -682,6 +688,96 @@ fn build_source(candidate: &PreviewCandidate, rate: u32) -> Result<Source, Strin
         }
         PreviewSource::Sample { .. } => Err("sample candidates do not use a graph".into()),
     }
+}
+
+/// Keep the phrase in its original register when playable, otherwise prefer a
+/// single octave shift. Narrow or sparse instruments need individual notes
+/// folded to the nearest mapped key. Match the loaded zones rather than the
+/// SFZ's advertised range: unavailable samples are absent from this set.
+fn fit_multisample_phrase(phrase: &mut DemoPhrase, set: &MultiSampleSet) -> Result<(), String> {
+    let mut keys = [const { Vec::new() }; 128];
+    for zone in &set.zones {
+        let region = &zone.region;
+        if region.on_cc64.is_some()
+            || region.locc64 != 0
+            || region
+                .sw_last
+                .is_some_and(|switch| Some(switch) != set.sw_default)
+            || region.trigger == Trigger::Legato
+        {
+            continue;
+        }
+        for key in region.lokey..=region.hikey.min(127) {
+            if !set
+                .sw_range
+                .is_some_and(|(lo, hi)| (lo..=hi).contains(&key))
+            {
+                keys[usize::from(key)].push(region);
+            }
+        }
+    }
+    let playable: Vec<_> = keys
+        .iter()
+        .enumerate()
+        .filter(|(_, zones)| !zones.is_empty())
+        .collect();
+    if playable.is_empty() {
+        return Err(format!(
+            "{} has no playable keys at its default articulation",
+            set.name
+        ));
+    }
+    let octave = (-10_i16..=10)
+        .max_by_key(|octave| {
+            let hits = phrase
+                .notes
+                .iter()
+                .filter(|note| {
+                    let DemoPitch::Midi(pitch) = note.pitch else {
+                        return false;
+                    };
+                    let shifted = i16::from(pitch) + 12 * octave;
+                    (0..128).contains(&shifted) && !keys[shifted as usize].is_empty()
+                })
+                .count();
+            (hits, -octave.abs(), *octave)
+        })
+        .unwrap();
+    for note in &mut phrase.notes {
+        let DemoPitch::Midi(pitch) = &mut note.pitch else {
+            continue;
+        };
+        let desired = i16::from(*pitch) + 12 * octave;
+        let &(key, zones) = playable
+            .iter()
+            .min_by_key(|(key, _)| (desired - *key as i16).abs())
+            .unwrap();
+        *pitch = key as u8;
+        if !zones
+            .iter()
+            .any(|zone| zone.velocity_gain(note.velocity).is_some())
+        {
+            note.velocity = (1_u8..=127)
+                .filter(|&velocity| {
+                    zones
+                        .iter()
+                        .any(|zone| zone.velocity_gain(velocity).is_some())
+                })
+                .min_by_key(|velocity| velocity.abs_diff(note.velocity))
+                .ok_or_else(|| format!("{} has no playable velocity for key {key}", set.name))?;
+        }
+    }
+    // Narrow mappings can collapse chord tones onto one key. Emit only one
+    // note-on for that key at the same beat, so note-off releases it cleanly.
+    let mut last_beat = [None; 128];
+    phrase.notes.retain(|note| {
+        let DemoPitch::Midi(pitch) = note.pitch else {
+            return true;
+        };
+        let last = &mut last_beat[usize::from(pitch)];
+        last.replace(note.beat) != Some(note.beat)
+    });
+    Ok(())
 }
 
 fn phrase_events(
@@ -836,28 +932,46 @@ fn finish(mut pcm: Vec<f32>, rate: u32, phrase_id: String) -> Result<RenderedPre
     let peak = pcm
         .iter()
         .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
-    let silent = peak <= 1.0e-6;
-    let peak_dbfs = if silent {
-        -120.0
-    } else {
-        let target = 10.0_f32.powf(TARGET_PEAK_DBFS / 20.0);
-        let gain = target / peak;
-        for sample in &mut pcm {
-            *sample = (*sample * gain).clamp(-1.0, 1.0);
-        }
-        20.0 * (target.max(1.0e-30)).log10()
-    };
+    if peak <= SILENCE_PEAK {
+        return Err("preview rendered silence".into());
+    }
+    let target = 10.0_f32.powf(TARGET_PEAK_DBFS / 20.0);
+    let gain = target / peak;
+    for sample in &mut pcm {
+        *sample = (*sample * gain).clamp(-1.0, 1.0);
+    }
     let frames = pcm.len() / 2;
     let duration_s = frames as f32 / rate as f32;
     let pcm_sha256 = hash_samples(&pcm);
     Ok(RenderedPreview {
         pcm,
         duration_s,
-        peak_dbfs,
-        silent,
+        peak_dbfs: TARGET_PEAK_DBFS,
         phrase_id,
         pcm_sha256,
     })
+}
+
+/// Verify that the file on disk actually decodes to non-silent audio.
+pub fn verify_preview_audio(path: &Path) -> Result<(), String> {
+    let Source::Samples { frames, .. } =
+        crate::decode_to_source(path, 48_000, 0).map_err(|error| error.to_string())?
+    else {
+        return Err("preview did not decode to samples".into());
+    };
+    if frames
+        .iter()
+        .any(|frame| !frame.left.is_finite() || !frame.right.is_finite())
+    {
+        return Err("preview contains non-finite samples".into());
+    }
+    if !frames
+        .iter()
+        .any(|frame| frame.left.abs().max(frame.right.abs()) > SILENCE_PEAK)
+    {
+        return Err("preview decodes to silence".into());
+    }
+    Ok(())
 }
 
 fn hash_samples(pcm: &[f32]) -> String {
@@ -935,6 +1049,50 @@ pub fn write_preview_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_sfz_ranges_and_velocity_layers_render_audible_previews() {
+        let root =
+            std::env::temp_dir().join(format!("rusty-preview-narrow-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut wav = hound::WavWriter::create(
+            root.join("whistle.wav"),
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for frame in 0..4_800 {
+            wav.write_sample(((frame as f32 * 0.1).sin() * 20_000.0) as i16)
+                .unwrap();
+        }
+        wav.finalize().unwrap();
+        let sfz = root.join("whistle.sfz");
+        std::fs::write(
+            &sfz,
+            "<region> sample=whistle.wav lokey=60 hikey=61 lovel=100 hivel=110",
+        )
+        .unwrap();
+        let candidate = PreviewCandidate {
+            item: PreviewItem {
+                role: PreviewRole::Lead,
+                ..PreviewItem::default()
+            },
+            source: PreviewSource::Multisample {
+                sfz,
+                boundary: root.clone(),
+            },
+            source_hash: String::new(),
+        };
+        let rendered = render_candidate(&candidate, 48_000);
+        std::fs::remove_dir_all(&root).unwrap();
+        let rendered = rendered.unwrap();
+        assert_eq!(rendered.duration_s, MUSICAL_PREVIEW_SECONDS);
+        assert!(rendered.pcm.iter().any(|sample| sample.abs() > 0.4));
+    }
 
     #[test]
     fn embedded_phrases_cover_every_musical_role_and_last_four_point_eight_seconds() {
@@ -1066,7 +1224,7 @@ mod tests {
     }
 
     #[test]
-    fn normalization_hits_minus_six_and_silence_stays_silent() {
+    fn normalization_hits_minus_six_and_rejects_silence() {
         let mut pcm = vec![0.0_f32; 2_000];
         for frame in pcm.as_chunks_mut::<2>().0 {
             frame[0] = 0.25;
@@ -1080,10 +1238,11 @@ mod tests {
                 .fold(0.0_f32, |peak, s| peak.max(s.abs()))
                 .log10();
         assert!((measured - TARGET_PEAK_DBFS).abs() < 0.01, "{measured}");
-        assert!(!rendered.silent);
-        let silent = finish(vec![0.0; 2_000], 48_000, "x".into()).unwrap();
-        assert!(silent.silent);
-        assert_eq!(silent.peak_dbfs, -120.0);
+        assert!(
+            finish(vec![0.0; 2_000], 48_000, "x".into())
+                .unwrap_err()
+                .contains("silence")
+        );
     }
 
     #[test]
