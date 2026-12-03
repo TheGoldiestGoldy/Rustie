@@ -2,9 +2,9 @@
 use super::SettingsSection;
 use std::{collections::BTreeMap, sync::LazyLock};
 
-const HOVER_CALLS: &[(&[&str], &[&str])] =
+const HOVER_HELP: &[(&str, &str)] =
     include!(concat!(env!("OUT_DIR"), "/hover_help_index.rs"));
-const REGION_HELP: &[(&[&str], &[&str])] =
+const REGION_HELP: &[(&str, &str)] =
     include!(concat!(env!("OUT_DIR"), "/region_help_index.rs"));
 const MANUAL: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/manual_index.rs"));
 pub(super) const MANUAL_URL: &str = "https://thegoldiestgoldy.github.io/Rusty/manual/";
@@ -71,8 +71,6 @@ const SHORTCUTS: &[(&str, &str)] = &[
 // Explanations for live text with no build-time string: keep project paths,
 // current values, error strings and names of installed plug-ins out of the index.
 const LIVE_HELP: &[(&str, &str)] = &[
-    ("Beats per bar", "Set how many beats are in each bar. Drag, scroll or click the time signature."),
-    ("Beat value", "Set the note value for one beat (such as a quarter note). Drag, scroll or click the time signature."),
     ("Mute", "Silence this track. Its clips stay in place."),
     ("Solo", "Hear only soloed tracks. Several tracks can be soloed."),
     ("Output peak", "Shows the current left and right master output peaks."),
@@ -101,13 +99,14 @@ pub(super) static SEARCH: LazyLock<SearchIndex> = LazyLock::new(|| {
         title, body, destination: Destination::Shortcut,
     });
     let mut seen = std::collections::BTreeSet::new();
-    let hover = HOVER_CALLS.iter().chain(REGION_HELP).flat_map(|&(titles, bodies)| {
-        titles.iter().flat_map(move |&title| {
-            let bodies = if bodies.is_empty() { &[""][..] } else { bodies };
-            bodies.iter().map(move |&body| (title, body))
-        })
-    }).filter(|pair| seen.insert(*pair)).map(|(title, body)| Entry {
+    let signature = super::TIME_SIGNATURE_HELP.into_iter()
+        .flat_map(|(title, bodies)| bodies.into_iter().map(move |body| (title, body)));
+    let hover = HOVER_HELP.iter().chain(REGION_HELP).copied().chain(signature)
+        .filter(|pair| seen.insert(*pair)).map(|(title, body)| Entry {
         title, body, destination: Destination::Explanation,
+    });
+    let drivers = super::AUDIO_DRIVER_CHOICES.into_iter().map(|(_, title, body)| Entry {
+        title, body, destination: Destination::Setting(SettingsSection::Audio, Some(title)),
     });
     let effects = super::BUILTIN_EFFECTS.into_iter().map(|kind| Entry {
         title: kind.label(),
@@ -125,7 +124,7 @@ pub(super) static SEARCH: LazyLock<SearchIndex> = LazyLock::new(|| {
         destination: Destination::Explanation,
     });
     let live = LIVE_HELP.iter().map(|&(title, body)| Entry { title, body, destination: Destination::Explanation });
-    SearchIndex::new(controls.chain(pages).chain(shortcuts).chain(hover).chain(effects)
+    SearchIndex::new(controls.chain(drivers).chain(pages).chain(shortcuts).chain(hover).chain(effects)
         .chain(presets).chain(lnf).chain(live).chain(manuals))
 });
 
@@ -231,19 +230,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn generated_index_tracks_every_hover_help_call() {
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let count = std::fs::read_dir(src).unwrap().map(|file| file.unwrap().path())
-            .filter(|file| file.extension().is_some_and(|ext| ext == "rs"))
-            .map(|file| {
-                let source = std::fs::read_to_string(file).unwrap();
-                source.lines().filter(|line| !line.trim_start().starts_with("//"))
-                    .map(|line| line.matches(concat!(".", "help(")).count()
-                        - line.matches(concat!(".", "help()")).count())
-                    .sum::<usize>()
-            })
-            .sum::<usize>();
-        assert_eq!(HOVER_CALLS.len(), count);
+    fn generated_hover_explanations_have_titles_and_bodies() {
+        assert!(HOVER_HELP.iter().chain(REGION_HELP)
+            .all(|(title, body)| !title.trim().is_empty() && !body.trim().is_empty()));
+        assert!(SEARCH.entries.iter()
+            .filter(|entry| entry.destination == Destination::Explanation)
+            .all(|entry| !entry.title.is_empty() && !entry.body.is_empty()));
+    }
+
+    #[test]
+    fn settings_search_preserves_transport_help_pairs() {
+        for (title, body) in [
+            ("PLAY", "Play from the playhead. Key: Space."),
+            ("PAUSE", "Pause here. Key: Space."),
+        ] {
+            let explanations: Vec<_> = SEARCH.entries.iter().filter(|entry| entry.title == title)
+                .map(|entry| entry.body).collect();
+            assert_eq!(explanations, [body]);
+        }
+    }
+
+    #[test]
+    fn settings_search_finds_authored_beat_and_driver_help() {
+        assert!(SEARCH.find("longer beat").into_iter().any(|i| {
+            let entry = SEARCH.entries[i];
+            entry.title == "BEAT VALUE" && entry.body == "Longer beat: 1/8 to 1/4."
+        }));
+        let driver = SEARCH.entries[SEARCH.find("alsa")[0]];
+        assert_eq!(driver.destination, Destination::Setting(SettingsSection::Audio, Some("ALSA")));
+        assert!(driver.body.contains("card must be free"));
     }
 
     #[test]
@@ -279,7 +294,7 @@ mod tests {
         }
         measurements.sort_unstable();
         let p95 = measurements[measurements.len() * 95 / 100];
-        eprintln!("2,000 entries, 800 queries: p95={p95:?}, max={:?}", measurements.last().unwrap());
+        eprintln!("2,000 rows (repeated shipped entries), 800 warm lookups: p95={p95:?}, sample max={:?}", measurements.last().unwrap());
         assert!(p95 < std::time::Duration::from_millis(5));
     }
 }

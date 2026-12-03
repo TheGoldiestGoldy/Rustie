@@ -79,10 +79,47 @@ impl HelpCalls<'_> {
     }
 
     fn tail(&self, block: &syn::Block) -> Vec<String> {
-        match block.stmts.last() {
-            Some(syn::Stmt::Expr(expr, None)) => self.text(expr),
-            _ => Vec::new(),
+        block_tail(block).map_or_else(Vec::new, |expr| self.text(expr))
+    }
+
+    fn write_pairs(&mut self, title: &Expr, body: &Expr, region: bool) {
+        // Two branches controlled by the same condition describe the same
+        // widget state. Pair corresponding arms before extracting strings.
+        if let (Expr::If(title), Expr::If(body)) = (title, body)
+            && title.cond == body.cond
+        {
+            if let (Some(title), Some(body)) = (
+                block_tail(&title.then_branch),
+                block_tail(&body.then_branch),
+            ) {
+                self.write_pairs(title, body, region);
+            }
+            if let (Some((_, title)), Some((_, body))) = (&title.else_branch, &body.else_branch) {
+                self.write_pairs(title, body, region);
+            }
+            return;
         }
+        let titles = self.text(title);
+        let bodies = self.text(body);
+        let output = if region {
+            &mut self.regions
+        } else {
+            &mut self.output
+        };
+        for title in titles {
+            for body in &bodies {
+                if !title.trim().is_empty() && !body.trim().is_empty() {
+                    writeln!(*output, "({title:?}, {body:?}),").unwrap();
+                }
+            }
+        }
+    }
+}
+
+fn block_tail(block: &syn::Block) -> Option<&Expr> {
+    match block.stmts.last() {
+        Some(syn::Stmt::Expr(expr, None)) => Some(expr),
+        _ => None,
     }
 }
 
@@ -92,9 +129,7 @@ impl<'ast> Visit<'ast> for HelpCalls<'_> {
         // zero-argument SettingsSection::help is a metadata accessor.
         if call.method == "help" && call.args.len() == 2 {
             let mut args = call.args.iter();
-            let titles = self.text(args.next().unwrap());
-            let bodies = self.text(args.next().unwrap());
-            writeln!(self.output, "(&{titles:?}, &{bodies:?}),").unwrap();
+            self.write_pairs(args.next().unwrap(), args.next().unwrap(), false);
         }
         syn::visit::visit_expr_method_call(self, call);
     }
@@ -117,9 +152,7 @@ impl<'ast> Visit<'ast> for HelpCalls<'_> {
         if let Some((title, body)) = positions
             && let (Some(title), Some(body)) = (call.args.get(title), call.args.get(body))
         {
-            let titles = self.text(title);
-            let bodies = self.text(body);
-            writeln!(self.regions, "(&{titles:?}, &{bodies:?}),").unwrap();
+            self.write_pairs(title, body, true);
         }
         syn::visit::visit_expr_call(self, call);
     }

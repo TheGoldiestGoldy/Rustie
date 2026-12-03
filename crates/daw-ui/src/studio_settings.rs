@@ -9,6 +9,11 @@ use studio_settings_search::{Destination, Entry, MANUAL_URL, SEARCH};
 
 /// Fixed rates offered in Settings > AUDIO (AUTO follows the sound server).
 const SETTINGS_SAMPLE_RATES: [u32; 4] = [44_100, 48_000, 88_200, 96_000];
+const AUDIO_DRIVER_CHOICES: [(Backend, &str, &str); 3] = [
+    (Backend::Alsa, "ALSA", "Talks to the sound card directly. Lowest delay, but the card must be free."),
+    (Backend::PulseAudio, "PULSEAUDIO", "Plays through the desktop sound server. Works alongside other apps."),
+    (Backend::Jack, "PIPEWIRE-JACK", "Plays through JACK or PipeWire-JACK. The server sets the rate and buffer."),
+];
 /// Autosave counts offered in Settings > GENERAL.
 const AUTOSAVE_KEEP_CHOICES: [usize; 4] = [3, 5, 10, 20];
 
@@ -505,16 +510,12 @@ impl Studio {
         ui.add_space(4.0);
         let mut backend = None;
         let driver = ui.horizontal(|ui| {
-            for (choice, label, help) in [
-                (Backend::Alsa, "ALSA", "Talks to the sound card directly. Lowest delay, but the card must be free."),
-                (Backend::PulseAudio, "PULSEAUDIO", "Plays through the desktop sound server. Works alongside other apps."),
-                (Backend::Jack, "PIPEWIRE-JACK", "Plays through JACK or PipeWire-JACK. The server sets the rate and buffer."),
-            ] {
-                if eg_key(ui, ("settings-driver", label), Vec2::new(128.0, 28.0), label,
+            for (choice, label, help) in AUDIO_DRIVER_CHOICES {
+                let key = eg_key(ui, ("settings-driver", label), Vec2::new(128.0, 28.0), label,
                     self.backend == choice, EgKeyStyle::Toggle)
-                    .help(label, help)
-                    .clicked()
-                {
+                    .help(label, help);
+                self.settings_anchor(ui, label, key.rect);
+                if key.clicked() {
                     backend = Some(choice);
                 }
             }
