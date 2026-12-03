@@ -1,6 +1,6 @@
 # Rusty Agent Report: 2026-12-02 / launch 22a factory sound previews
 
-> **Status:** Implemented on `launch/22a-factory-sound-previews`; independent QA, merge, broad catalog rendering and human listening remain open.
+> **Status:** Implemented on `launch/22a-factory-sound-previews`; independent QA, merge, packaging and human listening remain open.
 > **Workspace:** `/home/johnny/Projects/Rustie-wt/22a-factory-sound-previews`
 > **Agent and date:** DeepSeek Flash V4.1-1017 (runtime id `deepseek-ai/DeepSeek-V4.1-Flash-1017`), 2026-12-02 UTC
 
@@ -48,7 +48,7 @@ The fixture batch produced 9 files (503 KB): 8 musical 4.8 s previews, one 2.8 s
 
 ## 4. Known issues and limitations
 
-- Broad catalog rendering was **not** run. Only the 9-item fixture set and two native drum-kit previews were rendered. Full factory estimate from catalog counts is roughly 75–120 MB.
+- Full isolated catalog render: 1,381 candidates, 0 remaining failed, 50.0 MB; `--check` reported 1,381 OK, 0 stale or missing. First pass exposed 20 WAVs with 20-byte PCM headers; the preview renderer now reuses the existing multisample WAV fallback. User content was not modified.
 - No human listening. The development Xvfb output could not open a float stream, so musical quality, relative loudness and instrument-specific balance are unjudged. The owner must listen on the AIR 192|6.
 - Previews are not packaged with the core content set; packaging belongs to brief 28.
 - The player is a pinned overlay at the bottom of the Library. At 1280x800 it remains visible without hiding the credits button, but can overlap a very long final detail line. The progress bar fills only while playing; stopped/error states show no fake progress.
@@ -78,4 +78,11 @@ The fixture batch produced 9 files (503 KB): 8 musical 4.8 s previews, one 2.8 s
 
 ## 7. Next-agent handoff
 
-Read `tools/content/PREVIEWS.md` first, then `crates/daw-core/src/preview.rs` for the manifest contract. Do not change project schema. Keep the 01a Library contract: single click selects/auditions, drag inserts; do not reintroduce `+ ADD`. If 01a PR #59 integrates first, reconcile `studio_browser.rs`/`studio_native_devices.rs` and keep the pinned player. Re-run the fixture renderer and `cargo test --workspace --locked` after any merge. Broad generation is a separate authorized batch; do not claim full catalog coverage or human acceptance.
+Read `tools/content/PREVIEWS.md` first, then `crates/daw-core/src/preview.rs` for the manifest contract. Do not change project schema. Keep the 01a Library contract: single click selects/auditions, drag inserts; do not reintroduce `+ ADD`. If 01a PR #59 integrates first, reconcile `studio_browser.rs`/`studio_native_devices.rs` and keep the pinned player. Re-run the fixture renderer and `cargo test --workspace --locked` after any merge. Preserve the isolated catalog result; do not claim human acceptance or release packaging.
+
+## Follow-up verification (3 December 2026)
+
+- Content builds invoke the renderer for all installed packs and native presets; renderer failure fails the build. Packaging must include the resulting preview directory.
+- Preview fingerprints include the actual phrase data; tests cover changed phrase data, invalid pack rejection, build failure propagation and 20-byte PCM WAV headers.
+- Found, not fixed: `decode_to_source` still rejects the 20 Darbuka WAVs in the general audio import path; the preview fallback is deliberately scoped here.
+- Musical phrases are 4.8 seconds: two bars of 4/4 at the specified 100 BPM cannot also satisfy the brief’s separate 2–4 second target. One-shot truncation remains 12 seconds. The discrepancy remains explicit and needs product review.

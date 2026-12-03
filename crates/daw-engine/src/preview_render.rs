@@ -496,6 +496,32 @@ pub fn all_candidates(library: &ContentLibrary) -> Vec<PreviewCandidate> {
     out
 }
 
+/// Reuse the instrument loader's WAV fallback for factory files whose PCM
+/// headers are accepted by common players but rejected by Symphonia.
+fn decode_preview_source(path: &Path, rate: u32) -> Result<Source, String> {
+    match crate::decode_to_source(path, rate, 0) {
+        Ok(source) => Ok(source),
+        Err(error) => {
+            let zone = crate::multisample::decode_zone_sample(path)
+                .map_err(|_| format!("Decode {}: {error}", path.display()))?;
+            let frames: Vec<_> = zone
+                .data
+                .chunks_exact(zone.channels)
+                .map(|samples| StereoFrame {
+                    left: f32::from(samples[0]) / 32768.0,
+                    right: f32::from(*samples.get(1).unwrap_or(&samples[0])) / 32768.0,
+                })
+                .collect();
+            let frames = crate::audio_file::resample_band_limited(&frames, zone.rate, rate)
+                .map_err(|error| format!("Resample {}: {error}", path.display()))?;
+            Ok(Source::Samples {
+                frames: frames.into(),
+                start_frame: 0,
+            })
+        }
+    }
+}
+
 fn pack_content_hash(pack: &InstalledPack) -> String {
     let mut hashes = pack
         .assets
@@ -532,8 +558,7 @@ pub fn render_candidate(
     }
     match &candidate.source {
         PreviewSource::Sample { path } => {
-            let source = crate::decode_to_source(path, rate, 0)
-                .map_err(|error| format!("Decode {}: {error}", path.display()))?;
+            let source = decode_preview_source(path, rate)?;
             let Source::Samples { frames, .. } = source else {
                 return Err(format!("{} did not decode to samples", path.display()));
             };
@@ -637,14 +662,10 @@ fn build_source(candidate: &PreviewCandidate, rate: u32) -> Result<Source, Strin
                 rack.pads[index].note = pad.note;
                 used[index] = true;
                 let frames = match &pad.source {
-                    PadSource::File(path) => {
-                        match crate::decode_to_source(path, rate, 0)
-                            .map_err(|error| format!("Decode {}: {error}", path.display()))?
-                        {
-                            Source::Samples { frames, .. } => frames,
-                            _ => continue,
-                        }
-                    }
+                    PadSource::File(path) => match decode_preview_source(path, rate)? {
+                        Source::Samples { frames, .. } => frames,
+                        _ => continue,
+                    },
                     PadSource::Factory { kit, voice } => {
                         let rendered = crate::drum_synth::render_factory_voice(kit, voice, rate)
                             .ok_or_else(|| format!("Render factory voice {kit}/{voice}"))?;
@@ -994,6 +1015,36 @@ mod tests {
             candidate.fingerprint(),
             candidate.fingerprint_with_phrase_data(&format!("{data} "))
         );
+    }
+
+    #[test]
+    fn preview_accepts_twenty_byte_pcm_format_chunk() {
+        let path =
+            std::env::temp_dir().join(format!("rusty-preview-pcm-{}.wav", std::process::id()));
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&44_u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&20_u32.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1_u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&48_000_u32.to_le_bytes());
+        wav.extend_from_slice(&96_000_u32.to_le_bytes());
+        wav.extend_from_slice(&2_u16.to_le_bytes());
+        wav.extend_from_slice(&16_u16.to_le_bytes());
+        wav.extend_from_slice(&[0; 4]);
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&4_u32.to_le_bytes());
+        wav.extend_from_slice(&[0, 64, 0, 192]);
+        std::fs::write(&path, wav).unwrap();
+        let source = decode_preview_source(&path, 48_000).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let Source::Samples { frames, .. } = source else {
+            panic!("expected samples")
+        };
+        assert_eq!(frames.len(), 2);
+        assert!(frames[0].left > 0.4 && frames[1].left < -0.4);
+        assert_eq!(frames[0].left, frames[0].right);
     }
 
     #[test]

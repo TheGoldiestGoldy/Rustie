@@ -105,9 +105,7 @@ individual durations: eight 4.8 s musical previews, one 2.8 s one-shot and one
 4.0 s loop.
 
 The installed catalog (15 packs) has 284 multisampled instruments, 16 kits,
-925 unique one-shots and 54 loops. At the observed file sizes, all factory
-previews plus all native presets are roughly 75–120 MB depending on one-shot
-lengths. This is generated data, not committed to Git.
+925 unique one-shots and 54 loops. An isolated full-catalog run produced 1,381 previews in 50.0 MB; output varies with installed content. This is generated data, not committed to Git.
 
 ## Roles and unknown content
 
