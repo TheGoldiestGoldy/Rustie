@@ -14,9 +14,9 @@
 
 use std::sync::OnceLock;
 
-use super::{NativeParamHandle, NativePreset, ParamFeed, mda_piano::decode_table};
+use super::{NativeParamHandle, ParamFeed, mda_piano::decode_table};
 use crate::instruments::Instrument;
-use daw_core::native_params::epiano::polyphony;
+use daw_core::native_params::epiano::{PRESETS, polyphony};
 
 const NVOICES: usize = 32;
 const SILENCE: f32 = 0.0001;
@@ -119,37 +119,6 @@ fn waves() -> &'static [i16] {
         table
     })
 }
-
-pub(super) const PRESETS: &[NativePreset] = &[
-    NativePreset {
-        name: "Default",
-        values: daw_core::native_params::epiano::DEFAULT_VALUES,
-    },
-    NativePreset {
-        name: "Bright",
-        values: &[
-            0.500, 0.500, 1.000, 0.800, 0.500, 0.650, 0.250, 0.500, 0.50, 0.500, 0.146, 0.500,
-        ],
-    },
-    NativePreset {
-        name: "Mellow",
-        values: &[
-            0.500, 0.500, 0.000, 0.000, 0.500, 0.650, 0.250, 0.500, 0.50, 0.500, 0.246, 0.000,
-        ],
-    },
-    NativePreset {
-        name: "Autopan",
-        values: &[
-            0.500, 0.500, 0.500, 0.500, 0.250, 0.650, 0.250, 0.500, 0.50, 0.500, 0.246, 0.000,
-        ],
-    },
-    NativePreset {
-        name: "Tremolo",
-        values: &[
-            0.500, 0.500, 0.500, 0.500, 0.750, 0.650, 0.250, 0.500, 0.50, 0.500, 0.246, 0.000,
-        ],
-    },
-];
 
 #[derive(Clone, Copy, Default)]
 struct Voice {

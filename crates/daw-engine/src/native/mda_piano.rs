@@ -13,9 +13,9 @@
 
 use std::sync::OnceLock;
 
-use super::{NativeParamHandle, NativePreset, ParamFeed};
+use super::{NativeParamHandle, ParamFeed};
 use crate::instruments::Instrument;
-use daw_core::native_params::piano::polyphony;
+use daw_core::native_params::piano::{PRESETS, polyphony};
 
 const NVOICES: usize = 32;
 const SILENCE: f32 = 0.0001;
@@ -72,55 +72,6 @@ const KEYGROUPS: [Keygroup; 15] = [
     kg(84, 85, 532295, 560192, 6011),
     kg(88, 89, 560194, 574121, 3414),
     kg(93, 999, 574123, 586343, 2399),
-];
-
-pub(super) const PRESETS: &[NativePreset] = &[
-    NativePreset {
-        name: "mda Piano",
-        values: daw_core::native_params::piano::DEFAULT_VALUES,
-    },
-    NativePreset {
-        name: "Plain Piano",
-        values: &[
-            0.500, 0.500, 0.500, 0.5, 0.751, 0.000, 0.452, 0.000, 0.000, 0.500, 0.000, 0.500,
-        ],
-    },
-    NativePreset {
-        name: "Compressed Piano",
-        values: &[
-            0.902, 0.399, 0.623, 0.5, 1.000, 0.331, 0.299, 0.499, 0.330, 0.500, 0.000, 0.500,
-        ],
-    },
-    NativePreset {
-        name: "Dance Piano",
-        values: &[
-            0.399, 0.251, 1.000, 0.5, 0.672, 0.124, 0.127, 0.249, 0.330, 0.500, 0.283, 0.667,
-        ],
-    },
-    NativePreset {
-        name: "Concert Piano",
-        values: &[
-            0.648, 0.500, 0.500, 0.5, 0.298, 0.602, 0.550, 0.850, 0.356, 0.500, 0.339, 0.660,
-        ],
-    },
-    NativePreset {
-        name: "Dark Piano",
-        values: &[
-            0.500, 0.602, 0.000, 0.5, 0.304, 0.200, 0.336, 0.651, 0.330, 0.500, 0.317, 0.500,
-        ],
-    },
-    NativePreset {
-        name: "School Piano",
-        values: &[
-            0.450, 0.598, 0.626, 0.5, 0.603, 0.500, 0.174, 0.331, 0.330, 0.500, 0.421, 0.801,
-        ],
-    },
-    NativePreset {
-        name: "Broken Piano",
-        values: &[
-            0.050, 0.957, 0.500, 0.5, 0.299, 1.000, 0.000, 0.500, 0.330, 0.450, 0.718, 0.000,
-        ],
-    },
 ];
 
 #[derive(Clone, Copy, Default)]

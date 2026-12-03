@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Original mda/JUCE metadata; see THIRD_PARTY_NOTICES.md for attribution.
 
-use super::{NativePage, NativeParamSpec, fmt_bipolar, fmt_percent};
+use super::{NativePage, NativeParamSpec, NativePreset, fmt_bipolar, fmt_percent};
 
 pub fn polyphony(value: f32) -> usize {
     (8 + (24.0 * value).round() as usize).clamp(8, 32)
@@ -96,4 +96,53 @@ pub const PAGES: &[NativePage] = &[
 /// Values of the original first factory preset; indices are stable.
 pub const DEFAULT_VALUES: &[f32] = &[
     0.500, 0.500, 0.500, 0.5, 0.803, 0.251, 0.376, 0.500, 0.330, 0.500, 0.246, 0.500,
+];
+
+pub const PRESETS: &[NativePreset] = &[
+    NativePreset {
+        name: "mda Piano",
+        values: DEFAULT_VALUES,
+    },
+    NativePreset {
+        name: "Plain Piano",
+        values: &[
+            0.500, 0.500, 0.500, 0.5, 0.751, 0.000, 0.452, 0.000, 0.000, 0.500, 0.000, 0.500,
+        ],
+    },
+    NativePreset {
+        name: "Compressed Piano",
+        values: &[
+            0.902, 0.399, 0.623, 0.5, 1.000, 0.331, 0.299, 0.499, 0.330, 0.500, 0.000, 0.500,
+        ],
+    },
+    NativePreset {
+        name: "Dance Piano",
+        values: &[
+            0.399, 0.251, 1.000, 0.5, 0.672, 0.124, 0.127, 0.249, 0.330, 0.500, 0.283, 0.667,
+        ],
+    },
+    NativePreset {
+        name: "Concert Piano",
+        values: &[
+            0.648, 0.500, 0.500, 0.5, 0.298, 0.602, 0.550, 0.850, 0.356, 0.500, 0.339, 0.660,
+        ],
+    },
+    NativePreset {
+        name: "Dark Piano",
+        values: &[
+            0.500, 0.602, 0.000, 0.5, 0.304, 0.200, 0.336, 0.651, 0.330, 0.500, 0.317, 0.500,
+        ],
+    },
+    NativePreset {
+        name: "School Piano",
+        values: &[
+            0.450, 0.598, 0.626, 0.5, 0.603, 0.500, 0.174, 0.331, 0.330, 0.500, 0.421, 0.801,
+        ],
+    },
+    NativePreset {
+        name: "Broken Piano",
+        values: &[
+            0.050, 0.957, 0.500, 0.5, 0.299, 1.000, 0.000, 0.500, 0.330, 0.450, 0.718, 0.000,
+        ],
+    },
 ];

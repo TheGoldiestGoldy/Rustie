@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Original mda/JUCE metadata; see THIRD_PARTY_NOTICES.md for attribution.
 
-use super::{NativePage, NativeParamSpec, fmt_bipolar, fmt_percent};
+use super::{NativePage, NativeParamSpec, NativePreset, fmt_bipolar, fmt_percent};
 
 pub fn polyphony(value: f32) -> usize {
     (1 + (31.0 * value).round() as usize).clamp(1, 32)
@@ -102,4 +102,35 @@ pub const PAGES: &[NativePage] = &[
 /// Values of the original first factory preset; indices are stable.
 pub const DEFAULT_VALUES: &[f32] = &[
     0.500, 0.500, 0.500, 0.500, 0.500, 0.650, 0.250, 0.500, 0.50, 0.500, 0.146, 0.000,
+];
+
+pub const PRESETS: &[NativePreset] = &[
+    NativePreset {
+        name: "Default",
+        values: DEFAULT_VALUES,
+    },
+    NativePreset {
+        name: "Bright",
+        values: &[
+            0.500, 0.500, 1.000, 0.800, 0.500, 0.650, 0.250, 0.500, 0.50, 0.500, 0.146, 0.500,
+        ],
+    },
+    NativePreset {
+        name: "Mellow",
+        values: &[
+            0.500, 0.500, 0.000, 0.000, 0.500, 0.650, 0.250, 0.500, 0.50, 0.500, 0.246, 0.000,
+        ],
+    },
+    NativePreset {
+        name: "Autopan",
+        values: &[
+            0.500, 0.500, 0.500, 0.500, 0.250, 0.650, 0.250, 0.500, 0.50, 0.500, 0.246, 0.000,
+        ],
+    },
+    NativePreset {
+        name: "Tremolo",
+        values: &[
+            0.500, 0.500, 0.500, 0.500, 0.750, 0.650, 0.250, 0.500, 0.50, 0.500, 0.246, 0.000,
+        ],
+    },
 ];

@@ -5,6 +5,7 @@ pub mod dx10;
 pub mod epiano;
 pub mod jx10;
 pub mod piano;
+pub mod presets;
 
 /// How a normalized parameter is shown to the user.
 pub type ParamFormatter = fn(f32) -> String;
@@ -17,6 +18,12 @@ pub struct NativeParamSpec {
     pub short: &'static str,
     pub help: &'static str,
     pub format: ParamFormatter,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct NativePreset {
+    pub name: &'static str,
+    pub values: &'static [f32],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -35,6 +42,27 @@ pub fn for_bank(bank: &str) -> Option<(&'static [NativeParamSpec], &'static [f32
         crate::FM1_BANK => Some((dx10::SPECS, dx10::DEFAULT_VALUES)),
         _ => None,
     }
+}
+
+/// The same factory presets used by the engine and device editor.
+pub fn presets_for_bank(bank: &str) -> Option<&'static [NativePreset]> {
+    match bank {
+        crate::PNO1_BANK => Some(piano::PRESETS),
+        crate::EPN1_BANK => Some(epiano::PRESETS),
+        crate::SYN1_BANK => Some(presets::JX10_PRESETS),
+        crate::FM1_BANK => Some(presets::DX10_PRESETS),
+        _ => None,
+    }
+}
+
+/// Match the editor's knob reset: a named preset, or the first if unknown.
+pub fn reset_values(bank: &str, name: &str) -> Option<&'static [f32]> {
+    let presets = presets_for_bank(bank)?;
+    presets
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(name.trim()))
+        .or_else(|| presets.first())
+        .map(|p| p.values)
 }
 
 // ------------------------------------------------------------ formatters

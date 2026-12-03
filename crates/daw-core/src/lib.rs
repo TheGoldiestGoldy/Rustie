@@ -18,6 +18,7 @@ pub mod multisampler;
 pub mod native_params;
 pub mod params;
 pub mod plugin_state;
+pub mod rack_params;
 pub mod sampler;
 pub mod sampler_params;
 pub mod scales;

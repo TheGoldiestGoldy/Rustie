@@ -429,7 +429,7 @@ pub fn track_params(track: &Track) -> Vec<ParamInfo> {
     if track.kind == TrackKind::Midi
         && let Some(instrument) = &track.instrument
     {
-        if instrument.bank == crate::LNF1_BANK && instrument.lnf1_params.is_some() {
+        if instrument.bank == crate::LNF1_BANK {
             params.extend(
                 crate::lnf1_params::PARAM_SPECS
                     .iter()
@@ -441,9 +441,11 @@ pub fn track_params(track: &Track) -> Vec<ParamInfo> {
                         default: spec.default,
                     }),
             );
-        } else if instrument.native_params.is_some()
-            && let Some((specs, defaults)) = crate::native_params::for_bank(&instrument.bank)
+        } else if let Some((specs, first_defaults)) =
+            crate::native_params::for_bank(&instrument.bank)
         {
+            let defaults = crate::native_params::reset_values(&instrument.bank, &instrument.preset)
+                .unwrap_or(first_defaults);
             let device = instrument
                 .native_device()
                 .map_or(instrument.bank.as_str(), |info| info.name);
@@ -681,6 +683,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn legacy_instruments_without_payload_expose_parameters_and_preset_resets() {
+        let mut track = Track::new(9, "Legacy", TrackKind::Midi);
+        track.instrument = Some(crate::BuiltinInstrument::new(crate::LNF1_BANK, "LNF-1"));
+        assert_eq!(
+            track_params(&track).len(),
+            2 + crate::lnf1_params::PARAM_COUNT
+        );
+        for bank in [
+            crate::PNO1_BANK,
+            crate::EPN1_BANK,
+            crate::SYN1_BANK,
+            crate::FM1_BANK,
+        ] {
+            track.instrument = Some(crate::BuiltinInstrument::new(bank, "unknown"));
+            let (specs, defaults) = crate::native_params::for_bank(bank).unwrap();
+            let actual = track_params(&track);
+            assert_eq!(actual.len(), 2 + specs.len());
+            assert_eq!(actual[2].default, defaults[0]);
+        }
+        track.instrument = Some(crate::BuiltinInstrument::new(crate::EPN1_BANK, " bRiGhT "));
+        let actual = track_params(&track);
+        assert_eq!(actual[2 + 2].default, 1.0, "Bright's hardness reset");
     }
 
     #[test]

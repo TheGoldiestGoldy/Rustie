@@ -13,9 +13,10 @@
 // the port sounds the same as the original.
 #![allow(clippy::approx_constant)]
 
-use super::{NativeParamHandle, ParamFeed, presets::DX10_PRESETS};
+use super::{NativeParamHandle, ParamFeed};
 use crate::instruments::Instrument;
 use daw_core::native_params::dx10::ratio;
+use daw_core::native_params::presets::DX10_PRESETS;
 
 const NVOICES: usize = 8;
 const SILENCE: f32 = 0.0003;

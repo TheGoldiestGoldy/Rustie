@@ -15,8 +15,9 @@
 
 use core::f32::consts::{PI, TAU};
 
-use super::{NativeParamHandle, ParamFeed, presets::JX10_PRESETS};
+use super::{NativeParamHandle, ParamFeed};
 use crate::instruments::Instrument;
+use daw_core::native_params::presets::JX10_PRESETS;
 
 const NVOICES: usize = 8;
 const SILENCE: f32 = 0.0001;

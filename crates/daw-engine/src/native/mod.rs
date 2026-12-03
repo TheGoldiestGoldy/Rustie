@@ -33,7 +33,6 @@ mod mda_dx10;
 mod mda_epiano;
 mod mda_jx10;
 mod mda_piano;
-mod presets;
 
 pub use drums::{DrumKitTone, DrumVoice, render_drum_voice};
 
@@ -141,10 +140,10 @@ impl NativeKind {
 
     pub fn presets(self) -> &'static [NativePreset] {
         match self {
-            Self::Piano => mda_piano::PRESETS,
-            Self::EPiano => mda_epiano::PRESETS,
-            Self::Poly => presets::JX10_PRESETS,
-            Self::Fm => presets::DX10_PRESETS,
+            Self::Piano => daw_core::native_params::piano::PRESETS,
+            Self::EPiano => daw_core::native_params::epiano::PRESETS,
+            Self::Poly => daw_core::native_params::presets::JX10_PRESETS,
+            Self::Fm => daw_core::native_params::presets::DX10_PRESETS,
         }
     }
 
@@ -190,13 +189,7 @@ impl NativeKind {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct NativePreset {
-    pub name: &'static str,
-    pub values: &'static [f32],
-}
-
-pub use daw_core::native_params::{NativePage, NativeParamSpec};
+pub use daw_core::native_params::{NativePage, NativeParamSpec, NativePreset, ParamFormatter};
 
 /// Lock-free parameter mailbox shared by the UI and one or more device
 /// instances (a track's monitor and its Session clip voices).

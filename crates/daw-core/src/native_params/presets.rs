@@ -6,10 +6,10 @@
 
 use super::NativePreset;
 
-pub(crate) const JX10_PRESETS: &[NativePreset] = &[
+pub const JX10_PRESETS: &[NativePreset] = &[
     NativePreset {
         name: "5th Sweep Pad",
-        values: daw_core::native_params::jx10::DEFAULT_VALUES,
+        values: super::jx10::DEFAULT_VALUES,
     },
     NativePreset {
         name: "Echo Pad [SA]",
@@ -370,10 +370,10 @@ pub(crate) const JX10_PRESETS: &[NativePreset] = &[
     },
 ];
 
-pub(crate) const DX10_PRESETS: &[NativePreset] = &[
+pub const DX10_PRESETS: &[NativePreset] = &[
     NativePreset {
         name: "Bright E.Piano",
-        values: daw_core::native_params::dx10::DEFAULT_VALUES,
+        values: super::dx10::DEFAULT_VALUES,
     },
     NativePreset {
         name: "Jazz E.Piano",
