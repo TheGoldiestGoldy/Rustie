@@ -43,7 +43,7 @@ struct Vst3Params {
     reported: crate::stream_params::Reported,
     events: Vec<LiveParamEvent>,
     /// Events of blocks answered without the plug-in (editor busy).
-    carried: Vec<LiveParamEvent>,
+    carried: HashMap<u32, LiveParamEvent>,
     touched: Vec<(u32, f64)>,
 }
 
@@ -108,7 +108,7 @@ impl Vst3Params {
             ids,
             reported,
             events: Vec::with_capacity(daw_engine::plugin_params::LIVE_PARAM_CAPACITY),
-            carried: Vec::new(),
+            carried: HashMap::new(),
             touched: Vec::new(),
         })
     }
@@ -117,9 +117,17 @@ impl Vst3Params {
     /// their sample offsets.
     fn apply(&mut self, plugin: &mut vst3_host::Plugin) -> Result<(), String> {
         self.touched.clear();
-        let mut events = std::mem::take(&mut self.events);
-        events.append(&mut self.carried);
-        for event in &events {
+        // Recover the last missed value at frame zero unless this block
+        // already sets that parameter at frame zero.
+        for event in self.events.iter().filter(|event| event.offset == 0) {
+            self.carried.remove(&event.id);
+        }
+        for event in self
+            .carried
+            .drain()
+            .map(|(_, event)| event)
+            .chain(self.events.drain(..))
+        {
             if !self.known.contains(&event.id) {
                 continue;
             }
@@ -128,24 +136,26 @@ impl Vst3Params {
                 .map_err(|e| format!("VST3 parameter {}: {e}", event.id))?;
             self.touched.push((event.id, event.value));
         }
-        events.clear();
-        self.events = events;
         Ok(())
     }
 
-    /// Keep this block's events for the next block the plug-in processes.
+    /// Keep each parameter's final value for the next block we process.
     fn carry(&mut self) {
+        self.events.sort_by_key(|event| event.offset);
         for event in self.events.drain(..) {
-            self.carried.push(LiveParamEvent { offset: 0, ..event });
+            if self.known.contains(&event.id) {
+                self.carried
+                    .insert(event.id, LiveParamEvent { offset: 0, ..event });
+            }
         }
     }
 
     /// The trailer for this block: values set here, values the plug-in moved
     /// itself, and on request every value that differs from the last report.
-    fn report(&mut self, opcode: u8, plugin: &vst3_host::Plugin) -> Option<Vec<u8>> {
+    fn report(&mut self, refresh: bool, plugin: &vst3_host::Plugin) -> Option<Vec<u8>> {
         let mut moved: HashMap<u32, f64> = self.touched.iter().copied().collect();
         moved.extend(plugin.get_parameter_changes());
-        if opcode & OPCODE_REFRESH != 0 {
+        if refresh {
             for id in &self.ids {
                 moved.entry(*id).or_insert(f64::NAN);
             }
@@ -194,9 +204,9 @@ pub fn run_instrument(
     run_stream(plugin_path, rate, state_path, class_id, true)
 }
 
-/// How long the audio thread waits for the plug-in while the main thread
-/// builds or tears down its editor, before it answers the block without it.
-const EDITOR_LOCK_WAIT: Duration = Duration::from_millis(100);
+/// Absorb brief lock handoffs without waiting for a slow editor call. This
+/// budgets mutex acquisition only, not time spent inside the plug-in.
+const EDITOR_LOCK_WAIT: Duration = Duration::from_millis(1);
 
 fn run_stream(
     plugin_path: &Path,
@@ -259,7 +269,7 @@ fn run_stream(
 /// Lock the plug-in for one block. The main thread holds the lock only for
 /// single editor calls; one that takes long (building a heavy editor) must
 /// not stall the reply past Rusty's deadline.
-fn lock_for_block(plugin: &Mutex<vst3_host::Plugin>) -> Option<MutexGuard<'_, vst3_host::Plugin>> {
+fn lock_for_block<T>(plugin: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
     let deadline = Instant::now() + EDITOR_LOCK_WAIT;
     loop {
         match plugin.try_lock() {
@@ -302,6 +312,7 @@ fn audio_loop(
     let mut held = [[0_u8; 128]; 16];
     let mut sustained = [false; 16];
     let mut panic_next = false;
+    let mut refresh_pending = false;
     let mut reply = Vec::with_capacity(BYTES + 64);
     loop {
         let mut opcode = [0u8; 1];
@@ -326,22 +337,15 @@ fn audio_loop(
         } else {
             None
         };
-        if let Some(command) = command {
-            link.send([MainJob::Editor(command)]);
-        }
+        let want_state = opcode & 1 != 0;
+        refresh_pending |= opcode & OPCODE_REFRESH != 0;
 
         let mut status = if control { STATUS_CONTROL } else { 0 };
         let mut report = None;
         let mut saved_state = None;
-        let guard = if control || opcode & 1 != 0 || opcode & OPCODE_REFRESH != 0 {
-            // No audio deadline on these: wait for the plug-in.
-            Some(match plugin.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            })
-        } else {
-            lock_for_block(plugin)
-        };
+        let guard = (!control || refresh_pending || want_state)
+            .then(|| lock_for_block(plugin))
+            .flatten();
         match guard {
             Some(mut plugin) => {
                 if !control {
@@ -393,12 +397,12 @@ fn audio_loop(
                 } else {
                     params.touched.clear();
                 }
-                report = params.report(opcode, &plugin);
-                if opcode & 1 != 0 {
+                report = params.report(std::mem::take(&mut refresh_pending), &plugin);
+                if want_state && params.carried.is_empty() {
                     saved_state = Some(plugin.save_state());
                 }
             }
-            None => {
+            None if !control => {
                 // The editor holds the plug-in: answer without it. An effect
                 // passes its input through; an instrument is silent, and
                 // releases its notes once it is back.
@@ -411,6 +415,7 @@ fn audio_loop(
                     params.carry();
                 }
             }
+            None => {}
         }
         reply.clear();
         reply.push(0);
@@ -424,6 +429,7 @@ fn audio_loop(
                 reply.extend_from_slice(&state);
             }
             Some(_) => status |= STATE_FAILED,
+            None if want_state => status |= STATE_FAILED,
             None => {}
         }
         if let Some(report) = &report {
@@ -442,6 +448,11 @@ fn audio_loop(
         output
             .flush()
             .map_err(|e| format!("Flush VST3 audio: {e}"))?;
+        // The command must not take the plug-in away from the block that
+        // carried it. Later blocks can still contend with the editor.
+        if let Some(command) = command {
+            link.send([MainJob::Editor(command)]);
+        }
     }
     Ok(())
 }
@@ -690,6 +701,55 @@ fn write_ready(output: &mut impl Write, latency: u32, tail: u32, uid: &str) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn occupied_editor_mutex_does_not_wait_for_editor_to_finish() {
+        let plugin = Mutex::new(());
+        let editor = plugin.lock().unwrap();
+        let started = Instant::now();
+        assert!(lock_for_block(&plugin).is_none());
+        // Leave scheduler headroom while detecting the old 100 ms wait.
+        assert!(started.elapsed() < Duration::from_millis(100));
+        drop(editor);
+        assert!(lock_for_block(&plugin).is_some());
+    }
+
+    #[test]
+    fn sustained_editor_contention_keeps_only_latest_known_value_per_parameter() {
+        let mut params = Vst3Params {
+            ids: vec![7],
+            known: [7].into(),
+            reported: Default::default(),
+            events: Vec::new(),
+            carried: HashMap::new(),
+            touched: Vec::new(),
+        };
+        for i in 0..128 {
+            params.events.extend([
+                LiveParamEvent {
+                    id: 7,
+                    offset: 12,
+                    value: f64::from(i) / 127.0,
+                },
+                LiveParamEvent {
+                    id: 7,
+                    offset: 1,
+                    value: 0.2,
+                },
+                LiveParamEvent {
+                    id: 8,
+                    offset: 33,
+                    value: 0.3,
+                },
+            ]);
+            params.carry();
+        }
+        assert!(params.events.is_empty());
+        assert_eq!(params.carried.len(), 1);
+        assert_eq!(params.carried[&7].offset, 0);
+        assert_eq!(params.carried[&7].value, 1.0);
+    }
+
     #[test]
     fn forwards_vst3_expression_and_releases_sustain_on_panic() {
         let mut held = [[0; 128]; 16];
