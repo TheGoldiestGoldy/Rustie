@@ -117,12 +117,13 @@ impl Lnf1Params {
     }
 }
 
-/// UI-to-audio parameter bridge. It uses only relaxed atomics; the audio
-/// thread snapshots it at the start of rendering and never waits or allocates.
+/// UI-to-audio parameter bridge. Values use relaxed atomics and a published
+/// generation lets each consumer independently observe updates. The audio
+/// thread snapshots at the start of rendering and never waits or allocates.
 #[derive(Debug)]
 pub struct Lnf1ParamStore {
     values: [AtomicU32; PARAM_COUNT],
-    changed: AtomicU32,
+    generation: AtomicU32,
 }
 
 pub type Lnf1ParamHandle = Arc<Lnf1ParamStore>;
@@ -131,7 +132,7 @@ impl Lnf1ParamStore {
     pub fn new(params: Lnf1Params) -> Lnf1ParamHandle {
         Arc::new(Self {
             values: core::array::from_fn(|index| AtomicU32::new(params.values[index].to_bits())),
-            changed: AtomicU32::new(0),
+            generation: AtomicU32::new(1),
         })
     }
 
@@ -139,14 +140,15 @@ impl Lnf1ParamStore {
         for (index, value) in params.values.into_iter().enumerate() {
             self.values[index].store(value.to_bits(), Ordering::Relaxed);
         }
-        self.changed
-            .store(u32::MAX >> (32 - PARAM_COUNT), Ordering::Release);
+        self.generation.fetch_add(1, Ordering::Release);
     }
 
-    fn take_snapshot(&self) -> Option<Lnf1Params> {
-        if self.changed.swap(0, Ordering::AcqRel) == 0 {
+    fn snapshot_if_changed(&self, seen: &mut u32) -> Option<Lnf1Params> {
+        let generation = self.generation.load(Ordering::Acquire);
+        if generation == *seen {
             return None;
         }
+        *seen = generation;
         Some(Lnf1Params::from_values(core::array::from_fn(|index| {
             f32::from_bits(self.values[index].load(Ordering::Relaxed))
         })))
@@ -242,6 +244,7 @@ pub struct Lnf1Instrument {
     ambience: Ambience,
     output_gain: f32,
     param_store: Option<Lnf1ParamHandle>,
+    param_generation: u32,
 }
 
 impl Lnf1Instrument {
@@ -256,6 +259,7 @@ impl Lnf1Instrument {
             ambience: Ambience::default(),
             output_gain: 0.0,
             param_store: None,
+            param_generation: 0,
         };
         instrument.output_gain = instrument.target_output_gain();
         instrument
@@ -263,11 +267,10 @@ impl Lnf1Instrument {
 
     pub fn with_param_store(sample_rate: u32, store: Lnf1ParamHandle) -> Self {
         let mut instrument = Self::new(sample_rate);
-        instrument.params = store.take_snapshot().unwrap_or_else(|| {
-            Lnf1Params::from_values(core::array::from_fn(|index| {
-                f32::from_bits(store.values[index].load(Ordering::Relaxed))
-            }))
-        });
+        instrument.param_generation = store.generation.load(Ordering::Acquire);
+        instrument.params = Lnf1Params::from_values(core::array::from_fn(|index| {
+            f32::from_bits(store.values[index].load(Ordering::Relaxed))
+        }));
         instrument.output_gain = instrument.target_output_gain();
         instrument.param_store = Some(store);
         instrument
@@ -405,7 +408,7 @@ impl Instrument for Lnf1Instrument {
     fn render(&mut self, left: &mut [f32], right: &mut [f32]) {
         debug_assert_eq!(left.len(), right.len());
         if let Some(store) = &self.param_store
-            && let Some(params) = store.take_snapshot()
+            && let Some(params) = store.snapshot_if_changed(&mut self.param_generation)
         {
             self.params = params;
         }
@@ -554,5 +557,28 @@ mod tests {
         piano.render(&mut l, &mut r);
         assert_eq!(piano.params().get(Lnf1ParamId::FineTuning), 24.0);
         assert_eq!(piano.params().get(Lnf1ParamId::OutputLevel), -3.0);
+    }
+
+    #[test]
+    fn shared_store_updates_every_instrument_consumer() {
+        let handle = Lnf1ParamStore::new(Lnf1Params::default());
+        let mut monitor = Lnf1Instrument::with_param_store(48_000, handle.clone());
+        let mut session = Lnf1Instrument::with_param_store(48_000, handle.clone());
+        let mut params = Lnf1Params::default();
+        params.set(Lnf1ParamId::FineTuning, 24.0);
+        handle.set_params(params);
+        let mut left = [0.0; 32];
+        let mut right = [0.0; 32];
+        monitor.render(&mut left, &mut right);
+        session.render(&mut left, &mut right);
+        assert_eq!(monitor.params().get(Lnf1ParamId::FineTuning), 24.0);
+        assert_eq!(session.params().get(Lnf1ParamId::FineTuning), 24.0);
+
+        params.set(Lnf1ParamId::FineTuning, -17.0);
+        handle.set_params(params);
+        session.render(&mut left, &mut right);
+        monitor.render(&mut left, &mut right);
+        assert_eq!(monitor.params().get(Lnf1ParamId::FineTuning), -17.0);
+        assert_eq!(session.params().get(Lnf1ParamId::FineTuning), -17.0);
     }
 }

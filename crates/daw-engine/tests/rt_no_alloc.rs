@@ -712,7 +712,9 @@ fn beat_effects_pack_sweeps_render_without_allocations() {
 fn lnf1_render_and_atomic_parameter_snapshot_are_allocation_free() {
     let handle = Lnf1ParamStore::new(Lnf1Params::default());
     let mut piano = Lnf1Instrument::with_param_store(48_000, handle.clone());
+    let mut second = Lnf1Instrument::with_param_store(48_000, handle.clone());
     piano.note_on(60, 110);
+    second.note_on(64, 110);
     let mut params = Lnf1Params::default();
     params.set(Lnf1ParamId::ReverbMix, 42.0);
     params.set(Lnf1ParamId::OutputLevel, -6.0);
@@ -722,6 +724,7 @@ fn lnf1_render_and_atomic_parameter_snapshot_are_allocation_free() {
     assert_no_alloc(|| {
         for _ in 0..100 {
             piano.render(&mut left, &mut right);
+            second.render(&mut left, &mut right);
         }
     });
     assert!(
