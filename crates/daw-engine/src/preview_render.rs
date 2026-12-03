@@ -695,6 +695,14 @@ fn build_source(
 /// folded to the nearest mapped key. Match the loaded zones rather than the
 /// SFZ's advertised range: unavailable samples are absent from this set.
 fn fit_multisample_phrase(phrase: &mut DemoPhrase, set: &MultiSampleSet) -> Result<(), String> {
+    // Percussion SFZs can be a single mapped drum, not a GM kit. Use the
+    // beat's reference pitches, then fit them to the SFZ just like melody notes.
+    for note in &mut phrase.notes {
+        if let DemoPitch::Drum(role) = &note.pitch {
+            let pitch = drum_note(role, &[]).ok_or_else(|| format!("Unknown drum role {role}"))?;
+            note.pitch = DemoPitch::Midi(pitch);
+        }
+    }
     let mut keys = [const { Vec::new() }; 128];
     for zone in &set.zones {
         let region = &zone.region;
@@ -1087,11 +1095,15 @@ mod tests {
             },
             source_hash: String::new(),
         };
-        let rendered = render_candidate(&candidate, 48_000);
+        let lead = render_candidate(&candidate, 48_000);
+        let mut percussion = candidate;
+        percussion.item.role = PreviewRole::Kit;
+        let drums = render_candidate(&percussion, 48_000);
         std::fs::remove_dir_all(&root).unwrap();
-        let rendered = rendered.unwrap();
-        assert_eq!(rendered.duration_s, MUSICAL_PREVIEW_SECONDS);
-        assert!(rendered.pcm.iter().any(|sample| sample.abs() > 0.4));
+        for rendered in [lead.unwrap(), drums.unwrap()] {
+            assert_eq!(rendered.duration_s, MUSICAL_PREVIEW_SECONDS);
+            assert!(rendered.pcm.iter().any(|sample| sample.abs() > 0.4));
+        }
     }
 
     #[test]
