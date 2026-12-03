@@ -65,6 +65,27 @@ pub fn reset_values(bank: &str, name: &str) -> Option<&'static [f32]> {
         .map(|p| p.values)
 }
 
+/// A native device stores normalized values, irrespective of how its
+/// formatter presents them. The selected preset supplies its knob reset.
+pub fn param_info(
+    bank: &str,
+    preset: &str,
+    index: usize,
+) -> Option<crate::params::DeviceParamInfo> {
+    let (specs, _) = for_bank(bank)?;
+    let spec = specs.get(index)?;
+    let default = *reset_values(bank, preset)?.get(index)?;
+    Some(crate::params::DeviceParamInfo {
+        index: u16::try_from(index).ok()?,
+        name: spec.name,
+        min: 0.0,
+        max: 1.0,
+        default,
+        unit: crate::params::ParamUnit::Unitless,
+        taper: crate::params::ParamTaper::Linear,
+    })
+}
+
 // ------------------------------------------------------------ formatters
 
 fn fmt_percent(value: f32) -> String {
@@ -98,5 +119,12 @@ mod tests {
             }
         }
         assert!(for_bank("unknown").is_none());
+        assert!(param_info(crate::EPN1_BANK, "Bright", 99).is_none());
+        let bright = param_info(crate::EPN1_BANK, "bright", 2).unwrap();
+        assert_eq!(bright.index, 2);
+        assert_eq!(bright.default, 1.0);
+        assert_eq!((bright.min, bright.max), (0.0, 1.0));
+        assert_eq!(bright.unit, crate::params::ParamUnit::Unitless);
+        assert_eq!(bright.taper, crate::params::ParamTaper::Linear);
     }
 }

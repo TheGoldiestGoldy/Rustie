@@ -441,23 +441,21 @@ pub fn track_params(track: &Track) -> Vec<ParamInfo> {
                         default: spec.default,
                     }),
             );
-        } else if let Some((specs, first_defaults)) =
-            crate::native_params::for_bank(&instrument.bank)
-        {
-            let defaults = crate::native_params::reset_values(&instrument.bank, &instrument.preset)
-                .unwrap_or(first_defaults);
+        } else if let Some((specs, _)) = crate::native_params::for_bank(&instrument.bank) {
             let device = instrument
                 .native_device()
                 .map_or(instrument.bank.as_str(), |info| info.name);
-            params.extend(specs.iter().zip(defaults).enumerate().map(
-                |(index, (spec, default))| ParamInfo {
-                    id: id(INSTRUMENT_DEVICE, index as u16),
-                    name: format!("{device} {}", spec.name),
-                    min: 0.0,
-                    max: 1.0,
-                    default: *default,
-                },
-            ));
+            params.extend((0..specs.len()).filter_map(|index| {
+                let info =
+                    crate::native_params::param_info(&instrument.bank, &instrument.preset, index)?;
+                Some(ParamInfo {
+                    id: id(INSTRUMENT_DEVICE, info.index),
+                    name: format!("{device} {}", info.name),
+                    min: info.min,
+                    max: info.max,
+                    default: info.default,
+                })
+            }));
         } else if let Some(values) = &instrument.native_params {
             // Retain the generic fallback for older or unrecognized banks.
             params.extend((0..values.len()).map(|index| ParamInfo {
