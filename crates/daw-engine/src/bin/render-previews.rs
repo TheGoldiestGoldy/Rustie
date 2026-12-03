@@ -41,6 +41,12 @@ struct Args {
 fn main() {
     let args = parse_args();
     let library = ContentLibrary::load(&args.root);
+    if args.selection != Selection::Native && !library.errors.is_empty() {
+        for (path, error) in &library.errors {
+            eprintln!("Invalid content pack {}: {error}", path.display());
+        }
+        std::process::exit(1);
+    }
     if library.packs.is_empty() && args.selection != Selection::Native {
         eprintln!(
             "No factory packs in {}; install content first (tools/content/rusty_content.py).",

@@ -709,7 +709,7 @@ def cmd_fetch(args) -> None:
 
 def cmd_build(args) -> None:
     reg = load_registry()
-    work, content = Path(args.work_dir), Path(args.content_dir)
+    work, content = Path(args.work_dir), Path(args.content_dir).resolve()
     content.mkdir(parents=True, exist_ok=True)
     work.mkdir(parents=True, exist_ok=True)
     lock = Lock(work / "sources.lock.json")
