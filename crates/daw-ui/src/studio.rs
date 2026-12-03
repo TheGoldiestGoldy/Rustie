@@ -244,10 +244,10 @@ pub struct Studio {
     keyboard_octave: i8,
     instrument_tones: HashMap<u64, SoundFontTone>,
     /// Lock-free UI-to-audio parameter bridges keyed by track ID.
-    lnf1_handles: HashMap<u64, Lnf1ParamHandle>,
+    lnf1_handles: HashMap<InstrumentKey, Lnf1ParamHandle>,
     lnf1_page: Lnf1Page,
     /// Parameter stores and panel state of PNO-1 / EPN-1 / SYN-1 / FM-1, by track.
-    native_handles: HashMap<u64, daw_engine::NativeParamHandle>,
+    native_handles: HashMap<InstrumentKey, daw_engine::NativeParamHandle>,
     native_panels: HashMap<u64, NativePanelState>,
     /// DRUM RACK / SAMPLER sample buffers and their lock-free handles.
     native_samples: NativeSampleCache,
@@ -255,9 +255,9 @@ pub struct Studio {
     factory: FactoryUi,
     /// Loaded MULTI-SAMPLER instruments, by SFZ reference.
     multi_samples: MultiSampleCache,
-    multi_handles: HashMap<u64, MultiSamplerHandle>,
-    drum_rack_handles: HashMap<u64, DrumRackHandle>,
-    sampler_handles: HashMap<u64, SamplerHandle>,
+    multi_handles: HashMap<InstrumentKey, MultiSamplerHandle>,
+    drum_rack_handles: HashMap<InstrumentKey, DrumRackHandle>,
+    sampler_handles: HashMap<InstrumentKey, SamplerHandle>,
     drum_ui: DrumRackUi,
     /// Step sequencer view state (studio_steps.rs).
     step_ui: StepUi,
@@ -1236,6 +1236,7 @@ impl Studio {
         self.project.keep_returns_last();
         if enable_live {
             self.prune_effect_params();
+            self.prune_instrument_handles();
         }
         if enable_plugins {
             // Parameters moved since the last capture live only in the running
@@ -2439,6 +2440,7 @@ impl Studio {
         self.last_autosave = Instant::now();
         self.project = project;
         self.instrument_tones.clear();
+        self.clear_instrument_handles();
         self.load_project_soundfonts();
         self.live_plugin_errors.clear();
         self.live_plugin_runtimes.clear();

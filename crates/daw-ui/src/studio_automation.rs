@@ -65,7 +65,7 @@ fn automation_y_to_value(target: AutomationTarget, y: f32, rect: Rect) -> f32 {
 
 fn automation_value_text(target: AutomationTarget, value: f32) -> String {
     match target {
-        AutomationTarget::Volume => {
+        AutomationTarget::Volume | AutomationTarget::MasterVolume => {
             if value <= 0.0001 {
                 "-INF DB".into()
             } else {
@@ -81,7 +81,7 @@ fn automation_value_text(target: AutomationTarget, value: f32) -> String {
                 format!("{:.0}R", value * 100.0)
             }
         }
-        AutomationTarget::PluginParam { .. } => format!("{:.0}%", value * 100.0),
+        _ => format!("{:.0}%", value * 100.0),
     }
 }
 
@@ -169,7 +169,7 @@ fn automation_lane_ui(
     let neutral = match lane.target {
         AutomationTarget::Volume => Some(1.0),
         AutomationTarget::Pan => Some(0.0),
-        AutomationTarget::PluginParam { .. } => None,
+        _ => None,
     };
     if let Some(neutral) = neutral {
         let neutral_y = automation_value_to_y(lane.target, neutral, rect);
@@ -479,6 +479,8 @@ impl Studio {
                         });
                         continue;
                     }
+                    // Schema 5 targets remain dormant until graph dispatch supports them.
+                    _ => continue,
                 };
                 let points: Vec<(u64, f32)> = lane
                     .points
@@ -618,6 +620,7 @@ impl Studio {
             AutomationTarget::Volume => track.volume,
             AutomationTarget::Pan => track.pan,
             AutomationTarget::PluginParam { .. } => plugin_value.unwrap_or(0.5),
+            _ => return,
         };
         lane.set_point(MusicalTime::from_ticks(playhead.max(0)), value);
         track.automation.push(lane);

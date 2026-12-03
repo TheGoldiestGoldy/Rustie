@@ -7,7 +7,7 @@
 //! effects use one fixed layout for every kind ([`EffectParam`]), so the
 //! engine's lock-free parameter bank and this list agree on indices.
 
-use crate::model::{BuiltinEffect, BuiltinEffectKind, Track, TrackKind};
+use crate::model::{AutomationTarget, BuiltinEffect, BuiltinEffectKind, Project, Track, TrackKind};
 
 /// Device number of a track's instrument in a [`ParamId`].
 pub const INSTRUMENT_DEVICE: u64 = 0;
@@ -294,6 +294,68 @@ pub fn effect_param_infos(
 /// Look up one stable bank index in a built-in effect kind.
 pub fn effect_param_info(kind: BuiltinEffectKind, index: u16) -> Option<EffectParamInfo> {
     effect_param_infos(kind).find(|info| info.index == index)
+}
+
+/// Resolve a saved native parameter relative to its lane owner. `None`
+/// denotes the master channel. Orphans remain in the project for undo/save.
+pub fn automation_device_param_info(
+    project: &Project,
+    track_id: Option<u64>,
+    target: AutomationTarget,
+) -> Option<DeviceParamInfo> {
+    let (effects, instrument, uid, param) = match (track_id, target) {
+        (Some(id), AutomationTarget::DeviceParam { device_uid, param }) => {
+            let track = project.tracks.iter().find(|track| track.id == id)?;
+            let instrument = track.instrument.as_ref().filter(|instrument| {
+                track.kind == TrackKind::Midi && instrument.native_device().is_some()
+            });
+            (&track.effects, instrument, device_uid, param)
+        }
+        (None, AutomationTarget::MasterDevice { device_uid, param }) => {
+            (&project.master.effects, None, device_uid, param)
+        }
+        _ => return None,
+    };
+    if uid == 0 || !project.has_unique_native_device_uid(uid) {
+        return None;
+    }
+    if let Some(instrument) = instrument.filter(|instrument| instrument.uid == uid) {
+        return instrument_param_info(instrument, param);
+    }
+    let effect = effects.iter().find(|effect| effect.uid == uid)?;
+    effect_param_info(effect.kind, param)
+}
+
+fn instrument_param_info(
+    instrument: &crate::BuiltinInstrument,
+    param: u16,
+) -> Option<DeviceParamInfo> {
+    let index = usize::from(param);
+    match instrument.bank.as_str() {
+        crate::LNF1_BANK => {
+            let spec = *crate::lnf1_params::PARAM_SPECS.get(index)?;
+            Some(DeviceParamInfo {
+                index: param,
+                name: spec.name,
+                min: spec.min,
+                max: spec.max,
+                default: spec.default,
+                unit: spec.unit(),
+                taper: spec.taper(),
+            })
+        }
+        crate::SAMPLER_BANK => Some(crate::sampler_params::SamplerParam::ALL.get(index)?.info()),
+        crate::DRUM_RACK_BANK => {
+            use crate::rack_params::DrumField;
+            DrumField::ALL[index % DrumField::COUNT].info(index / DrumField::COUNT)
+        }
+        crate::MULTISAMPLER_BANK => Some(
+            crate::rack_params::MultiSamplerParam::ALL
+                .get(index)?
+                .info(),
+        ),
+        bank => crate::native_params::param_info(bank, &instrument.preset, index),
+    }
 }
 
 const fn effect_param_unit(index: u16) -> ParamUnit {
@@ -718,12 +780,14 @@ mod tests {
         let mut track = Track::new(1, "A", TrackKind::Audio);
         let mut old = BuiltinEffect::new(BuiltinEffectKind::Eq8);
         old.uid = 0;
-        track.effects = vec![old, a.clone(), a.clone()];
+        track.effects = vec![old, a.clone(), a.clone(), b.clone()];
         project.tracks.push(track);
         assert!(project.ensure_effect_uids());
         let uids: Vec<u64> = project.tracks[0].effects.iter().map(|e| e.uid).collect();
         assert!(uids.iter().all(|&uid| uid != 0));
-        assert_eq!(uids[1], a.uid, "a unique id is kept");
+        assert_ne!(uids[1], a.uid, "the ambiguous id is retired");
+        assert_ne!(uids[2], a.uid, "the ambiguous id is retired");
+        assert_eq!(uids[3], b.uid, "a unique id is kept");
         assert_ne!(uids[2], uids[1]);
         assert!(!project.ensure_effect_uids(), "idempotent");
 

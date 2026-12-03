@@ -46,9 +46,6 @@ impl Studio {
                         *daw_engine::Lnf1Params::default().values(),
                     ));
                 }
-                self.lnf1_handles.entry(track_id).or_insert_with(|| {
-                    daw_engine::Lnf1ParamStore::new(daw_engine::Lnf1Params::default())
-                });
                 self.soundfont_rebuild_pending = true;
                 self.dirty = true;
                 self.status =
@@ -167,11 +164,11 @@ impl Studio {
                 && let Some(instrument) = track.instrument.as_mut()
             {
                 instrument.lnf1_params = Some(*params.values());
+                self.lnf1_handles
+                    .entry((track_id, instrument.uid))
+                    .or_insert_with(|| daw_engine::Lnf1ParamStore::new(params))
+                    .set_params(params);
             }
-            self.lnf1_handles
-                .entry(track_id)
-                .or_insert_with(|| daw_engine::Lnf1ParamStore::new(params))
-                .set_params(params);
             self.dirty = true;
         }
     }

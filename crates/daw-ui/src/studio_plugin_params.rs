@@ -256,6 +256,10 @@ impl Studio {
                     || format!("PARAM {param_id}"),
                     |param| param.info.name.to_uppercase(),
                 ),
+            AutomationTarget::DeviceParam { .. } => {
+                daw_core::params::automation_device_param_info(&self.project, Some(track_id), target)
+                    .map_or_else(|| "MISSING DEVICE PARAMETER".to_owned(), |info| info.name.to_uppercase())
+            }
             other => other.label().to_owned(),
         }
     }
