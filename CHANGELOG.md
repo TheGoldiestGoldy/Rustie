@@ -1,5 +1,19 @@
 # Changelog
 
+## 2 December 2026: Plug-in windows (launch 03A)
+
+- Every CLAP or VST3 plug-in card has an EDIT key: it opens the plug-in's own window, titled "<track> · <plug-in>", at the size the plug-in asks for (resizable when the plug-in allows it). Double-click the plug-in's name on the card for the same, or use Plug-ins > Show plug-in windows to open every window of the selected track. Instruments on MIDI tracks have the same key.
+- The window runs inside the plug-in's own worker process, on a thread of its own. A test opened and closed a CLAP editor 20 times while audio streamed, with no late block. VST3 editor and audio calls still share a lock: a slow window operation can interrupt that insert's audio, and this needs further work. On a Wayland desktop the window runs through XWayland, as most Linux plug-in windows are X11 only.
+- VST3 open/close commands dispatch after their block reply. Later blocks use a short mutex acquisition budget even during parameter refresh or state requests. When the editor is busy the effect can still go dry or the instrument silent, and state capture may need retrying.
+- Closing the window from its title bar is remembered; windows also open when the transport is stopped. Which windows are open is not saved in the project: a reopened song starts with them closed. If a plug-in crashes, its window goes with it and the card shows CRASHED with a RELOAD key; the track keeps playing dry (or silent for an instrument) meanwhile.
+- No change to the project file format.
+
+## 2 December 2026: Plug-in parameter automation (launch 02B)
+
+- Any automatable plug-in parameter can now have an automation lane under its track, drawn and edited like volume and pan. Right-click a parameter knob in the plug-in card and choose Show automation, or use the track menu's Automation ▸ Show last-moved plug-in parameter.
+- Automation reaches the plug-in on the exact sample, follows seeks and loops, and is in exported WAV files exactly as you hear it. The knob in the card follows the lane while it plays.
+- The card's AUTOMATED key lists only the parameters that have a lane.
+- Project files are now format version 4 (after launch 06's version 3): each plug-in, including plug-ins on Return and group tracks, gets a fixed id the lanes point at. Projects saved before this, with or without returns and sends, open normally; a version 4 project opens read-only in older Rusty builds.
 ## 3 December 2026: Close the licensing guard gaps (launch 29, follow-up)
 
 - Repository content now has its own explicit licence allowlist in `CONTENT_SOURCES.json` (`CC0-1.0`, `GPL-3.0-or-later`, `MIT`). The guard rejects any repository entry outside it, including `Unspecified`, and rejects an allowlist that contains non-commercial, proprietary, SSPL or BUSL terms. Previously only download sources were checked against a list.
@@ -47,7 +61,7 @@
 - **Trim and split** of a reversed or repitched clip work in source frames: trimming the right edge of a reversed clip cuts the end of what you hear.
 - **Slice to Drum Rack.** Right-click an audio clip or a Library sample, Slice to Drum Rack: 4, 8 or 16 equal slices, by grid (1/8 or 1/16 at the project tempo), or by transients (up to 16 slices at least 50 ms apart, with a sensitivity slider). One new MIDI track appears with a DRUM RACK whose pads each play a span of the one source file (nothing is copied into the project), plus a MIDI clip that plays the slices in the original order and timing. Cuts are moved to the nearest MIDI tick so the notes land on the slice starts to the sample. Undo removes the whole track in one step. A clip that is reversed has to be un-reversed first.
 - Playback, Session, export and offline plug-in rendering share the same reading code, so an export of a reversed or repitched clip is sample-identical to playback.
-- **Project files:** no format change. The new clip fields (`reversed`, `pitch_semitones`, `fine_cents`) and the pad `region` are optional and left out when unused, so files saved before open unchanged and a clip you never touch saves exactly as before. Still format version 3.
+- **Project files:** no format change. The new clip fields (`reversed`, `pitch_semitones`, `fine_cents`) and the pad `region` are optional and left out when unused, so files saved before open unchanged and a clip you never touch saves exactly as before. The integrated main branch writes format version 4.
 
 ## 2 December 2026: Sends, returns and master chain (launch 06)
 

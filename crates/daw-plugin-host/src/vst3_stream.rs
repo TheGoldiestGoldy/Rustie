@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Isolated realtime VST3 audio-effect/instrument processor.
 //! Same fixed 128-frame interleaved stereo-f32 IPC as the CLAP worker, plus the
-//! shared opcode/state extension used for native project-state recall.
-//! Third-party binaries load only in this child process.
+//! shared opcode/state extension used for native project-state recall, and
+//! the editor commands/notices of `daw_engine::plugin_editor` (launch 03).
+//! Third-party binaries load only in this child process. Two threads: the
+//! audio thread here, the editor and its `IRunLoop` on the main thread
+//! (`vst3_editor`).
 use daw_engine::live_plugin::{LIVE_MIDI_PACKET_BYTES, LiveMidiEvent, LiveMidiMessage};
 use daw_engine::plugin_params::{
     LiveParamEvent, OPCODE_REFRESH, PluginParamInfo, PluginParamValue, flags as param_flags,
@@ -10,8 +13,15 @@ use daw_engine::plugin_params::{
 use std::collections::HashMap;
 use vst3_host::midi::{MidiChannel, MidiEvent};
 
+use crate::worker_link::{AudioLink, MainJob};
+use daw_engine::plugin_editor::{
+    EditorCommand, OPCODE_COMMAND, OPCODE_CONTROL, STATUS_AUDIO_SUBSTITUTED, STATUS_CONTROL,
+    STATUS_NOTICES, encode_notices,
+};
 use std::io::{self, Read, Write};
 use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::time::{Duration, Instant};
 use vst3_host::{Vst3Host, audio::AudioBuffers};
 
 const BLOCK: usize = 128;
@@ -33,6 +43,8 @@ struct Vst3Params {
     known: std::collections::HashSet<u32>,
     reported: crate::stream_params::Reported,
     events: Vec<LiveParamEvent>,
+    /// Events of blocks answered without the plug-in (editor busy).
+    carried: HashMap<u32, LiveParamEvent>,
     touched: Vec<(u32, f64)>,
 }
 
@@ -97,20 +109,26 @@ impl Vst3Params {
             ids,
             reported,
             events: Vec::with_capacity(daw_engine::plugin_params::LIVE_PARAM_CAPACITY),
+            carried: HashMap::new(),
             touched: Vec::new(),
         })
     }
 
-    /// Queue this block's parameter events at their sample offsets.
-    fn apply(
-        &mut self,
-        opcode: u8,
-        input: &mut impl Read,
-        plugin: &mut vst3_host::Plugin,
-    ) -> Result<(), String> {
-        crate::stream_params::read_events(opcode, input, &mut self.events)?;
+    /// Queue this block's parameter events (read by the audio loop) at
+    /// their sample offsets.
+    fn apply(&mut self, plugin: &mut vst3_host::Plugin) -> Result<(), String> {
         self.touched.clear();
-        for event in &self.events {
+        // Recover the last missed value at frame zero unless this block
+        // already sets that parameter at frame zero.
+        for event in self.events.iter().filter(|event| event.offset == 0) {
+            self.carried.remove(&event.id);
+        }
+        for event in self
+            .carried
+            .drain()
+            .map(|(_, event)| event)
+            .chain(self.events.drain(..))
+        {
             if !self.known.contains(&event.id) {
                 continue;
             }
@@ -122,12 +140,23 @@ impl Vst3Params {
         Ok(())
     }
 
+    /// Keep each parameter's final value for the next block we process.
+    fn carry(&mut self) {
+        self.events.sort_by_key(|event| event.offset);
+        for event in self.events.drain(..) {
+            if self.known.contains(&event.id) {
+                self.carried
+                    .insert(event.id, LiveParamEvent { offset: 0, ..event });
+            }
+        }
+    }
+
     /// The trailer for this block: values set here, values the plug-in moved
     /// itself, and on request every value that differs from the last report.
-    fn report(&mut self, opcode: u8, plugin: &vst3_host::Plugin) -> Option<Vec<u8>> {
+    fn report(&mut self, refresh: bool, plugin: &vst3_host::Plugin) -> Option<Vec<u8>> {
         let mut moved: HashMap<u32, f64> = self.touched.iter().copied().collect();
         moved.extend(plugin.get_parameter_changes());
-        if opcode & OPCODE_REFRESH != 0 {
+        if refresh {
             for id in &self.ids {
                 moved.entry(*id).or_insert(f64::NAN);
             }
@@ -161,124 +190,7 @@ pub fn run(
     state_path: Option<&Path>,
     class_id: Option<&str>,
 ) -> Result<(), String> {
-    if !(8_000..=192_000).contains(&rate) {
-        return Err(format!("Unsupported VST3 sample rate: {rate}"));
-    }
-    let mut host = Vst3Host::builder()
-        .sample_rate(f64::from(rate))
-        .block_size(BLOCK)
-        .input_channels(2)
-        .output_channels(2)
-        .build()
-        .map_err(|e| format!("Construct VST3 host: {e}"))?;
-    let mut plugin = load_live_plugin(&mut host, plugin_path, class_id)?;
-    restore_state(&mut plugin, state_path)?;
-    plugin
-        .start_processing()
-        .map_err(|e| format!("Start live VST3: {e}"))?;
-
-    let mut buffers = AudioBuffers::new(2, 2, BLOCK, f64::from(rate));
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut input = stdin.lock();
-    let mut output = stdout.lock();
-    let mut encoded = [0u8; BYTES];
-    let (latency, tail) = (plugin.latency_samples(), plugin.tail_samples());
-    write_ready(&mut output, latency, tail, &plugin.info().uid)?;
-    let mut params = Vst3Params::announce(&plugin, &mut output)?;
-    loop {
-        let mut opcode = [0u8; 1];
-        match input.read(&mut opcode) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("Read live VST3 opcode: {e}")),
-        }
-        let mut read_bytes = 0;
-        while read_bytes < BYTES {
-            match input.read(&mut encoded[read_bytes..]) {
-                Ok(0) if read_bytes == 0 => break,
-                Ok(0) => return Err("Truncated VST3 live audio block".into()),
-                Ok(n) => read_bytes += n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(format!("Read live VST3 audio: {e}")),
-            }
-        }
-        if read_bytes == 0 {
-            break;
-        }
-        params.apply(opcode[0], &mut input, &mut plugin)?;
-        buffers.clear();
-        for (channel, samples) in buffers.inputs.iter_mut().enumerate() {
-            for (i, dest) in samples.iter_mut().enumerate().take(BLOCK) {
-                let start = (i * 2 + channel) * 4;
-                let sample =
-                    f32::from_le_bytes(encoded[start..start + 4].try_into().expect("float sample"));
-                *dest = if sample.is_finite() { sample } else { 0.0 };
-            }
-        }
-        plugin
-            .process_audio(&mut buffers)
-            .map_err(|e| format!("Process live VST3 audio: {e}"))?;
-        let report = params.report(opcode[0], &plugin);
-        for i in 0..BLOCK {
-            for channel in 0..2 {
-                let sample = buffers
-                    .outputs
-                    .get(channel)
-                    .and_then(|ch| ch.get(i))
-                    .copied()
-                    .unwrap_or(0.0);
-                let safe = if sample.is_finite() {
-                    sample.clamp(-4.0, 4.0)
-                } else {
-                    0.0
-                };
-                let start = (i * 2 + channel) * 4;
-                encoded[start..start + 4].copy_from_slice(&safe.to_le_bytes());
-            }
-        }
-
-        let mut status = 0_u8;
-        if report.is_some() {
-            status |= crate::stream_params::STATUS;
-        }
-        let mut saved_state = Vec::new();
-        if opcode[0] & 1 != 0 {
-            match plugin.save_state() {
-                Ok(state) if state.len() <= daw_engine::live_plugin::MAX_PLUGIN_STATE_BYTES => {
-                    saved_state = state;
-                    status |= STATE_SAVED;
-                }
-                Ok(_) | Err(_) => status |= STATE_FAILED,
-            }
-        }
-
-        output
-            .write_all(&[status])
-            .map_err(|e| format!("Write live VST3 status: {e}"))?;
-        output
-            .write_all(&encoded)
-            .map_err(|e| format!("Write live VST3 audio: {e}"))?;
-        if status & STATE_SAVED != 0 {
-            output
-                .write_all(&(saved_state.len() as u32).to_le_bytes())
-                .map_err(|e| format!("Write live VST3 state length: {e}"))?;
-            output
-                .write_all(&saved_state)
-                .map_err(|e| format!("Write live VST3 state: {e}"))?;
-        }
-        if let Some(report) = &report {
-            output
-                .write_all(report)
-                .map_err(|e| format!("Write live VST3 parameters: {e}"))?;
-        }
-        output
-            .flush()
-            .map_err(|e| format!("Flush VST3 audio: {e}"))?;
-    }
-    plugin.stop_processing().map_err(|e| e.to_string())?;
-    Ok(())
+    run_stream(plugin_path, rate, state_path, class_id, false)
 }
 
 /// Isolated VST3 MIDI instrument with a fixed 128-frame note/audio IPC protocol.
@@ -290,119 +202,266 @@ pub fn run_instrument(
     state_path: Option<&Path>,
     class_id: Option<&str>,
 ) -> Result<(), String> {
+    run_stream(plugin_path, rate, state_path, class_id, true)
+}
+
+/// Absorb brief lock handoffs without waiting for a slow editor call. This
+/// budgets mutex acquisition only, not time spent inside the plug-in.
+const EDITOR_LOCK_WAIT: Duration = Duration::from_millis(1);
+
+fn run_stream(
+    plugin_path: &Path,
+    rate: u32,
+    state_path: Option<&Path>,
+    class_id: Option<&str>,
+    instrument: bool,
+) -> Result<(), String> {
     if !(8_000..=192_000).contains(&rate) {
-        return Err(format!("Unsupported VST3 instrument rate: {rate}"));
+        return Err(format!("Unsupported VST3 sample rate: {rate}"));
     }
     let mut host = Vst3Host::builder()
         .sample_rate(f64::from(rate))
         .block_size(BLOCK)
-        .input_channels(0)
+        .input_channels(if instrument { 0 } else { 2 })
         .output_channels(2)
         .build()
-        .map_err(|e| format!("Create VST3 instrument host: {e}"))?;
+        .map_err(|e| format!("Construct VST3 host: {e}"))?;
     let mut plugin = load_live_plugin(&mut host, plugin_path, class_id)?;
     restore_state(&mut plugin, state_path)?;
     plugin
         .start_processing()
-        .map_err(|e| format!("Start VST3 instrument: {e}"))?;
+        .map_err(|e| format!("Start live VST3: {e}"))?;
+    let params = {
+        let stdout = io::stdout();
+        let mut output = stdout.lock();
+        let (latency, tail) = (plugin.latency_samples(), plugin.tail_samples());
+        write_ready(&mut output, latency, tail, &plugin.info().uid)?;
+        Vst3Params::announce(&plugin, &mut output)?
+    };
 
-    let mut buffers = AudioBuffers::new(0, 2, BLOCK, f64::from(rate));
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut input = stdin.lock();
-    let mut output = stdout.lock();
+    // The plug-in object is shared: the audio thread processes it, this
+    // (main) thread owns its editor and run loop. Each holds the lock only
+    // for one call.
+    let plugin = Arc::new(Mutex::new(plugin));
+    let (waker, wake_reader) = crate::worker_link::wake_pipe()?;
+    let (audio_link, main_link) = crate::worker_link::link(waker);
+    let done = Arc::clone(&main_link.done);
+    let audio_plugin = Arc::clone(&plugin);
+    let audio = std::thread::Builder::new()
+        .name("rusty-vst3-audio".into())
+        .spawn(move || {
+            let mut link = audio_link;
+            let result = audio_loop(
+                io::stdin().lock(),
+                io::stdout().lock(),
+                || lock_for_block(&audio_plugin),
+                &mut link,
+                params,
+                rate,
+                instrument,
+            );
+            done.store(true, std::sync::atomic::Ordering::Release);
+            link.finish();
+            result
+        })
+        .map_err(|e| format!("Start VST3 audio thread: {e}"))?;
+    crate::vst3_editor::MainLoop::new(main_link, wake_reader).run(&plugin);
+    let result = audio
+        .join()
+        .map_err(|_| "VST3 audio thread panicked".to_string())?;
+    if let Ok(mut plugin) = plugin.lock() {
+        plugin.stop_processing().map_err(|e| e.to_string())?;
+    }
+    result
+}
+
+/// Lock the plug-in for one block. The main thread holds the lock only for
+/// single editor calls; one that takes long (building a heavy editor) must
+/// not stall the reply past Rusty's deadline.
+fn lock_for_block<T>(plugin: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    let deadline = Instant::now() + EDITOR_LOCK_WAIT;
+    loop {
+        match plugin.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) if Instant::now() >= deadline => return None,
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_micros(200)),
+        }
+    }
+}
+
+fn read_block(input: &mut impl Read, bytes: &mut [u8], what: &str) -> Result<bool, String> {
+    let mut filled = 0;
+    while filled < bytes.len() {
+        match input.read(&mut bytes[filled..]) {
+            Ok(0) if filled == 0 => return Ok(false),
+            Ok(0) => return Err(format!("Truncated live VST3 {what}")),
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("Read live VST3 {what}: {e}")),
+        }
+    }
+    Ok(true)
+}
+
+fn audio_loop<'plugin>(
+    mut input: impl Read,
+    mut output: impl Write,
+    acquire_plugin: impl Fn() -> Option<MutexGuard<'plugin, vst3_host::Plugin>>,
+    link: &mut AudioLink,
+    mut params: Vst3Params,
+    rate: u32,
+    instrument: bool,
+) -> Result<(), String> {
+    let mut buffers = AudioBuffers::new(if instrument { 0 } else { 2 }, 2, BLOCK, f64::from(rate));
     let mut audio = [0u8; BYTES];
     let mut notes = [0u8; LIVE_MIDI_PACKET_BYTES];
     let mut held = [[0_u8; 128]; 16];
     let mut sustained = [false; 16];
-    let (latency, tail) = (plugin.latency_samples(), plugin.tail_samples());
-    write_ready(&mut output, latency, tail, &plugin.info().uid)?;
-    let mut params = Vst3Params::announce(&plugin, &mut output)?;
+    let mut panic_next = false;
+    let mut refresh_pending = false;
+    let mut reply = Vec::with_capacity(BYTES + 64);
     loop {
         let mut opcode = [0u8; 1];
-        match input.read(&mut opcode) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("Read VST3 instrument opcode: {e}")),
+        if !read_block(&mut input, &mut opcode, "opcode")? {
+            break;
         }
-        input
-            .read_exact(&mut audio)
-            .map_err(|e| format!("Truncated VST3 instrument audio: {e}"))?;
-        input
-            .read_exact(&mut notes)
-            .map_err(|e| format!("Truncated VST3 instrument MIDI: {e}"))?;
-        params.apply(opcode[0], &mut input, &mut plugin)?;
-        buffers.clear();
-        for event in LiveMidiEvent::decode_packet(&notes)? {
-            let event = event?;
-            deliver_midi(event, &mut held, &mut sustained, |message, offset| {
-                plugin
-                    .send_midi_event_at(message, offset)
-                    .map_err(|e| format!("VST3 instrument MIDI delivery: {e}"))
-            })?;
+        let opcode = opcode[0];
+        let control = opcode & OPCODE_CONTROL != 0;
+        if !control {
+            if !read_block(&mut input, &mut audio, "audio")? {
+                break;
+            }
+            if instrument {
+                input
+                    .read_exact(&mut notes)
+                    .map_err(|e| format!("Truncated VST3 instrument MIDI: {e}"))?;
+            }
+            crate::stream_params::read_events(opcode, &mut input, &mut params.events)?;
         }
-        plugin
-            .process_audio(&mut buffers)
-            .map_err(|e| format!("VST3 instrument process: {e}"))?;
-        let report = params.report(opcode[0], &plugin);
-        for i in 0..BLOCK {
-            for channel in 0..2 {
-                let value = buffers
-                    .outputs
-                    .get(channel)
-                    .and_then(|ch| ch.get(i))
-                    .copied()
-                    .unwrap_or_default();
-                let safe = if value.is_finite() {
-                    value.clamp(-4.0, 4.0)
+        let command = if opcode & OPCODE_COMMAND != 0 {
+            Some(EditorCommand::read(&mut input)?)
+        } else {
+            None
+        };
+        let want_state = opcode & 1 != 0;
+        refresh_pending |= opcode & OPCODE_REFRESH != 0;
+
+        let mut status = if control { STATUS_CONTROL } else { 0 };
+        let mut report = None;
+        let mut saved_state = None;
+        let guard = (!control || refresh_pending || want_state)
+            .then(&acquire_plugin)
+            .flatten();
+        match guard {
+            Some(mut plugin) => {
+                if !control {
+                    params.apply(&mut plugin)?;
+                    buffers.clear();
+                    if instrument {
+                        if std::mem::take(&mut panic_next) {
+                            let _ = plugin.midi_panic();
+                        }
+                        for event in LiveMidiEvent::decode_packet(&notes)? {
+                            let event = event?;
+                            deliver_midi(event, &mut held, &mut sustained, |message, offset| {
+                                plugin
+                                    .send_midi_event_at(message, offset)
+                                    .map_err(|e| format!("VST3 instrument MIDI delivery: {e}"))
+                            })?;
+                        }
+                    } else {
+                        for (channel, samples) in buffers.inputs.iter_mut().enumerate() {
+                            for (i, dest) in samples.iter_mut().enumerate().take(BLOCK) {
+                                let start = (i * 2 + channel) * 4;
+                                let sample = f32::from_le_bytes(
+                                    audio[start..start + 4].try_into().expect("float sample"),
+                                );
+                                *dest = if sample.is_finite() { sample } else { 0.0 };
+                            }
+                        }
+                    }
+                    plugin
+                        .process_audio(&mut buffers)
+                        .map_err(|e| format!("Process live VST3 audio: {e}"))?;
+                    for i in 0..BLOCK {
+                        for channel in 0..2 {
+                            let sample = buffers
+                                .outputs
+                                .get(channel)
+                                .and_then(|ch| ch.get(i))
+                                .copied()
+                                .unwrap_or(0.0);
+                            let safe = if sample.is_finite() {
+                                sample.clamp(-4.0, 4.0)
+                            } else {
+                                0.0
+                            };
+                            let start = (i * 2 + channel) * 4;
+                            audio[start..start + 4].copy_from_slice(&safe.to_le_bytes());
+                        }
+                    }
                 } else {
-                    0.0
-                };
-                let offset = (i * 2 + channel) * 4;
-                audio[offset..offset + 4].copy_from_slice(&safe.to_le_bytes());
-            }
-        }
-
-        let mut status = 0_u8;
-        if report.is_some() {
-            status |= crate::stream_params::STATUS;
-        }
-        let mut saved_state = Vec::new();
-        if opcode[0] & 1 != 0 {
-            match plugin.save_state() {
-                Ok(state) if state.len() <= daw_engine::live_plugin::MAX_PLUGIN_STATE_BYTES => {
-                    saved_state = state;
-                    status |= STATE_SAVED;
+                    params.touched.clear();
                 }
-                Ok(_) | Err(_) => status |= STATE_FAILED,
+                report = params.report(std::mem::take(&mut refresh_pending), &plugin);
+                if want_state && params.carried.is_empty() {
+                    saved_state = Some(plugin.save_state());
+                }
             }
+            None if !control => {
+                // The editor holds the plug-in: answer without it. An effect
+                // passes its input through; an instrument is silent, and
+                // releases its notes once it is back.
+                status |= STATUS_AUDIO_SUBSTITUTED;
+                if instrument {
+                    audio.fill(0);
+                    panic_next |= notes[0] != 0;
+                }
+                if !params.events.is_empty() {
+                    // Keep the values: they land with the next block.
+                    params.carry();
+                }
+            }
+            None => {}
         }
-
-        output
-            .write_all(&[status])
-            .map_err(|e| format!("Write VST3 instrument status: {e}"))?;
-        output
-            .write_all(&audio)
-            .map_err(|e| format!("Write VST3 instrument audio: {e}"))?;
-        if status & STATE_SAVED != 0 {
-            output
-                .write_all(&(saved_state.len() as u32).to_le_bytes())
-                .map_err(|e| format!("Write VST3 instrument state length: {e}"))?;
-            output
-                .write_all(&saved_state)
-                .map_err(|e| format!("Write VST3 instrument state: {e}"))?;
+        reply.clear();
+        reply.push(0);
+        if !control {
+            reply.extend_from_slice(&audio);
+        }
+        match saved_state {
+            Some(Ok(state)) if state.len() <= daw_engine::live_plugin::MAX_PLUGIN_STATE_BYTES => {
+                status |= STATE_SAVED;
+                reply.extend_from_slice(&(state.len() as u32).to_le_bytes());
+                reply.extend_from_slice(&state);
+            }
+            Some(_) => status |= STATE_FAILED,
+            None if want_state => status |= STATE_FAILED,
+            None => {}
         }
         if let Some(report) = &report {
-            output
-                .write_all(report)
-                .map_err(|e| format!("Write VST3 instrument parameters: {e}"))?;
+            status |= crate::stream_params::STATUS;
+            reply.extend_from_slice(report);
         }
+        let collected = link.collect(false);
+        if !collected.notices.is_empty() {
+            status |= STATUS_NOTICES;
+            encode_notices(&collected.notices, &mut reply);
+        }
+        reply[0] = status;
+        output
+            .write_all(&reply)
+            .map_err(|e| format!("Write live VST3 reply: {e}"))?;
         output
             .flush()
-            .map_err(|e| format!("Flush VST3 instrument audio: {e}"))?;
+            .map_err(|e| format!("Flush VST3 audio: {e}"))?;
+        // The command must not take the plug-in away from the block that
+        // carried it. Later blocks can still contend with the editor.
+        if let Some(command) = command {
+            link.send([MainJob::Editor(command)]);
+        }
     }
-    plugin.stop_processing().map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -650,6 +709,95 @@ fn write_ready(output: &mut impl Write, latency: u32, tail: u32, uid: &str) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_editor_marks_dry_or_silent_audio_without_marking_control_replies() {
+        for instrument in [false, true] {
+            let dry = [0x3e; BYTES];
+            let mut packets = vec![1 | OPCODE_REFRESH];
+            packets.extend_from_slice(&dry);
+            if instrument {
+                packets.extend_from_slice(&[0; LIVE_MIDI_PACKET_BYTES]);
+            }
+            packets.push(OPCODE_CONTROL);
+            let (waker, _reader) = crate::worker_link::wake_pipe().unwrap();
+            let (mut link, _main) = crate::worker_link::link(waker);
+            let mut reply = Vec::new();
+            audio_loop(
+                packets.as_slice(),
+                &mut reply,
+                || None,
+                &mut link,
+                Vst3Params {
+                    ids: vec![],
+                    known: Default::default(),
+                    reported: Default::default(),
+                    events: vec![],
+                    carried: Default::default(),
+                    touched: vec![],
+                },
+                48_000,
+                instrument,
+            )
+            .unwrap();
+            assert_eq!(reply.len(), BYTES + 2);
+            assert_eq!(reply[0], STATUS_AUDIO_SUBSTITUTED | STATE_FAILED);
+            assert_eq!(
+                &reply[1..=BYTES],
+                if instrument { &[0; BYTES] } else { &dry }
+            );
+            assert_eq!(reply[BYTES + 1], STATUS_CONTROL);
+        }
+    }
+
+    #[test]
+    fn occupied_editor_mutex_does_not_wait_for_editor_to_finish() {
+        let plugin = Mutex::new(());
+        let editor = plugin.lock().unwrap();
+        let started = Instant::now();
+        assert!(lock_for_block(&plugin).is_none());
+        // Leave scheduler headroom while detecting the old 100 ms wait.
+        assert!(started.elapsed() < Duration::from_millis(100));
+        drop(editor);
+        assert!(lock_for_block(&plugin).is_some());
+    }
+
+    #[test]
+    fn sustained_editor_contention_keeps_only_latest_known_value_per_parameter() {
+        let mut params = Vst3Params {
+            ids: vec![7],
+            known: [7].into(),
+            reported: Default::default(),
+            events: Vec::new(),
+            carried: HashMap::new(),
+            touched: Vec::new(),
+        };
+        for i in 0..128 {
+            params.events.extend([
+                LiveParamEvent {
+                    id: 7,
+                    offset: 12,
+                    value: f64::from(i) / 127.0,
+                },
+                LiveParamEvent {
+                    id: 7,
+                    offset: 1,
+                    value: 0.2,
+                },
+                LiveParamEvent {
+                    id: 8,
+                    offset: 33,
+                    value: 0.3,
+                },
+            ]);
+            params.carry();
+        }
+        assert!(params.events.is_empty());
+        assert_eq!(params.carried.len(), 1);
+        assert_eq!(params.carried[&7].offset, 0);
+        assert_eq!(params.carried[&7].value, 1.0);
+    }
+
     #[test]
     fn forwards_vst3_expression_and_releases_sustain_on_panic() {
         let mut held = [[0; 128]; 16];

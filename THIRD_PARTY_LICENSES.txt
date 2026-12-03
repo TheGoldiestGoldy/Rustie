@@ -300,6 +300,12 @@ clack-common 0.2.0
   LICENSE-APACHE: [bb28c48e3e07]
   LICENSE-MIT: [5561edd4b992]
 
+clack-extensions 0.2.0
+  Licence: MIT OR Apache-2.0
+  Repository: https://github.com/prokopyl/clack
+  LICENSE-APACHE: [bb28c48e3e07]
+  LICENSE-MIT: [5561edd4b992]
+
 clack-host 0.2.0
   Licence: MIT OR Apache-2.0
   Repository: https://github.com/prokopyl/clack
