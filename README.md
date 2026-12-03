@@ -130,6 +130,8 @@ We want Rusty to become the DAW people reach for first, on Linux and then everyw
 
 Rusty has no price, no tiers and no subscription, and it never will. The licence, **GPL-3.0-or-later**, guarantees that the code stays open: anyone can read it, change it and share it, and nobody can lock it away.
 
+<br>
+
 Development is funded by people who choose to support it. Donations pay for development time, test hardware and, one day, a small team. Contributions of code, sounds, testing and honest feedback matter just as much.
 - **Sponsor:** _GitHub Sponsors link coming soon_
 - **One-off tip:** https://ko-fi.com/rustydaw
