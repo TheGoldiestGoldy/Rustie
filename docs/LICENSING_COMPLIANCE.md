@@ -5,9 +5,35 @@
 ## Automated boundary
 
 - `deny.toml` permits only the owner-approved GPL-compatible SPDX list, warns on duplicate crate versions, denies unknown registries/Git sources and checks RustSec advisories (including unmaintained advisories across the whole graph).
-- `scripts/check-license-compliance.py` requires a GPL-3.0-or-later SPDX header in every tracked `.rs`, keeps the original MIT/Paul Kellett credit on each mda port, validates pinned/approved factory sources, rejects NC/proprietary/SSPL/BUSL markers and requires every repository factory/demo audio file, embedded instrument table and SoundFont fixture to have exactly one provenance entry. It also fails cleanly on missing patterns, duplicate matches, unresolved metadata paths and malformed registry JSON.
+- `scripts/check-license-compliance.py` requires a GPL-3.0-or-later SPDX header in every tracked `.rs`, keeps the original MIT/Paul Kellett credit on each mda port, validates pinned/approved download sources against `allowed_licenses`, validates repository content against the separate explicit `allowed_repository_licenses` list (CC0-1.0, GPL-3.0-or-later, MIT), rejects NC/proprietary/SSPL/BUSL markers and requires every repository factory/demo audio file in Rusty's supported formats (including FLAC), embedded instrument table and SoundFont fixture to have exactly one provenance entry. It also fails cleanly on missing patterns, duplicate matches, unresolved metadata paths and malformed registry JSON.
 - `scripts/tests/test_license_compliance.py` proves the positive path and the required negative paths (missing asset, duplicate match, unsupported licence, missing SPDX header, lost port notice, missing metadata path, malformed metadata, missing release notice). CI runs these fixture tests before the guard.
 - `scripts/generate-third-party-notices.py` records shipped Rust crates, vendored mda source/tables and dynamically linked Linux system interfaces. It regenerates `THIRD_PARTY_LICENSES.txt` and `docs/DEPENDENCIES.md`.
+
+## Follow-up, 3 December 2026
+
+Independent review of merged PR #58 reproduced two guard holes. Both are fixed on `launch/29-licensing-followup` and covered by negative fixture tests; no licence exception, advisory ignore or release clearance is approved by this follow-up.
+
+| Hole | Reproduced failure | Fix | Regression test |
+|---|---|---|---|
+| Repository-content licences were not checked against an allowlist | A `repository_content` entry declaring `license: "Unspecified"` passed | `CONTENT_SOURCES.json` now declares `allowed_repository_licenses` (`CC0-1.0`, `GPL-3.0-or-later`, `MIT`); every entry must match it, and the list itself is rejected if it contains NC/proprietary/SSPL/BUSL terms | `test_unspecified_repository_licence_fails`, `test_repository_licence_outside_explicit_allowlist_fails`, `test_missing_repository_licence_allowlist_fails`, `test_rejected_licence_in_repository_allowlist_fails` |
+| `.flac` was absent from the content suffix inventory | An unregistered `.flac` in `crates/daw-engine/assets` passed | The scan now covers every supported content format (`.aif`, `.aiff`, `.flac`, `.i16`, `.m4a`, `.mid`, `.midi`, `.mp3`, `.ogg`, `.sf2`, `.sfz`, `.wav`) and includes the top-level `assets/` root | `test_unregistered_flac_fails`, `test_all_supported_content_suffixes_are_audited` |
+
+The independent-review reproduction now reports `repository content test has non-allowed licence: Unspecified` and `content file has no CONTENT_SOURCES.json entry: crates/daw-engine/assets/unregistered.flac`.
+
+Verification on 3 December 2026 in `worktree 29-licensing-followup` at base `5f67737`, with Rust 1.97.0:
+
+| Check | Command | Observed result |
+|---|---|---|
+| Guard fixture tests | `python3 -m unittest discover -s scripts/tests -v` | **24 passed**, 0 failed |
+| Source/content guard | `python3 scripts/check-license-compliance.py` | **PASS** |
+| Notices bundle | `python3 scripts/generate-third-party-notices.py --check` | **PASS** |
+| Rust format | `cargo +1.97.0 fmt --all -- --check` | **PASS** |
+| Strict Clippy | `cargo +1.97.0 clippy --workspace --all-targets --locked -- -D warnings` | **PASS** |
+| Rust tests | `cargo +1.97.0 test --workspace --locked` | **668 passed**, 0 failed, 16 ignored |
+| RT allocation guard | `cargo +1.97.0 test -p daw-engine --release --locked --test rt_no_alloc` | **37 passed**, 0 failed |
+| Dependency gate | `cargo-deny 0.22.2 --manifest-path ./Cargo.toml check` | **PASS with the existing unapproved exceptions** (see below) |
+
+The 24 fixture tests are 18 first-pass tests plus 6 follow-up regressions. The dependency gate result above is still conditional on the unchanged owner-review exceptions and is not release clearance.
 
 ## Reproduced evidence, 2 December 2026
 

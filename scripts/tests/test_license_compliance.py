@@ -42,9 +42,15 @@ class ComplianceFixtureTests(unittest.TestCase):
         sources: list[dict] | None = None,
         repository_content: list[dict] | None = None,
         allowed: list[str] | None = None,
+        repository_allowed: list[str] | None = None,
     ) -> None:
         registry = {
             "allowed_licenses": allowed if allowed is not None else ["CC0-1.0", "CC-BY-4.0"],
+            "allowed_repository_licenses": (
+                repository_allowed
+                if repository_allowed is not None
+                else ["CC0-1.0", "GPL-3.0-or-later", "MIT"]
+            ),
             "sources": sources or [],
             "repository_content": repository_content or [],
         }
@@ -122,6 +128,76 @@ class ComplianceFixtureTests(unittest.TestCase):
         self.assertIn("non-allowed licence", problems)
         self.assertIn("rejected licence terms", problems)
 
+    def test_unspecified_repository_licence_fails(self) -> None:
+        self.touch("site/media/kits/kick.wav")
+        self.touch("crates/daw-engine/examples/demo.rs")
+        self.write_registry(
+            repository_content=[self.repository_entry(license="Unspecified")]
+        )
+        problems = "\n".join(self.content_problems())
+        self.assertIn(
+            "repository content original-kit has non-allowed licence: Unspecified", problems
+        )
+
+    def test_repository_licence_outside_explicit_allowlist_fails(self) -> None:
+        self.touch("site/media/kits/kick.wav")
+        self.touch("crates/daw-engine/examples/demo.rs")
+        self.write_registry(
+            repository_content=[self.repository_entry()],
+            repository_allowed=["MIT"],
+        )
+        self.assertIn("non-allowed licence: GPL-3.0-or-later", "\n".join(self.content_problems()))
+
+    def test_missing_repository_licence_allowlist_fails(self) -> None:
+        registry = {
+            "allowed_licenses": ["CC0-1.0"],
+            "sources": [],
+            "repository_content": [self.repository_entry()],
+        }
+        self.touch("CONTENT_SOURCES.json", json.dumps(registry))
+        self.assertIn(
+            "allowed_repository_licenses must be a non-empty list",
+            "\n".join(self.content_problems()),
+        )
+
+    def test_rejected_licence_in_repository_allowlist_fails(self) -> None:
+        self.write_registry(repository_allowed=["CC-BY-NC-4.0"])
+        problems = "\n".join(self.content_problems())
+        self.assertIn("allowed_repository_licenses contains rejected licence terms", problems)
+        self.assertIn("CC-BY-NC-4.0", problems)
+
+    def test_unregistered_flac_fails(self) -> None:
+        self.touch("crates/daw-engine/assets/unregistered.flac")
+        self.write_registry()
+        self.assertIn(
+            "content file has no CONTENT_SOURCES.json entry",
+            "\n".join(self.content_problems()),
+        )
+
+    def test_all_supported_content_suffixes_are_audited(self) -> None:
+        suffixes = (
+            ".aif",
+            ".aiff",
+            ".flac",
+            ".i16",
+            ".m4a",
+            ".mid",
+            ".midi",
+            ".mp3",
+            ".ogg",
+            ".sf2",
+            ".sfz",
+            ".wav",
+        )
+        for suffix in suffixes:
+            self.touch(f"site/media/unregistered{suffix}")
+        self.touch("site/media/unregistered-uppercase.FLAC")
+        self.write_registry()
+        problems = "\n".join(self.content_problems())
+        for suffix in suffixes:
+            self.assertIn(f"unregistered{suffix}", problems)
+        self.assertIn("unregistered-uppercase.FLAC", problems)
+
     def test_missing_source_file_fails(self) -> None:
         self.touch("site/media/kits/kick.wav")
         self.write_registry(
@@ -161,7 +237,7 @@ class ComplianceFixtureTests(unittest.TestCase):
         )
         problems: list[str] = []
         checker.check_content(self.root, problems)
-        self.assertIn("allowed_licenses must be a list", "\n".join(problems))
+        self.assertIn("allowed_licenses must be a non-empty list", "\n".join(problems))
 
     def test_missing_release_or_port_notice_fails(self) -> None:
         (self.root / "THIRD_PARTY_LICENSES.txt").unlink()

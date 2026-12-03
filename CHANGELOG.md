@@ -1,5 +1,10 @@
 # Changelog
 
+## 3 December 2026: Close the licensing guard gaps (launch 29, follow-up)
+
+- Repository content now has its own explicit licence allowlist in `CONTENT_SOURCES.json` (`CC0-1.0`, `GPL-3.0-or-later`, `MIT`). The guard rejects any repository entry outside it, including `Unspecified`, and rejects an allowlist that contains non-commercial, proprietary, SSPL or BUSL terms. Previously only download sources were checked against a list.
+- The content scan now covers every supported audio/content suffix, including FLAC, AIFF, M4A and MIDI, and includes the top-level `assets/` root. An unregistered FLAC can no longer pass.
+- New negative fixture tests reproduce both review findings; the guard suite grows from 18 to 24 tests. This is still an engineering check, not legal advice, and it does not approve the existing Ubuntu Font Licence, advisory or BSD-1-Clause items.
 ## 2 December 2026: Factory sound previews and Library player (launch 22a)
 
 - **Hear a factory sound before loading it.** Every factory instrument, drum kit, one-shot, loop and built-in PNO-1/EPN-1/SYN-1/FM-1 preset can have a short Ogg Vorbis demo. Single-clicking a Factory row starts it immediately; dragging still inserts the sound.
