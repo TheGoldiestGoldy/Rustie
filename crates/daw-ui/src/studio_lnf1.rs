@@ -408,8 +408,7 @@ fn draw_lnf1_encoder(
     value: &mut f32,
     spec: daw_engine::Lnf1ParamSpec,
 ) -> bool {
-    let span = (spec.max - spec.min).max(f32::EPSILON);
-    let mut normal = ((*value - spec.min) / span).clamp(0.0, 1.0);
+    let mut normal = spec.normalize(*value);
     let before = normal;
     let response = ui
         .push_id(("lnf1-encoder", slot), |ui| eg_knob(ui, &mut normal, 52.0, true))
@@ -428,7 +427,7 @@ fn draw_lnf1_encoder(
     } else if response.changed() {
         let fine = ui.input(|input| input.modifiers.shift);
         let delta = (normal - before) * if fine { 0.1 } else { 1.0 };
-        *value = (spec.min + (before + delta) * span).clamp(spec.min, spec.max);
+        *value = spec.denormalize(before + delta);
         changed = true;
     }
     ui.label(

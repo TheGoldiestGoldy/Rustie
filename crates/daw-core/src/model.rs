@@ -900,8 +900,18 @@ fn default_effect_tone() -> f32 {
 
 impl BuiltinEffect {
     pub fn new(kind: BuiltinEffectKind) -> Self {
+        Self::with_uid(kind, fresh_effect_uid())
+    }
+
+    /// Obtain the same defaults without allocating a persistent device ID.
+    /// This value must not be inserted into a project.
+    pub(crate) fn defaults_for_metadata(kind: BuiltinEffectKind) -> Self {
+        Self::with_uid(kind, 0)
+    }
+
+    fn with_uid(kind: BuiltinEffectKind, uid: u64) -> Self {
         Self {
-            uid: fresh_effect_uid(),
+            uid,
             kind,
             enabled: true,
             gains_db: [0.0; 8],
