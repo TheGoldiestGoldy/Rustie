@@ -14,6 +14,7 @@ const AUTOMATION_LANE_H: f32 = 56.0;
 const LOOP_ZONE_H: f32 = 11.0;
 /// Pointer distance that grabs an automation point or loop edge.
 const GRAB_PX: f32 = 6.0;
+const REVEAL_AUTOMATION_LANE: &str = "reveal_automation_lane";
 
 fn automation_lanes_height(track: &Track) -> f32 {
     track.automation.len() as f32 * AUTOMATION_LANE_H
@@ -92,7 +93,8 @@ fn automation_value_text(target: AutomationTarget, value: f32) -> String {
 fn automation_lane_ui(
     ui: &mut egui::Ui,
     painter: &egui::Painter,
-    track: &Track,
+    owner: u64,
+    lane: &AutomationLane,
     label: &str,
     lane_index: usize,
     rect: Rect,
@@ -100,8 +102,8 @@ fn automation_lane_ui(
     zoom: f32,
     snap: bool,
     drag: &mut Option<(u64, usize, usize)>,
+    parameter: Option<daw_core::params::DeviceParamInfo>,
 ) -> Option<AutomationEdit> {
-    let lane = &track.automation[lane_index];
     let header = Rect::from_min_max(rect.min, Pos2::new(lane_left, rect.bottom()));
     let body = Rect::from_min_max(Pos2::new(lane_left, rect.top()), rect.max);
     painter.rect_filled(rect, 0.0, EG_VOID);
@@ -130,9 +132,9 @@ fn automation_lane_ui(
         (x_rect, "X", false, "x"),
     ] {
         let response = ui.interact(key_rect,
-            egui::Id::new(("automation-key", track.id, lane_index, salt)), Sense::click())
+            egui::Id::new(("automation-key", owner, lane_index, salt)), Sense::click())
             .help(if salt == "on" { "AUTOMATION ON" } else { "REMOVE LANE" }, if salt == "on" {
-                "Play this automation lane. Off leaves the track's own setting in charge."
+                "Play this automation lane. Off restores the manual setting."
             } else {
                 "Remove this automation lane and its points."
             });
@@ -144,9 +146,9 @@ fn automation_lane_ui(
             if lit { EG_EMBER } else { EG_ASH });
         if response.clicked() {
             edit = Some(if salt == "on" {
-                AutomationEdit::ToggleLane { track: track.id, lane: lane_index }
+                AutomationEdit::ToggleLane { track: owner, lane: lane_index }
             } else {
-                AutomationEdit::RemoveLane { track: track.id, lane: lane_index }
+                AutomationEdit::RemoveLane { track: owner, lane: lane_index }
             });
         }
     }
@@ -192,15 +194,15 @@ fn automation_lane_ui(
             "CLICK TO ADD A POINT", EG_SMOKE);
     }
 
-    let response = ui.interact(body, egui::Id::new(("automation-lane", track.id, lane_index)),
+    let response = ui.interact(body, egui::Id::new(("automation-lane", owner, lane_index)),
         Sense::click_and_drag());
-    help_at(ui, header, "AUTOMATION", format!("{label} changes over time on this track."));
+    help_at(ui, header, "AUTOMATION", format!("{label} changes over time in the Arrangement."));
     help_at(ui, body, "AUTOMATION", "Click adds a point, drag moves, right-click removes.");
     let pointer = response.interact_pointer_pos().or(response.hover_pos());
     let hit = pointer.and_then(|pos| {
         points.iter().position(|p| p.distance(pos) <= GRAB_PX)
     });
-    let dragging = drag.filter(|(t, l, _)| *t == track.id && *l == lane_index).map(|(_, _, p)| p);
+    let dragging = drag.filter(|(t, l, _)| *t == owner && *l == lane_index).map(|(_, _, p)| p);
     for (index, point) in points.iter().enumerate() {
         let active = Some(index) == dragging || (Some(index) == hit && response.hovered());
         let size = if active { 4.5 } else { 3.0 };
@@ -215,8 +217,14 @@ fn automation_lane_ui(
         && let Some(p) = lane.points.get(index)
         && let Some(screen) = points.get(index)
     {
+        let value = match parameter {
+            Some(info) if info.unit == daw_core::params::ParamUnit::Hertz => {
+                format!("{:.0} Hz", info.denormalize(p.value))
+            }
+            _ => automation_value_text(lane.target, p.value),
+        };
         painter.text(*screen + Vec2::new(8.0, -9.0), egui::Align2::LEFT_CENTER,
-            automation_value_text(lane.target, p.value), eg_mono(9.0), EG_BONE);
+            value, eg_mono(9.0), EG_BONE);
     }
 
     if response.drag_started() {
@@ -224,13 +232,13 @@ fn automation_lane_ui(
         // threshold; grab whatever was under the press, not the pointer now.
         let origin = ui.input(|i| i.pointer.press_origin()).or(pointer);
         let grabbed = origin.and_then(|pos| points.iter().position(|p| p.distance(pos) <= GRAB_PX));
-        *drag = grabbed.map(|index| (track.id, lane_index, index));
+        *drag = grabbed.map(|index| (owner, lane_index, index));
         if drag.is_none()
             && let Some(pos) = origin
         {
             // Dragging from empty space drops a new point and keeps hold of it.
             edit = Some(AutomationEdit::Add {
-                track: track.id,
+                track: owner,
                 lane: lane_index,
                 tick: tick_of(pos.x),
                 value: automation_y_to_value(lane.target, pos.y, rect),
@@ -246,7 +254,7 @@ fn automation_lane_ui(
             .map_or(0, |p| p.time.ticks() + 1);
         let hi = lane.points.get(index + 1).map_or(i64::MAX, |p| p.time.ticks() - 1);
         edit = Some(AutomationEdit::Move {
-            track: track.id,
+            track: owner,
             lane: lane_index,
             point: index,
             tick: tick_of(pos.x).clamp(lo, hi.max(lo)),
@@ -259,14 +267,14 @@ fn automation_lane_ui(
     }
     if response.double_clicked() || response.secondary_clicked() {
         if let Some(index) = hit {
-            edit = Some(AutomationEdit::Remove { track: track.id, lane: lane_index, point: index });
+            edit = Some(AutomationEdit::Remove { track: owner, lane: lane_index, point: index });
         }
     } else if response.clicked()
         && hit.is_none()
         && let Some(pos) = pointer
     {
         edit = Some(AutomationEdit::Add {
-            track: track.id,
+            track: owner,
             lane: lane_index,
             tick: tick_of(pos.x),
             value: automation_y_to_value(lane.target, pos.y, rect),
@@ -379,6 +387,58 @@ fn loop_bracket_ui(
 }
 
 impl Studio {
+    fn device_automation_info(
+        &self,
+        owner: u64,
+        target: AutomationTarget,
+    ) -> Option<daw_core::params::DeviceParamInfo> {
+        daw_core::params::automation_device_param_info(
+            &self.project,
+            (owner != MASTER_CHANNEL_KEY).then_some(owner),
+            target,
+        )
+    }
+
+    fn automation_lanes_mut(&mut self, owner: u64) -> Option<&mut Vec<AutomationLane>> {
+        if owner == MASTER_CHANNEL_KEY {
+            Some(&mut self.project.master.automation)
+        } else {
+            Some(&mut self.project.track_mut(owner)?.automation)
+        }
+    }
+
+    fn show_filter_cutoff_lane(&mut self, ctx: &egui::Context, owner: u64, device_uid: u64) {
+        if self.recorder.is_some() || self.midi_take.is_some() {
+            return;
+        }
+        let param = daw_core::EffectParam::Cutoff as u16;
+        let target = if owner == MASTER_CHANNEL_KEY {
+            AutomationTarget::MasterDevice { device_uid, param }
+        } else {
+            AutomationTarget::DeviceParam { device_uid, param }
+        };
+        let Some(info) = self.device_automation_info(owner, target) else { return };
+        let Some(effect) = self.effect_chain(owner).and_then(|chain| {
+            chain.iter().find(|effect| effect.uid == device_uid && effect.kind == BuiltinEffectKind::Filter)
+        }) else { return };
+        let value = info.normalize(effect.beat.cutoff_hz);
+        let tick = self.tick_at_frame(self.playhead_frame).max(0);
+        let Some(lanes) = self.automation_lanes_mut(owner) else { return };
+        if !lanes.iter().any(|lane| lane.target == target) {
+            let mut lane = AutomationLane::new(target);
+            lane.set_point(MusicalTime::from_ticks(tick), value);
+            lanes.push(lane);
+            self.dirty = true;
+            self.refresh_arrangement_schedule();
+        }
+        self.change_view(View::Arrangement);
+        self.detail = Detail::Channel;
+        self.status = "FILTER cutoff automation · click to add points, drag to move".into();
+        ctx.data_mut(|data| {
+            data.insert_temp(egui::Id::new(REVEAL_AUTOMATION_LANE), (owner, target));
+        });
+    }
+
     /// Loop bracket in project frames for the running Arrangement playback.
     /// Takes never loop: recording across a wrap would overwrite the take.
     fn playback_loop_frames(&self) -> Option<(u64, u64)> {
@@ -729,7 +789,7 @@ impl Studio {
         let refresh = match edit {
             AutomationEdit::Commit => true,
             AutomationEdit::Add { track, lane, tick, value, hold } => {
-                if let Some(l) = self.project.track_mut(track).and_then(|t| t.automation.get_mut(lane)) {
+                if let Some(l) = self.automation_lanes_mut(track).and_then(|lanes| lanes.get_mut(lane)) {
                     let index = l.set_point(MusicalTime::from_ticks(tick), value);
                     if hold {
                         self.automation_drag = Some((track, lane, index));
@@ -738,7 +798,7 @@ impl Studio {
                 !hold
             }
             AutomationEdit::Move { track, lane, point, tick, value } => {
-                if let Some(l) = self.project.track_mut(track).and_then(|t| t.automation.get_mut(lane)) {
+                if let Some(l) = self.automation_lanes_mut(track).and_then(|lanes| lanes.get_mut(lane)) {
                     let target = l.target;
                     if let Some(p) = l.points.get_mut(point) {
                         p.time = MusicalTime::from_ticks(tick.max(0));
@@ -748,7 +808,7 @@ impl Studio {
                 false
             }
             AutomationEdit::Remove { track, lane, point } => {
-                if let Some(l) = self.project.track_mut(track).and_then(|t| t.automation.get_mut(lane))
+                if let Some(l) = self.automation_lanes_mut(track).and_then(|lanes| lanes.get_mut(lane))
                     && point < l.points.len()
                 {
                     l.points.remove(point);
@@ -756,16 +816,16 @@ impl Studio {
                 true
             }
             AutomationEdit::ToggleLane { track, lane } => {
-                if let Some(l) = self.project.track_mut(track).and_then(|t| t.automation.get_mut(lane)) {
+                if let Some(l) = self.automation_lanes_mut(track).and_then(|lanes| lanes.get_mut(lane)) {
                     l.enabled = !l.enabled;
                 }
                 true
             }
             AutomationEdit::RemoveLane { track, lane } => {
-                if let Some(t) = self.project.track_mut(track)
-                    && lane < t.automation.len()
+                if let Some(lanes) = self.automation_lanes_mut(track)
+                    && lane < lanes.len()
                 {
-                    t.automation.remove(lane);
+                    lanes.remove(lane);
                 }
                 self.automation_drag = None;
                 // Without the lane the fader owns the gain again.

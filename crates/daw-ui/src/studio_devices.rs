@@ -359,6 +359,7 @@ impl Studio {
         }
         let mut changed = false;
         let mut operation: Option<(usize, &'static str)> = None;
+        let mut cutoff_lane = None;
         let sample_rate = self.sample_rate;
         let gain_reduction = self.track_gain_reduction_db(id);
         let key_level = self.track_key_level(id);
@@ -437,6 +438,14 @@ impl Studio {
                             operation = Some((index, "remove"));
                         }
                     });
+                    if effect.kind == BuiltinEffectKind::Filter
+                        && ui.button("Show cutoff automation")
+                            .help("FILTER CUTOFF AUTOMATION",
+                                "Show the cutoff lane in Arrangement. A new lane starts at the current cutoff.")
+                            .clicked()
+                    {
+                        cutoff_lane = Some(effect.uid);
+                    }
                     match effect.kind {
                         BuiltinEffectKind::Eq3 => {
                             ui.horizontal(|ui| {
@@ -560,6 +569,9 @@ impl Studio {
             // Knobs go to the live parameter banks; only structural edits
             // rebuild (studio_live_params.rs).
             self.effect_chain_edited(id, &structure_before);
+        }
+        if let Some(uid) = cutoff_lane {
+            self.show_filter_cutoff_lane(ui.ctx(), id, uid);
         }
         ui.add_space(3.0);
         ui.label(egui::RichText::new(

@@ -760,13 +760,11 @@ mod export_tests {
         let filter = BuiltinEffect::new(BuiltinEffectKind::Filter);
         let uid = filter.uid;
         track.effects.push(filter);
-        let mut lane = AutomationLane::new(AutomationTarget::DeviceParam {
-            device_uid: uid, param: daw_core::EffectParam::Cutoff as u16,
-        });
+        studio.show_filter_cutoff_lane(&egui::Context::default(), 91, uid);
+        let lane = &mut studio.project.track_mut(91).unwrap().automation[0];
         lane.set_point(MusicalTime::ZERO, 1.0);
         lane.set_point(MusicalTime::from_ticks(2 * PPQ), 1.0);
         lane.set_point(MusicalTime::from_ticks(4 * PPQ), 0.0);
-        track.automation.push(lane);
 
         let schedule = studio.compiled_arrangement_schedule();
         assert_eq!(schedule.curves().len(), 1);
@@ -836,15 +834,32 @@ mod export_tests {
         let master_filter = BuiltinEffect::new(BuiltinEffectKind::Filter);
         let master_uid = master_filter.uid;
         studio.project.master.effects.push(master_filter);
-        let mut lane = AutomationLane::new(AutomationTarget::MasterDevice {
-            device_uid: master_uid, param: daw_core::EffectParam::Cutoff as u16,
-        });
-        lane.set_point(MusicalTime::ZERO, 0.25);
-        studio.project.master.automation.push(lane);
+        studio.show_filter_cutoff_lane(&egui::Context::default(), MASTER_CHANNEL_KEY, master_uid);
+        let lane = &mut studio.project.master.automation[0];
+        lane.set_point(MusicalTime::ZERO, 0.0);
+        lane.set_point(MusicalTime::from_ticks(PPQ), 0.0);
+        lane.set_point(MusicalTime::from_ticks(2 * PPQ), 1.0);
         let master = studio.compiled_arrangement_schedule();
         assert!(matches!(master.curves(), [AutomationCurve {
             node: MASTER_ID, param: AutomationParam::NativeEffect { device, .. }, ..
         }] if *device == master_uid));
+        let graph = studio.compiled_graph_with_live(false).unwrap();
+        render_mix_to_wav(graph, &master, frames, &file, 48_000).unwrap();
+        let exported: Vec<f32> = hound::WavReader::open(&file).unwrap()
+            .into_samples::<f32>().map(Result::unwrap).collect();
+        fs::remove_file(&file).unwrap();
+        let mut graph = studio.compiled_graph_with_live(true).unwrap();
+        graph.set_sequencer(ArrangementSequencer::new(&master));
+        let (mut controller, mut engine) = daw_engine::create_engine(graph);
+        controller.immediate(EngineCommand::SetGain { node: METRONOME_ID, gain: 0.0 }).unwrap();
+        controller.seek_arrangement(0, 1).unwrap();
+        controller.immediate(EngineCommand::Play).unwrap();
+        let mut block = [0.0; 1024];
+        for expected in exported.chunks(block.len()) {
+            engine.process_interleaved(&mut block[..expected.len()], 2);
+            assert_eq!(&block[..expected.len()], expected, "master cutoff parity");
+        }
+        assert!(peak(&exported[beat * 5 * 2..beat * 6 * 2]) > 0.05, "master cutoff opens");
     }
 
     fn test_insert(name: &str) -> daw_core::ClapLiveInsert {
