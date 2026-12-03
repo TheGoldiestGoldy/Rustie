@@ -180,8 +180,6 @@ impl Studio {
                 }
         }
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("CLICK TO DRAW · DRAG TO MOVE · ALT-DRAG SETS VELOCITY · CTRL-CLICK OR DRAG A BOX TO SELECT · RIGHT-CLICK DELETES")
-                .font(eg_mono(8.5)).color(EG_SMOKE));
             if let Some(index) = self.piano_selected.filter(|index| *index < notes.len()) {
                 ui.add_space(EG_GRID);
                 let note = notes[index];

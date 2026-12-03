@@ -10,6 +10,9 @@ const LANE_HEIGHT_MIN: f32 = 48.0;
 const LANE_HEIGHT_MAX: f32 = 320.0;
 const LANE_GRIP_H: f32 = 7.0;
 const LANE_HEADER_H: f32 = 30.0;
+/// Below this editor width the velocity tools move into a local `TOOLS`
+/// menu so the lane selector and DRAW stay on screen at 1280 px.
+const LANE_TOOLS_INLINE_MIN_WIDTH: f32 = 1200.0;
 /// Horizontal spread between stems of notes that start together (chords).
 const CHORD_SPREAD_PX: f32 = 4.0;
 /// Pencil resolution on controller lanes: 1/64 note.
@@ -296,6 +299,7 @@ impl Studio {
         let ClipKind::Midi(midi) = &clip.kind else { return None };
         let mut edit: Option<PianoEdit> = None;
         let lane_kind = self.piano_lane;
+        let tools_inline = ui.available_width() >= LANE_TOOLS_INLINE_MIN_WIDTH;
 
         // ---- resize grip
         let (grip, grip_response) = ui.allocate_exact_size(
@@ -383,7 +387,17 @@ impl Studio {
             }
             ui.add_space(EG_GRID);
             match self.piano_lane {
-                PianoLane::Velocity => edit = self.velocity_tools(ui, notes),
+                PianoLane::Velocity => {
+                    if tools_inline {
+                        edit = self.velocity_tools(ui, notes);
+                    } else {
+                        ui.menu_button("TOOLS ▾", |ui| {
+                            ui.set_min_width(250.0);
+                            edit = self.velocity_tools(ui, notes);
+                        }).response.help("VELOCITY TOOLS",
+                            "Set, scale, randomise, ramp, compress or expand every note or the selection.");
+                    }
+                }
                 PianoLane::Controller(target) => {
                     if eg_key(ui, "piano-lane-clear", Vec2::new(58.0, 22.0), "CLEAR", false,
                         EgKeyStyle::Toggle)
@@ -909,6 +923,67 @@ mod midi_lane_tests {
     fn note(start: i64, pitch: u8, velocity: u8) -> MidiNote {
         MidiNote { pitch, velocity, muted: false,
             start: MusicalTime::from_ticks(start), duration: MusicalTime::from_ticks(PPQ) }
+    }
+
+    fn piano_labels(width: f32) -> Vec<String> {
+        let ctx = eg_test_context();
+        install_midnight_ember_theme(&ctx);
+        let mut studio = Studio::with_sample_rate(44_100);
+        let clip = studio.project.tracks.iter()
+            .flat_map(|track| track.all_clips())
+            .find(|clip| matches!(clip.kind, ClipKind::Midi(_)))
+            .cloned().expect("the starter project has a MIDI clip");
+        let output = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 700.0))),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| studio.piano_editor(ui, &clip));
+        });
+        output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn narrow_piano_lane_header_moves_tools_behind_a_local_menu() {
+        let labels = piano_labels(1000.0);
+        assert!(labels.iter().any(|label| label == "TOOLS ▾"),
+            "1280-class editor width offers the local tools menu");
+        assert!(!labels.iter().any(|label| label == "SET"),
+            "the rejected inline row would clip here");
+    }
+
+    #[test]
+    fn wide_piano_lane_header_keeps_every_tool_inline() {
+        let labels = piano_labels(1400.0);
+        for tool in ["SET", "-10%", "+10%", "RAND", "RAMP", "COMP", "EXP"] {
+            assert!(labels.iter().any(|label| label == tool), "{tool} missing: {labels:?}");
+        }
+        assert!(!labels.iter().any(|label| label == "TOOLS ▾"));
+    }
+
+    #[test]
+    fn velocity_tools_keep_every_action_available() {
+        let ctx = eg_test_context();
+        install_midnight_ember_theme(&ctx);
+        let mut studio = Studio::with_sample_rate(44_100);
+        let output = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 600.0))),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_max_width(260.0);
+                studio.velocity_tools(ui, &[]);
+            });
+        });
+        let labels = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        for tool in ["SET", "-10%", "+10%", "RAND", "RAMP", "COMP", "EXP"] {
+            assert!(labels.iter().any(|label| label == tool), "{tool} missing: {labels:?}");
+        }
     }
 
     #[test]

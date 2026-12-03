@@ -16,6 +16,7 @@ pub mod model;
 pub mod multisampler;
 pub mod params;
 pub mod plugin_state;
+pub mod preview;
 pub mod sampler;
 pub mod scales;
 pub mod session;
@@ -61,6 +62,7 @@ pub use params::{
 pub use plugin_state::{
     FORMAT_CLAP, FORMAT_VST3, MAX_PLUGIN_STATE_BYTES, PLUGIN_STATE_VERSION, PluginStateBlob,
 };
+pub use preview::{PreviewItem, PreviewManifest, PreviewPhrase, PreviewRole};
 pub use sampler::SamplerState;
 pub use scales::{PitchClass, ScaleDefinition, ScaleMode};
 pub use snapshot::ProjectSnapshot;

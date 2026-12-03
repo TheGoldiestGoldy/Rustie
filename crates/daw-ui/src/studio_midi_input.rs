@@ -430,14 +430,14 @@ impl Studio {
         }
     }
 
-    fn midi_device_editor(&mut self, ui: &mut egui::Ui) {
+    fn midi_device_editor(&mut self, ui: &mut egui::Ui, in_settings: bool) {
         ui.separator();
         ui.heading("Hardware MIDI keyboard");
         ui.weak("Select a MIDI track: play notes while stopped, or press REC to capture an editable MIDI clip.");
         let ports = Self::midi_ports();
         let mut connect_to = None;
-        ui.horizontal_wrapped(|ui| {
-            egui::ComboBox::from_id_salt("rustie_midi_input_port")
+        let (port, all_notes_off) = ui.horizontal_wrapped(|ui| {
+            let port = egui::ComboBox::from_id_salt("rustie_midi_input_port")
                 .selected_text(self.midi_name.as_deref().unwrap_or("Disconnected"))
                 .width(240.0)
                 .show_ui(ui, |ui| {
@@ -451,10 +451,16 @@ impl Studio {
                         }
                     }
                 }).response.help("MIDI INPUT", "Choose the MIDI keyboard input.");
-            if ui.button("All notes off").help("ALL NOTES OFF", "Release every held MIDI note.").clicked() {
+            let all_notes_off = ui.button("All notes off").help("ALL NOTES OFF", "Release every held MIDI note.");
+            if all_notes_off.clicked() {
                 self.midi_release_held_notes();
             }
-        });
+            (port.rect, all_notes_off.rect)
+        }).inner;
+        if in_settings {
+            self.settings_anchor(ui, "MIDI input", port);
+            self.settings_anchor(ui, "All notes off", all_notes_off);
+        }
         if let Some(target) = connect_to {
             match target {
                 Some(name) => self.midi_connect(&name),

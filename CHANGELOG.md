@@ -5,6 +5,32 @@
 - Repository content now has its own explicit licence allowlist in `CONTENT_SOURCES.json` (`CC0-1.0`, `GPL-3.0-or-later`, `MIT`). The guard rejects any repository entry outside it, including `Unspecified`, and rejects an allowlist that contains non-commercial, proprietary, SSPL or BUSL terms. Previously only download sources were checked against a list.
 - The content scan now covers every supported audio/content suffix, including FLAC, AIFF, M4A and MIDI, and includes the top-level `assets/` root. An unregistered FLAC can no longer pass.
 - New negative fixture tests reproduce both review findings; the guard suite grows from 18 to 24 tests. This is still an engineering check, not legal advice, and it does not approve the existing Ubuntu Font Licence, advisory or BSD-1-Clause items.
+## 2 December 2026: Factory sound previews and Library player (launch 22a)
+
+- **Hear a factory sound before loading it.** Every factory instrument, drum kit, one-shot, loop and built-in PNO-1/EPN-1/SYN-1/FM-1 preset can have a short Ogg Vorbis demo. Single-clicking a Factory row starts it immediately; dragging still inserts the sound.
+- **A real player under the factory credits panel.** PLAY/STOP, LOOP, a thin progress bar, the item name and the shared preview volume. Escape stops the preview when no text field has focus. Clicking another sound stops the previous voice.
+- **Real renders, not mock audio.** Musical previews use the normal offline engine path and the actual native instrument, SFZ multisample or drum-rack engine. Lead/FX get an original melody, keys/harmony the Am–F–C–G chords, bass the matching bass line and kits the same beat. One-shots and loops use their own audio. The four two-bar phrases are original Rusty data in `tools/content/demo-phrases/`.
+- **Bounded and reproducible.** Previews are stereo 48 kHz Ogg Vorbis at about 96 kbps, normalized to roughly −6 dBFS, with a manifest fingerprint over content/preset/phrase/renderer/codec inputs. The 9-item fixture batch is 503 KB; rerendering produced byte-identical files. One-shots are capped at 12 s; loops at two bars.
+- **No project mutation.** The preview voice has its own output stream and never enters the project graph, undo history, master settings or export. A missing preview is reported explicitly instead of showing fake playback.
+- **Content builds** generate preview files for installed packs and built-in presets; malformed packs or render failures stop the build instead of silently omitting previews.
+- **Generation CLI:** `cargo run -p daw-engine --bin render-previews -- --set fixtures`, then `--set native`, or `--set factory --pack <id>`. Full-catalog runs require `--pack`/`--limit` or an explicit `--yes`. See `tools/content/PREVIEWS.md`.
+- **New dependency:** `vorbis-enc` 0.1.1 (BSD-3-Clause, pure Rust, aoTuV port); notices regenerated. No project schema or `.slate.json` change.
+
+## 2 December 2026: Approved layout phase 2 (launch 01a)
+
+- **Library is drag-only for devices.** Single-clicking an instrument, native device, effect or plug-in row now only selects it; dragging inserts on the chosen track, group, return, master or the CHANNEL tab. Rows that used to say `+ ADD` say `DRAG`. A click never inserts, pushes an undo step or recompiles the graph. Sample rows audition through the real previewer on click; dragging a sample still places/imports it. MIDI-file rows select on click and import on drop.
+- **Session drops and feedback.** Drop Library devices onto Session tracks; audio and MIDI files dropped on a slot go to that empty slot. MIDI imports no longer overwrite an occupied Session slot. VST2 drops keep the selected clip on that track for offline rendering, and failed sample decodes report the error.
+- **Duplicate controls removed.** Session no longer repeats MIXER or `+ MIDI`/`+ AUDIO`/`+ GROUP`; Mixer no longer repeats the three add-track keys (its `+ RETURN` stays). The approved top-bar creation keys, `+ SCENE`, empty-slot creation, track context menus and mixer/master controls remain. The Arrangement header no longer repeats SNAP or LOOP; the top GRID/SNAP, transport LOOP and directly editable ruler loop bracket remain. File no longer repeats New MIDI/New Group; Edit no longer carries Import audio/Create MIDI; View no longer nests Settings (top-level Settings, Ctrl+, and F3 still work).
+- **Less permanent prose.** The Arrangement seek/loop sentence and the piano-roll draw/move sentence are gone; the existing hover help, footer and context menus carry the same guidance.
+- **Clip menu prioritises the clip.** Copy, Duplicate, Reverse/Slice (audio), Stretch (MIDI), Split and Delete come first; track-wide operations are under `Track ▸`.
+- **1280 px MIDI lane.** The velocity tools move behind a local `TOOLS ▾` menu in narrow editors, so every tool stays reachable without clipping; wide windows keep them inline.
+- **Top bar unchanged.** Row 1 and row 2 are pixel-identical at 1280×800 and 1920×1080 before/after this change; clip trim, GRID/SNAP and the approved positions did not move.
+- No project-format, audio-engine or plug-in-host change. Focused UI tests cover selection vs insertion, duplicate removal, clip-menu order and the narrow tools menu.
+
+### 3 December follow-up: Settings search (launch 01b)
+
+- **Help lives in Settings.** F1 or Ctrl+/ opens and focuses the search field. Search settings, hover explanations, manual excerpts and keyboard shortcuts. Search tolerates one-letter typos; Enter jumps to the first result when it is a setting. The destination control briefly lights up.
+- The standalone Help button and first-start quick-start window are gone. The top-bar hover readout and tooltip preferences remain.
 
 ## 2 December 2026: Licensing and compliance guard (launch 29, first pass)
 
