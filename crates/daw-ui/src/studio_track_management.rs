@@ -317,11 +317,6 @@ impl Studio {
             ui.label(egui::RichText::new("MIXER").font(eg_display(14.0)).color(EG_BONE));
             ui.label(egui::RichText::new("M · STRIPS / ROUTING").font(eg_mono(9.0)).color(EG_EMBER));
             ui.add_space(10.0);
-            if ui.small_button("+ MIDI").help("ADD MIDI", "Add a MIDI instrument track.").clicked() { self.add_midi_track(); }
-            if ui.small_button("+ AUDIO").help("ADD AUDIO", "Add an empty audio track.").clicked() { self.add_audio_track(); }
-            if ui.small_button("+ GROUP").help("ADD GROUP", "Add an empty group bus.").clicked() {
-                self.apply_track_action(TrackAction::NewGroup(None));
-            }
             if ui.small_button("+ RETURN").help("ADD RETURN",
                 "Add a return track with a reverb. Each channel's send knob feeds it.").clicked() {
                 self.add_return_track();
@@ -630,6 +625,29 @@ mod group_mixer_tests {
             let rendered = graph.render_frame(frame);
             assert_eq!(rendered, StereoFrame::ZERO,
                 "Muted group leaked child audio at frame {frame}");
+        }
+    }
+
+    #[test]
+    fn mixer_header_keeps_returns_without_duplicate_track_add_keys() {
+        let ctx = eg_test_context();
+        install_midnight_ember_theme(&ctx);
+        let mut studio = Studio::with_sample_rate(44_100);
+        let output = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| studio.mixer_editor(ui));
+        });
+        let labels = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert!(labels.iter().any(|label| label == "MIXER"));
+        assert!(labels.iter().any(|label| label == "+ RETURN"), "return controls stay");
+        for duplicate in ["+ MIDI", "+ AUDIO", "+ GROUP"] {
+            assert!(!labels.iter().any(|label| label == duplicate),
+                "Mixer must not duplicate {duplicate}");
         }
     }
 }
