@@ -414,7 +414,7 @@ impl Studio {
                 if let Some(error) = &self.factory.previewer.error {
                     self.status = format!("Sample selected · preview unavailable: {error}");
                 } else {
-                    self.status = "Auditioning sample · drag it onto an audio track or pad to place it".into();
+                    self.status = "Loading sample preview · drag it onto an audio track or pad to place it".into();
                 }
             }
         }

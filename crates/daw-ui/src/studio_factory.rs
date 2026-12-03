@@ -154,7 +154,10 @@ impl SamplePreviewer {
                     self.loading = None;
                 }
                 Err(TryRecvError::Empty) => return true,
-                Err(TryRecvError::Disconnected) => self.loading = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.error = Some("Preview decoding stopped unexpectedly".into());
+                    self.loading = None;
+                }
             }
         }
         self.shared.playing.load(Ordering::Relaxed)
@@ -642,8 +645,17 @@ impl Studio {
         if self.factory.poll() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
+        let library_sample = self.factory.previewer.loading.as_ref().is_some_and(|(path, _)|
+            self.library_selected.as_deref() == Some(format!("sample:{}", path.display()).as_str()));
         if self.factory.previewer.poll() {
             ctx.request_repaint_after(Duration::from_millis(33));
+        }
+        if library_sample && self.factory.previewer.loading.is_none() {
+            self.status = if let Some(error) = &self.factory.previewer.error {
+                format!("Sample selected · preview unavailable: {error}")
+            } else {
+                "Auditioning sample · drag it onto an audio track or pad to place it".into()
+            };
         }
         let used = project_multisamplers(&self.project);
         for sfz in &used {
@@ -1143,6 +1155,19 @@ fn build_multisampler_source(
 mod factory_tests {
     use super::*;
     use daw_core::content::{InstrumentDef, KitDef, KitPadDef};
+
+    #[test]
+    fn library_sample_async_decode_failure_reaches_the_status() {
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(44_100);
+        let path = PathBuf::from("/tmp/broken-preview.wav");
+        studio.library_selected = Some(format!("sample:{}", path.display()));
+        let (send, receive) = mpsc::channel();
+        studio.factory.previewer.loading = Some((path, receive));
+        send.send(Err("invalid WAV".into())).unwrap();
+        studio.poll_factory(&ctx);
+        assert!(studio.status.contains("preview unavailable: invalid WAV"), "{}", studio.status);
+    }
 
     #[test]
     fn double_clicking_factory_rows_never_changes_the_project() {
