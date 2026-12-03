@@ -1382,6 +1382,26 @@ impl AudioGraph {
         }
     }
 
+    pub(crate) fn automate_native_effect(
+        &mut self,
+        id: u32,
+        device: u64,
+        param: u16,
+        value: f32,
+        frames: u32,
+    ) {
+        if let Some(node) = self.nodes.iter_mut().find(|node| node.id == id) {
+            node.effects
+                .automate_native_effect(device, param, value, frames);
+        }
+    }
+
+    pub(crate) fn clear_native_effect_automation(&mut self) {
+        for node in &mut self.nodes {
+            node.effects.clear_native_effect_automation();
+        }
+    }
+
     pub fn control_change(&mut self, id: u32, channel: u8, controller: u8, value: u8) {
         self.live_midi(
             id,

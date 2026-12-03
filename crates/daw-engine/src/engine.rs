@@ -68,6 +68,13 @@ pub enum EngineCommand {
         to: u32,
         audible: bool,
     },
+    AutomateNativeEffect {
+        node: u32,
+        device: u64,
+        param: u16,
+        value: f32,
+        frames: u32,
+    },
     NoteOn {
         node: u32,
         note: u8,
@@ -758,6 +765,7 @@ impl RenderEngine {
             let retire = if newer {
                 let mut incoming = incoming;
                 let mut old = self.graph.take_sequencer();
+                self.graph.clear_native_effect_automation();
                 if self.playing {
                     match old.as_mut() {
                         // Same voices still playing: hand over note by note.
@@ -950,6 +958,7 @@ impl RenderEngine {
             EngineCommand::SetMonitoring(enabled) => self.monitoring = enabled,
             EngineCommand::Stop => {
                 self.playing = false;
+                self.graph.clear_native_effect_automation();
                 self.graph.reset();
             }
             EngineCommand::Seek { project_frame } => {
@@ -1022,6 +1031,16 @@ impl RenderEngine {
             }
             EngineCommand::GateRoute { from, to, audible } => {
                 self.graph.gate_route(from, to, audible);
+            }
+            EngineCommand::AutomateNativeEffect {
+                node,
+                device,
+                param,
+                value,
+                frames,
+            } => {
+                self.graph
+                    .automate_native_effect(node, device, param, value, frames);
             }
             EngineCommand::NoteOn {
                 node,

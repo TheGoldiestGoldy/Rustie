@@ -14,7 +14,7 @@ use crate::live_plugin::LiveMidiMessage;
 
 pub type TimedCommand = (u64, EngineCommand);
 
-/// Mixer parameter driven by an automation curve.
+/// Graph parameter driven by an automation curve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AutomationParam {
     Gain,
@@ -22,6 +22,11 @@ pub enum AutomationParam {
     /// Linear gain of an outgoing send to a return node.
     Send {
         to: u32,
+    },
+    /// Normalized parameter of a native insert on this node.
+    NativeEffect {
+        device: u64,
+        param: u16,
     },
     /// A plug-in parameter (normalized) of the live insert `insert`.
     Plugin {
@@ -88,6 +93,15 @@ impl AutomationCurve {
                 gain: value,
                 frames: 0,
             },
+            AutomationParam::NativeEffect { device, param } => {
+                EngineCommand::AutomateNativeEffect {
+                    node: self.node,
+                    device,
+                    param,
+                    value,
+                    frames: 0,
+                }
+            }
             AutomationParam::Plugin { insert, param } => EngineCommand::SetPluginParam {
                 node: self.node,
                 insert,
@@ -116,6 +130,15 @@ impl AutomationCurve {
                 gain: value,
                 frames: duration_frames,
             },
+            AutomationParam::NativeEffect { device, param } => {
+                EngineCommand::AutomateNativeEffect {
+                    node: self.node,
+                    device,
+                    param,
+                    value,
+                    frames: duration_frames,
+                }
+            }
             AutomationParam::Plugin { insert, param } => EngineCommand::RampPluginParam {
                 node: self.node,
                 insert,

@@ -472,6 +472,11 @@ impl Studio {
                     .collect(),
             });
         }
+        for lane in &self.project.master.automation {
+            self.compile_native_effect_lane(
+                lane, None, &self.project.master.effects, [MASTER_ID], &mut curves,
+            );
+        }
         for track in &self.project.tracks {
             for lane in track.automation.iter().filter(|l| l.enabled && !l.points.is_empty()) {
                 let param = match lane.target {
@@ -505,7 +510,20 @@ impl Studio {
                         });
                         continue;
                     }
-                    // Send curves use the graph's routed endpoints; native targets await dispatch.
+                    AutomationTarget::DeviceParam { .. } => {
+                        let monitor = (track.kind == TrackKind::Audio)
+                            .then(|| Self::monitor_node(track.id).ok())
+                            .flatten();
+                        self.compile_native_effect_lane(
+                            lane,
+                            Some(track.id),
+                            &track.effects,
+                            Self::automation_nodes(track).into_iter().chain(monitor),
+                            &mut curves,
+                        );
+                        continue;
+                    }
+                    // Send curves use the graph's routed endpoints.
                     _ => continue,
                 };
                 let points: Vec<(u64, f32)> = lane
@@ -519,6 +537,46 @@ impl Studio {
             }
         }
         curves
+    }
+
+    fn compile_native_effect_lane(
+        &self,
+        lane: &AutomationLane,
+        owner: Option<u64>,
+        effects: &[BuiltinEffect],
+        nodes: impl IntoIterator<Item = u32>,
+        curves: &mut Vec<AutomationCurve>,
+    ) {
+        let (device, param) = match (owner, lane.target) {
+            (Some(_), AutomationTarget::DeviceParam { device_uid, param })
+            | (None, AutomationTarget::MasterDevice { device_uid, param }) => (device_uid, param),
+            _ => return,
+        };
+        if !lane.enabled
+            || lane.points.is_empty()
+            || param != daw_core::EffectParam::Cutoff as u16
+            || !effects.iter().any(|effect| {
+                effect.uid == device && effect.enabled && effect.kind == BuiltinEffectKind::Filter
+            })
+            || daw_core::params::automation_device_param_info(&self.project, owner, lane.target)
+                .is_none()
+        {
+            return;
+        }
+        let points: Vec<_> = lane
+            .points
+            .iter()
+            .map(|point| {
+                (self.tick_to_frame(point.time.ticks()), lane.target.clamp(point.value))
+            })
+            .collect();
+        for node in nodes {
+            curves.push(AutomationCurve {
+                node,
+                param: AutomationParam::NativeEffect { device, param },
+                points: points.clone(),
+            });
+        }
     }
 
     /// Value an enabled lane gives `target` at the playhead, for fader

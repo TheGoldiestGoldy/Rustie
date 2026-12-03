@@ -263,6 +263,30 @@ impl EffectRack {
         }
     }
 
+    pub(crate) fn automate_native_effect(
+        &mut self,
+        device: u64,
+        param: u16,
+        value: f32,
+        frames: u32,
+    ) {
+        if param == P::Cutoff as u16
+            && device != 0
+            && let Some(unit) = self.units.iter_mut().find(|unit| unit.uid == device)
+            && let EffectUnit::Filter(filter) = &mut unit.unit
+        {
+            filter.automate_cutoff(value, frames);
+        }
+    }
+
+    pub(crate) fn clear_native_effect_automation(&mut self) {
+        for unit in &mut self.units {
+            if let EffectUnit::Filter(filter) = &mut unit.unit {
+                filter.clear_cutoff_automation();
+            }
+        }
+    }
+
     pub fn live_midi(&mut self, channel: u8, message: LiveMidiMessage) {
         for unit in &mut self.units {
             if let EffectUnit::Live(plugin) = &mut unit.unit {

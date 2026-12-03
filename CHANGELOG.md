@@ -4,7 +4,7 @@
 
 - Project format 5 adds persistent native instrument IDs and space for device, send and master automation lanes. Projects from format 4 and earlier retain their existing volume, pan and plug-in lanes.
 - Copying a channel gives its native devices new IDs and moves the copied lane links with them. Replacing a device of the same kind leaves the old lanes attached to their original ID.
-- Master volume and send levels run in Arrangement playback and WAV export. Right-click a mixer send knob and select **Show send automation** to create its lane. Native effect and instrument playback remain in development.
+- Master volume, send levels and saved FILTER cutoff lanes run in Arrangement playback and WAV export. Right-click a mixer send knob and select **Show send automation** to create its lane. Other native effect and instrument parameters and the FILTER lane picker remain in development.
 
 ## 2 December 2026: Approved layout phase 2 (launch 01a)
 
