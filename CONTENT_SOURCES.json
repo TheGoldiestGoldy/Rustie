@@ -1,12 +1,17 @@
 {
   "schema": 1,
-  "about": "Registry of third-party sound sources for Rusty's factory content. Only CC0-1.0, CC-BY-* and CC-BY-SA-* are accepted. Each entry is pinned to an exact upstream commit or an archive with a verified checksum. tools/content/rusty_content.py reads this file. A source's status says whether it ships, and why not when it doesn't. Licence fields describe the AUDIO, verified from the evidence named in license_evidence, not the repository's software licence.",
+  "about": "Registry of third-party sound sources for Rusty's factory content. Download sources are limited to CC0-1.0, CC-BY-* and CC-BY-SA-*; repository content is limited to the explicit allowed_repository_licenses list (project-original GPL-3.0-or-later or CC0-1.0, and the MIT-licensed mda tables). Each entry is pinned to an exact upstream commit or an archive with a verified checksum. tools/content/rusty_content.py reads this file. A source's status says whether it ships, and why not when it doesn't. Licence fields describe the AUDIO, verified from the evidence named in license_evidence, not the repository's software licence.",
   "allowed_licenses": [
     "CC0-1.0",
     "CC-BY-3.0",
     "CC-BY-4.0",
     "CC-BY-SA-3.0",
     "CC-BY-SA-4.0"
+  ],
+  "allowed_repository_licenses": [
+    "CC0-1.0",
+    "GPL-3.0-or-later",
+    "MIT"
   ],
   "repository_content": [
     {
