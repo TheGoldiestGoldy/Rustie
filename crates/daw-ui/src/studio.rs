@@ -212,7 +212,6 @@ pub struct Studio {
     /// Per track: one control per live insert, by position in `live_inserts`.
     /// The control and the position of its runtime in `live_plugin_runtimes`.
     live_clap_controls: HashMap<(u64, usize), (LivePluginControl, usize)>,
-    show_tutorial: bool,
     hover_help: HoverHelp,
     top_bar_left_end: f32,
     top_bar_scope_rect: Rect,
@@ -450,22 +449,6 @@ impl Studio {
         .unwrap_or(48_000)
     }
 
-    fn tutorial_marker() -> PathBuf {
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_default()
-            .join(".config/rustie/tutorial-seen")
-    }
-
-    fn dismiss_tutorial(&mut self) {
-        self.show_tutorial = false;
-        let marker = Self::tutorial_marker();
-        if let Some(parent) = marker.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = fs::write(marker, b"1");
-    }
-
     fn bar_ticks(&self) -> i64 {
         bar_ticks_for(self.project.time_signature)
     }
@@ -696,7 +679,6 @@ impl Studio {
             live_plugin_errors: HashMap::new(),
             live_plugin_runtimes: HashMap::new(),
             live_clap_controls: HashMap::new(),
-            show_tutorial: !Self::tutorial_marker().exists(),
             hover_help: HoverHelp::default(),
             top_bar_left_end: 0.0,
             top_bar_scope_rect: Rect::NOTHING,
@@ -2417,6 +2399,7 @@ impl Studio {
     ) {
         self.error = None;
         self.stop_playback();
+        self.factory.previewer.clear();
         self.history = ProjectHistory::new(&project);
         self.autosaved_revision = self.history.revision();
         self.read_only = None;
@@ -2674,7 +2657,7 @@ impl Studio {
                     ui.weak("Audio engine idle");
                 }
                 ui.separator();
-                ui.small("F3 / Ctrl+, Settings · Tab switches view · Help opens the guide")
+                ui.small("F1 / Ctrl+/ Search Settings · F3 Devices · Tab switches view")
                     .help("SHORTCUTS", "Space plays or stops. Shift+Tab switches the editor. Ctrl+C/V copies and pastes clips. S splits and Delete removes the selected clip. Q toggles snap; right-click the timeline for grid spacing. Arrow keys move the selected clip on the grid (Shift: a bar; Up/Down: next track), or seek by bar with nothing selected. Ctrl+Z/Y undoes or redoes an edit.");
             });
         });
@@ -3097,9 +3080,6 @@ impl eframe::App for Studio {
         {
             self.stop_audition_note(note);
         }
-        if self.show_tutorial {
-            self.tutorial_window(ctx);
-        }
         self.finish_hover_help(ctx);
         if self.view != View::Arrangement
             || self.arrangement_selection.last().copied() != self.selected_clip
@@ -3212,7 +3192,6 @@ include!("studio_piano.rs");
 include!("studio_midi_lanes.rs");
 include!("studio_midi_files.rs");
 include!("studio_session.rs");
-include!("studio_help.rs");
 include!("studio_hover_help.rs");
 include!("studio_recording.rs");
 include!("studio_midi_input.rs");

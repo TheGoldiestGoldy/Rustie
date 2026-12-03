@@ -80,6 +80,7 @@ impl Studio {
         if !self.browser_ready { self.refresh_library(); }
         let mut import: Option<PathBuf> = None;
         let mut add_folder = false;
+        let mut preview_builtin: Option<(daw_engine::NativeKind, usize)> = None;
         let mut rescan_soundfonts = false;
         let mut refresh = false;
         let mut open_in_sampler: Option<PathBuf> = None;
@@ -196,6 +197,17 @@ impl Studio {
                 let section = self.browser_section;
                 if section == BrowserSection::Factory {
                     self.factory_browser(ui, &query);
+                    if self.factory.previewer.track().is_some() {
+                        let rect = ui.max_rect();
+                        let width = (rect.width() - 8.0).max(120.0);
+                        egui::Area::new(egui::Id::new("factory_preview_overlay"))
+                            .order(egui::Order::Foreground)
+                            .fixed_pos(Pos2::new(rect.left() + 4.0, rect.bottom() - 48.0))
+                            .show(ui.ctx(), |ui| {
+                                ui.set_width(width);
+                                self.factory_preview_player(ui);
+                            });
+                    }
                     return;
                 }
                 let show_instruments = matches!(section,
@@ -218,7 +230,7 @@ impl Studio {
                             // Rusty built-in instruments: always available, no files needed.
                             eg_group_row(ui, "built-in instruments", Some(daw_engine::NativeKind::ALL.len()));
                             let selected = self.library_selected.as_deref();
-                            self.native_instrument_browser(ui, &query, selected, &mut selected_row);
+                            self.native_instrument_browser(ui, &query, selected, &mut selected_row, &mut preview_builtin);
                             ui.add_space(10.0);
                             eg_group_row(ui, "instruments", None);
                             // Native devices first: they need no SoundFont.
@@ -387,6 +399,17 @@ impl Studio {
                             });
                         }
                     });
+            if self.factory.previewer.track().is_some() {
+                let rect = ui.max_rect();
+                let width = (rect.width() - 8.0).max(120.0);
+                egui::Area::new(egui::Id::new("factory_preview_overlay"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(Pos2::new(rect.left() + 4.0, rect.bottom() - 48.0))
+                    .show(ui.ctx(), |ui| {
+                        ui.set_width(width);
+                        self.factory_preview_player(ui);
+                    });
+            }
             });
 
         if add_folder
@@ -405,8 +428,10 @@ impl Studio {
         if rescan_soundfonts { self.rescan_soundfonts(); }
         let auditioning = audition_sample.is_some();
         if let Some(path) = audition_sample {
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let id = format!("sample:{}", path.display());
             self.factory.previewer.set_volume(self.factory.volume);
-            self.factory.previewer.play(path);
+            self.factory.previewer.play_track(path, id, name);
         }
         if let Some(id) = selected_row {
             self.select_library_row(id);
@@ -417,6 +442,9 @@ impl Studio {
                     self.status = "Loading sample preview · drag it onto an audio track or pad to place it".into();
                 }
             }
+        }
+        if let Some((kind, preset)) = preview_builtin {
+            self.start_native_preview(kind, preset);
         }
         if let Some(path) = open_in_sampler { self.open_in_sampler(path); }
         if let Some(path) = slice_sample {

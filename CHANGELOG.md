@@ -14,6 +14,21 @@
 - Automation reaches the plug-in on the exact sample, follows seeks and loops, and is in exported WAV files exactly as you hear it. The knob in the card follows the lane while it plays.
 - The card's AUTOMATED key lists only the parameters that have a lane.
 - Project files are now format version 4 (after launch 06's version 3): each plug-in, including plug-ins on Return and group tracks, gets a fixed id the lanes point at. Projects saved before this, with or without returns and sends, open normally; a version 4 project opens read-only in older Rusty builds.
+## 3 December 2026: Close the licensing guard gaps (launch 29, follow-up)
+
+- Repository content now has its own explicit licence allowlist in `CONTENT_SOURCES.json` (`CC0-1.0`, `GPL-3.0-or-later`, `MIT`). The guard rejects any repository entry outside it, including `Unspecified`, and rejects an allowlist that contains non-commercial, proprietary, SSPL or BUSL terms. Previously only download sources were checked against a list.
+- The content scan now covers every supported audio/content suffix, including FLAC, AIFF, M4A and MIDI, and includes the top-level `assets/` root. An unregistered FLAC can no longer pass.
+- New negative fixture tests reproduce both review findings; the guard suite grows from 18 to 24 tests. This is still an engineering check, not legal advice, and it does not approve the existing Ubuntu Font Licence, advisory or BSD-1-Clause items.
+## 2 December 2026: Factory sound previews and Library player (launch 22a)
+
+- **Hear a factory sound before loading it.** Every factory instrument, drum kit, one-shot, loop and built-in PNO-1/EPN-1/SYN-1/FM-1 preset can have a short Ogg Vorbis demo. Single-clicking a Factory row starts it immediately; dragging still inserts the sound.
+- **A real player under the factory credits panel.** PLAY/STOP, LOOP, a thin progress bar, the item name and the shared preview volume. Escape stops the preview when no text field has focus. Clicking another sound stops the previous voice.
+- **Real renders, not mock audio.** Musical previews use the normal offline engine path and the actual native instrument, SFZ multisample or drum-rack engine. Lead/FX get an original melody, keys/harmony the Am–F–C–G chords, bass the matching bass line and kits the same beat. One-shots and loops use their own audio. The four two-bar phrases are original Rusty data in `tools/content/demo-phrases/`.
+- **Bounded and reproducible.** Previews are stereo 48 kHz Ogg Vorbis at about 96 kbps, normalized to roughly −6 dBFS, with a manifest fingerprint over content/preset/phrase/renderer/codec inputs. The 9-item fixture batch is 503 KB; rerendering produced byte-identical files. One-shots are capped at 12 s; loops at two bars.
+- **No project mutation.** The preview voice has its own output stream and never enters the project graph, undo history, master settings or export. A missing preview is reported explicitly instead of showing fake playback.
+- **Content builds** generate preview files for installed packs and built-in presets; malformed packs or render failures stop the build instead of silently omitting previews.
+- **Generation CLI:** `cargo run -p daw-engine --bin render-previews -- --set fixtures`, then `--set native`, or `--set factory --pack <id>`. Full-catalog runs require `--pack`/`--limit` or an explicit `--yes`. See `tools/content/PREVIEWS.md`.
+- **New dependency:** `vorbis-enc` 0.1.1 (BSD-3-Clause, pure Rust, aoTuV port); notices regenerated. No project schema or `.slate.json` change.
 
 ## 2 December 2026: Approved layout phase 2 (launch 01a)
 
@@ -25,6 +40,11 @@
 - **1280 px MIDI lane.** The velocity tools move behind a local `TOOLS ▾` menu in narrow editors, so every tool stays reachable without clipping; wide windows keep them inline.
 - **Top bar unchanged.** Row 1 and row 2 are pixel-identical at 1280×800 and 1920×1080 before/after this change; clip trim, GRID/SNAP and the approved positions did not move.
 - No project-format, audio-engine or plug-in-host change. Focused UI tests cover selection vs insertion, duplicate removal, clip-menu order and the narrow tools menu.
+
+### 3 December follow-up: Settings search (launch 01b)
+
+- **Help lives in Settings.** F1 or Ctrl+/ opens and focuses the search field. Search settings, hover explanations, manual excerpts and keyboard shortcuts. Search tolerates one-letter typos; Enter jumps to the first result when it is a setting. The destination control briefly lights up.
+- The standalone Help button and first-start quick-start window are gone. The top-bar hover readout and tooltip preferences remain.
 
 ## 2 December 2026: Licensing and compliance guard (launch 29, first pass)
 

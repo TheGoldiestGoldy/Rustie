@@ -12,7 +12,23 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SPDX = "// SPDX-License-Identifier: GPL-3.0-or-later"
 REJECTED_LICENSE_MARKERS = ("-NC", "NonCommercial", "proprietary", "SSPL", "BUSL")
-REPOSITORY_CONTENT_SUFFIXES = {".i16", ".mid", ".midi", ".mp3", ".ogg", ".sf2", ".sfz", ".wav"}
+# Formats Rusty can load as factory content or demo audio. Keep this aligned
+# with tools/content/rusty_content.py AUDIO_EXT and the file picker so a new
+# format cannot quietly bypass the provenance scan.
+REPOSITORY_CONTENT_SUFFIXES = {
+    ".aif",
+    ".aiff",
+    ".flac",
+    ".i16",
+    ".m4a",
+    ".mid",
+    ".midi",
+    ".mp3",
+    ".ogg",
+    ".sf2",
+    ".sfz",
+    ".wav",
+}
 REQUIRED_RELEASE_FILES = (
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",
@@ -33,6 +49,7 @@ PORTED_LICENCE_FILE = "crates/daw-engine/assets/mda/LICENSE.txt"
 
 def repository_content_roots(root: Path) -> tuple[Path, ...]:
     return (
+        root / "assets",
         root / "crates" / "daw-engine" / "assets",
         root / "crates" / "daw-engine" / "tests" / "fixtures",
         root / "site" / "media",
@@ -76,18 +93,38 @@ def load_registry(root: Path, problems: list[str]) -> dict | None:
     if not isinstance(registry, dict):
         problems.append("CONTENT_SOURCES.json must contain a JSON object")
         return None
-    allowed = registry.get("allowed_licenses")
-    if not isinstance(allowed, list) or not all(isinstance(value, str) for value in allowed):
-        problems.append("CONTENT_SOURCES.json allowed_licenses must be a list of strings")
-        return None
     return registry
+
+
+def license_list(registry: dict, key: str, problems: list[str]) -> set[str] | None:
+    value = registry.get(key)
+    if (
+        not isinstance(value, list)
+        or not value
+        or not all(isinstance(item, str) and item.strip() for item in value)
+    ):
+        problems.append(f"CONTENT_SOURCES.json {key} must be a non-empty list of strings")
+        return None
+    rejected = [
+        licence
+        for licence in value
+        if any(marker.lower() in licence.lower() for marker in REJECTED_LICENSE_MARKERS)
+    ]
+    for licence in rejected:
+        problems.append(f"CONTENT_SOURCES.json {key} contains rejected licence terms: {licence}")
+    if rejected:
+        return None
+    return set(value)
 
 
 def check_content(root: Path, problems: list[str]) -> None:
     registry = load_registry(root, problems)
     if registry is None:
         return
-    allowed = set(registry["allowed_licenses"])
+    allowed = license_list(registry, "allowed_licenses", problems)
+    allowed_repository = license_list(registry, "allowed_repository_licenses", problems)
+    if allowed is None or allowed_repository is None:
+        return
     source_entries = registry.get("sources", [])
     if not isinstance(source_entries, list):
         problems.append("CONTENT_SOURCES.json sources must be a list")
@@ -133,6 +170,11 @@ def check_content(root: Path, problems: list[str]) -> None:
         for field in ("name", "author", "source", "license", "status", "files"):
             if not entry.get(field):
                 problems.append(f"repository content {entry_id} lacks {field}")
+        licence = entry.get("license")
+        if licence and licence not in allowed_repository:
+            problems.append(
+                f"repository content {entry_id} has non-allowed licence: {licence}"
+            )
         files = entry.get("files", [])
         source_files = entry.get("source_files", [])
         if not isinstance(files, list) or not all(isinstance(pattern, str) for pattern in files):
