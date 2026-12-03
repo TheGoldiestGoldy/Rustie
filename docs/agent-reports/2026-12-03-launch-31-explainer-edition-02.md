@@ -85,7 +85,8 @@ The environment had no physical audio device; the screenshots are visual evidenc
 
 - Branch: `launch/31-explainer-ed02`
 - Base: `5f677372a706b51cc421e22d9d70f7328bbe54c0`
-- Committed/pushed: see the PR; this report is committed with the deliverable.
+- Head at report: `e040696`; PR [#63](https://github.com/TheGoldiestGoldy/Rusty/pull/63).
+- Committed/pushed: yes; this report is committed with the deliverable.
 - Changed files: `docs/ARCHITECTURE_EXPLAINER.md`, `docs/rusty-architecture-explainer.pdf`, `site/manual/rusty-architecture-explainer.pdf`, `docs/explainer/**`, `docs/agent-reports/2026-12-03-launch-31-explainer-edition-02.md`.
 - Artifact for Johnny: `~/Projects/Rustie-launch-plan/rusty-architecture-explainer-ed02.pdf`.
 - Secret/privacy: no secrets added; screenshots contain no user paths or credentials beyond the public project name.
