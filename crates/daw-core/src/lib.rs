@@ -15,6 +15,7 @@ pub mod midi_file;
 pub mod migrate;
 pub mod model;
 pub mod multisampler;
+pub mod native_params;
 pub mod params;
 pub mod plugin_state;
 pub mod sampler;

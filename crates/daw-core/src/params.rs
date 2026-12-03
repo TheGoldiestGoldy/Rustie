@@ -437,15 +437,26 @@ pub fn track_params(track: &Track) -> Vec<ParamInfo> {
                         default: spec.default,
                     }),
             );
-        } else if let Some(values) = &instrument.native_params {
-            // These devices store normalized values; their complete metadata
-            // still lives in the engine until their contract is relocated.
+        } else if instrument.native_params.is_some()
+            && let Some((specs, defaults)) = crate::native_params::for_bank(&instrument.bank)
+        {
             let device = instrument
                 .native_device()
                 .map_or(instrument.bank.as_str(), |info| info.name);
+            params.extend(specs.iter().zip(defaults).enumerate().map(
+                |(index, (spec, default))| ParamInfo {
+                    id: id(INSTRUMENT_DEVICE, index as u16),
+                    name: format!("{device} {}", spec.name),
+                    min: 0.0,
+                    max: 1.0,
+                    default: *default,
+                },
+            ));
+        } else if let Some(values) = &instrument.native_params {
+            // Retain the generic fallback for older or unrecognized banks.
             params.extend((0..values.len()).map(|index| ParamInfo {
                 id: id(INSTRUMENT_DEVICE, index as u16),
-                name: format!("{device} {}", index + 1),
+                name: format!("{} {}", instrument.bank, index + 1),
                 min: 0.0,
                 max: 1.0,
                 default: 0.5,
@@ -639,6 +650,32 @@ mod tests {
                 (actual.min, actual.max, actual.default),
                 (spec.min, spec.max, spec.default)
             );
+        }
+    }
+
+    #[test]
+    fn native_track_params_use_named_first_preset_contract_even_for_short_values() {
+        for bank in [
+            crate::PNO1_BANK,
+            crate::EPN1_BANK,
+            crate::SYN1_BANK,
+            crate::FM1_BANK,
+        ] {
+            let mut track = Track::new(9, "Native", TrackKind::Midi);
+            track.instrument = Some(crate::BuiltinInstrument::native(bank, "old", vec![0.4]));
+            let (specs, defaults) = crate::native_params::for_bank(bank).unwrap();
+            let params = track_params(&track);
+            assert_eq!(params.len(), 2 + specs.len());
+            for (index, ((actual, spec), default)) in
+                params[2..].iter().zip(specs).zip(defaults).enumerate()
+            {
+                assert_eq!(actual.id.index as usize, index);
+                assert!(actual.name.ends_with(spec.name));
+                assert_eq!(
+                    (actual.min, actual.max, actual.default),
+                    (0.0, 1.0, *default)
+                );
+            }
         }
     }
 

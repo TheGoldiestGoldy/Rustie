@@ -13,11 +13,9 @@
 
 use std::sync::OnceLock;
 
-use super::{
-    NativePage, NativeParamHandle, NativeParamSpec, NativePreset, ParamFeed, fmt_bipolar,
-    fmt_percent,
-};
+use super::{NativeParamHandle, NativePreset, ParamFeed};
 use crate::instruments::Instrument;
+use daw_core::native_params::piano::polyphony;
 
 const NVOICES: usize = 32;
 const SILENCE: f32 = 0.0001;
@@ -76,98 +74,10 @@ const KEYGROUPS: [Keygroup; 15] = [
     kg(93, 999, 574123, 586343, 2399),
 ];
 
-pub(super) const SPECS: &[NativeParamSpec] = &[
-    NativeParamSpec {
-        name: "Envelope decay",
-        short: "DECAY",
-        help: "How long a held note rings",
-        format: fmt_percent,
-    },
-    NativeParamSpec {
-        name: "Envelope release",
-        short: "RELEASE",
-        help: "How fast a note fades after you let go",
-        format: fmt_percent,
-    },
-    NativeParamSpec {
-        name: "Hardness offset",
-        short: "HARD",
-        help: "Shifts the sample keyranges: brighter and smaller, or darker and bigger",
-        format: fmt_bipolar,
-    },
-    NativeParamSpec {
-        name: "Velocity to hardness",
-        short: "VEL>HARD",
-        help: "Harder playing selects brighter samples",
-        format: fmt_percent,
-    },
-    NativeParamSpec {
-        name: "Muffling filter",
-        short: "MUFFLE",
-        help: "Gentle low-pass filter. Lower is darker",
-        format: fmt_percent,
-    },
-    NativeParamSpec {
-        name: "Velocity to muffling",
-        short: "VEL>MUFF",
-        help: "Harder playing opens the muffling filter",
-        format: fmt_percent,
-    },
-    NativeParamSpec {
-        name: "Velocity sensitivity",
-        short: "VEL CRV",
-        help: "Velocity curve. The middle is a square-law response",
-        format: fmt_percent,
-    },
-    NativeParamSpec {
-        name: "Stereo width",
-        short: "STEREO",
-        help: "Key-to-pan spread plus stereo ambience at high settings",
-        format: fmt_percent,
-    },
-    NativeParamSpec {
-        name: "Polyphony",
-        short: "POLY",
-        help: "Maximum simultaneous notes, 8 to 32",
-        format: |value| format!("{}", polyphony(value)),
-    },
-    NativeParamSpec {
-        name: "Fine tuning",
-        short: "TUNE",
-        help: "Fine tuning in cents",
-        format: |value| format!("{:+.0}c", (value - 0.5) * 100.0),
-    },
-    NativeParamSpec {
-        name: "Random detuning",
-        short: "RANDOM",
-        help: "Per-key random detune, like an untuned piano",
-        format: fmt_percent,
-    },
-    NativeParamSpec {
-        name: "Stretch tuning",
-        short: "STRETCH",
-        help: "Raises the upper keys the way piano tuners stretch octaves",
-        format: fmt_bipolar,
-    },
-];
-
-pub(super) const PAGES: &[NativePage] = &[
-    NativePage {
-        label: "tone",
-        params: &[0, 1, 2, 3, 4, 5, 6, 7],
-    },
-    NativePage {
-        label: "tune",
-        params: &[9, 10, 11, 8],
-    },
-];
-
 pub(super) const PRESETS: &[NativePreset] = &[
     NativePreset {
         name: "mda Piano",
-        values: &[
-            0.500, 0.500, 0.500, 0.5, 0.803, 0.251, 0.376, 0.500, 0.330, 0.500, 0.246, 0.500,
-        ],
+        values: daw_core::native_params::piano::DEFAULT_VALUES,
     },
     NativePreset {
         name: "Plain Piano",
@@ -212,10 +122,6 @@ pub(super) const PRESETS: &[NativePreset] = &[
         ],
     },
 ];
-
-fn polyphony(value: f32) -> usize {
-    (8 + (24.0 * value).round() as usize).clamp(8, NVOICES)
-}
 
 #[derive(Clone, Copy, Default)]
 struct Voice {
