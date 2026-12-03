@@ -42,6 +42,7 @@ The current project format now persists track mute and solo settings but does no
 ## Shortcuts
 
 - Space: Play/Stop (unless editing text)
+- F1 or Ctrl+/: search Settings, hover explanations, manual excerpts and shortcuts. Press Enter when the top result is a setting to jump to it.
 - Tab: Arrangement/Session overview (unless editing text)
 - Shift+Tab: Clip/Device detail (unless editing text)
 - Ctrl+F: Browser search

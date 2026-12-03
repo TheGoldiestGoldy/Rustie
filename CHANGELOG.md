@@ -11,6 +11,11 @@
 - **Top bar unchanged.** Row 1 and row 2 are pixel-identical at 1280×800 and 1920×1080 before/after this change; clip trim, GRID/SNAP and the approved positions did not move.
 - No project-format, audio-engine or plug-in-host change. Focused UI tests cover selection vs insertion, duplicate removal, clip-menu order and the narrow tools menu.
 
+### 3 December follow-up: Settings search (launch 01b)
+
+- **Help lives in Settings.** F1 or Ctrl+/ opens and focuses the search field. Search settings, hover explanations, manual excerpts and keyboard shortcuts. Search tolerates one-letter typos; Enter jumps to the first result when it is a setting. The destination control briefly lights up.
+- The standalone Help button and first-start quick-start window are gone. The top-bar hover readout and tooltip preferences remain.
+
 ## 2 December 2026: Licensing and compliance guard (launch 29, first pass)
 
 - CI now runs `cargo deny check` against an explicit GPL-compatible licence allowlist, RustSec advisories, duplicate-version warnings and source restrictions.
