@@ -349,28 +349,29 @@ a{color:var(--emberhi);text-decoration:none}a:hover{text-decoration:underline}
 <div class="src">Measured with find crates -name '*.rs' and cargo test --workspace, 3 Dec 2026</div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>08</b></div></section><section class="page" id="ch-layers"><div class="kicker">04 · On main</div><h1>Five layers, one contract.</h1>
 <p class="lede">The UI can be busy, blocked or slow. The audio callback cannot wait for it. Everything below is arranged around that one boundary.</p>
 <div class="figure">
-<svg viewBox="0 0 1000 310" role="img" aria-label="Layer diagram: interface, project and compiler, render engine, device, with a separate plug-in host process.">
-  <g font-size="19" fill="var(--bone)">
-    <rect x="0" y="6" width="700" height="58" rx="6" fill="var(--carbon)" stroke="var(--line2)"/>
-    <text x="22" y="42">01 / Interface · egui, editing intent, view state</text>
-    <rect x="0" y="82" width="700" height="58" rx="6" fill="var(--carbon)" stroke="var(--line2)"/>
-    <text x="22" y="118">02 / Model + compiler · Project, musical time, graph build</text>
-    <rect x="0" y="158" width="700" height="58" rx="6" fill="var(--carbon)" stroke="var(--ember)"/>
-    <text x="22" y="194">03 / Render engine · sequencer, blocks, PDC, effects</text>
-    <rect x="0" y="234" width="700" height="58" rx="6" fill="var(--carbon)" stroke="var(--line2)"/>
-    <text x="22" y="270">04 / Device · CPAL → ALSA / PulseAudio / JACK</text>
+<svg viewBox="0 0 1000 300" role="img" aria-label="Five layers: interface, project model, graph compiler, render engine and device, with a separate plug-in host process.">
+  <g font-size="18" fill="var(--bone)">
+    <rect x="0" y="0" width="700" height="46" rx="5" fill="var(--carbon)" stroke="var(--line2)"/>
+    <text x="20" y="30">01 / Interface · egui, editing intent, view state</text>
+    <rect x="0" y="56" width="700" height="46" rx="5" fill="var(--carbon)" stroke="var(--line2)"/>
+    <text x="20" y="86">02 / Project model · song, musical time, IDs, persistence</text>
+    <rect x="0" y="112" width="700" height="46" rx="5" fill="var(--carbon)" stroke="var(--line2)"/>
+    <text x="20" y="142">03 / Graph compiler · prepared nodes, routes and buffers</text>
+    <rect x="0" y="168" width="700" height="46" rx="5" fill="var(--carbon)" stroke="var(--ember)"/>
+    <text x="20" y="198">04 / Render engine · sequencer, blocks, PDC, effects</text>
+    <rect x="0" y="224" width="700" height="46" rx="5" fill="var(--carbon)" stroke="var(--line2)"/>
+    <text x="20" y="254">05 / Device · CPAL → ALSA / PulseAudio / JACK</text>
   </g>
   <g stroke="var(--ember)" stroke-width="2" fill="none">
-    <path d="M350 64 V82 M350 140 V158 M350 216 V234"/>
-    
+    <path d="M350 46 V56 M350 102 V112 M350 158 V168 M350 214 V224"/>
   </g>
   <g>
-    <rect x="750" y="82" width="240" height="134" rx="6" fill="var(--carbon)" stroke="var(--amber)" stroke-dasharray="4 3"/>
-    <text x="770" y="112" font-size="15" fill="var(--amber)">SEPARATE PROCESS</text>
-    <text x="770" y="142" font-size="18" fill="var(--bone)">CLAP / VST3</text>
-    <text x="770" y="168" font-size="18" fill="var(--bone)">worker</text>
-    <text x="770" y="196" font-size="14" fill="var(--ash)">512-frame bridge</text>
-    <path d="M700 190 H750" stroke="var(--amber)" stroke-width="2" fill="none"/>
+    <rect x="750" y="84" width="240" height="120" rx="5" fill="var(--carbon)" stroke="var(--amber)" stroke-dasharray="4 3"/>
+    <text x="770" y="112" font-size="14" fill="var(--amber)">SEPARATE PROCESS</text>
+    <text x="770" y="140" font-size="17" fill="var(--bone)">CLAP / VST3</text>
+    <text x="770" y="164" font-size="17" fill="var(--bone)">worker</text>
+    <text x="770" y="190" font-size="13" fill="var(--ash)">512-frame bridge</text>
+    <path d="M700 191 H750" stroke="var(--amber)" stroke-width="2" fill="none"/>
   </g>
 </svg>
 <div class="cap">The render engine talks to external DSP through a bounded bridge. The callback never waits; structural work is prepared off-thread; a failed worker becomes a bounded fallback.</div>
@@ -380,7 +381,6 @@ a{color:var(--emberhi);text-decoration:none}a:hover{text-decoration:underline}
   <div class="panel"><h2>Model + compiler</h2><p>Musical objects, stable IDs and timing become a prepared graph. Allocation and structural work happen here.</p></div>
   <div class="panel"><h2>Render + device</h2><p>Dispatches scheduled events and renders blocks. CPAL owns the device; the host process owns third-party DSP.</p></div>
 </div>
-
 <div class="src">docs/ARCHITECTURE.md · crates/daw-ui/src/studio.rs, crates/daw-engine/src/engine.rs</div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>09</b></div></section><section class="page" id="ch-crates"><div class="kicker">05 · On main</div><h1>Crate boundaries.</h1>
 <p class="lede">Four product crates, each with one job. The in-tree CLAP fixture is a fifth workspace member for tests, not a fifth product component.</p>
 <div class="cols c2">
@@ -841,7 +841,7 @@ a{color:var(--emberhi);text-decoration:none}a:hover{text-decoration:underline}
 <table style="margin-top:3mm">
 <tr><th>Format</th><th>Today on main</th><th>What is still missing</th></tr>
 <tr><td><b>CLAP</b></td><td>Live effects and instruments; several inserts on audio and group tracks, one instrument on MIDI. Parameters and Arrangement automation work.</td><td>Editor windows, host transport, broad compatibility matrix.</td></tr>
-<tr><td><b>VST3</b></td><td>Live effects and instruments, same process boundary. Parameter path implemented; no real VST3 parameter test was available.</td><td>Editor windows, transport, dynamic latency; LSP VST3 bundle fails class metadata.</td></tr>
+<tr><td><b>VST3</b></td><td>Live effects and instruments, same separate-process boundary. Parameter path implemented; no real VST3 parameter test was available.</td><td>Editor windows, transport, dynamic latency; LSP VST3 bundle fails class metadata.</td></tr>
 <tr><td><b>VST2</b></td><td>Offline “render clip through plug-in” only.</td><td>Live hosting is not claimed.</td></tr>
 <tr><td><b>LV2</b></td><td>Discovery only; indexed, not loadable.</td><td>Hosting is planned.</td></tr>
 </table>
