@@ -549,13 +549,10 @@ impl Studio {
                     }).response.help("VIEW", "Audio / MIDI devices and hover help.");
                     self.plugins_menu(ui);
                     if ui.selectable_label(self.settings.open, "Settings")
-                        .help("SETTINGS", "All preferences: audio, devices, plug-in folders, general. Keys: Ctrl+, and F3 (devices).")
+                        .help("SETTINGS", "Open preferences. F1 or Ctrl+/ searches settings, help, and shortcuts.")
                         .clicked()
                     {
                         self.toggle_settings(None);
-                    }
-                    if ui.button("Help").help("GUIDE", "Open the short quick-start guide.").clicked() {
-                        self.show_tutorial = true;
                     }
                     ui.separator();
                     if ui.small_button("+ AUDIO").help("ADD AUDIO", "Import audio onto the selected audio track.").clicked() {
@@ -1822,6 +1819,24 @@ mod track_lane_context_tests {
         };
         top_bar_frame(ctx, studio, vec![egui::Event::PointerMoved(at), button(true)]);
         top_bar_frame(ctx, studio, vec![button(false)]);
+    }
+
+    #[test]
+    fn top_bar_keeps_settings_without_a_help_button() {
+        let ctx = eg_test_context();
+        install_midnight_ember_theme(&ctx);
+        let mut studio = Studio::with_sample_rate(44_100);
+        top_bar_frame(&ctx, &mut studio, vec![]);
+        let output = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1540.0, 900.0))),
+            ..Default::default()
+        }, |ctx| studio.studio_transport(ctx));
+        let labels: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) => Some(text.galley.text()),
+            _ => None,
+        }).collect();
+        assert!(labels.iter().any(|label| label.eq_ignore_ascii_case("Settings")), "{labels:?}");
+        assert!(!labels.iter().any(|label| label.eq_ignore_ascii_case("Help")));
     }
 
     #[test]

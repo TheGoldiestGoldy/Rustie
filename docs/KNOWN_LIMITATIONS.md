@@ -1,5 +1,7 @@
 # Known limitations
 
+- Settings search is English-only. It indexes authored hover explanations, not live project paths, hardware or plug-in names, meter readings, or error messages.
+
 **22 November 2026: development preview; Beta 1 remains NO-GO.**
 
 - PulseAudio startup sometimes failed to advance in one-second probes. Longer baseline retries first advanced after roughly 0.85–2.0 seconds. New seek behavior must not be described as fixing initial device startup without a specific retest.

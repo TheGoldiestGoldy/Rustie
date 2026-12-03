@@ -760,6 +760,7 @@ dependencies = [
  "pulseaudio",
  "rtrb 0.4.1",
  "serde_json",
+ "syn 2.0.119",
 ]
 
 [[package]]
