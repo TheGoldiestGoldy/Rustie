@@ -362,15 +362,18 @@ impl Project {
     /// already carries the track's fader (and its mute and solo) in the
     /// graph; a pre-fader send skips the fader, so mute and solo apply here.
     pub fn send_gain(&self, track: &Track, send: &TrackSend) -> f32 {
-        let audible = if track.kind == TrackKind::Group {
-            !track.muted
-        } else {
-            self.track_audible(track)
-        };
-        if send.pre_fader && !audible {
+        if send.pre_fader && !self.pre_fader_send_audible(track) {
             0.0
         } else {
             send.clamped_level()
+        }
+    }
+
+    pub fn pre_fader_send_audible(&self, track: &Track) -> bool {
+        if track.kind == TrackKind::Group {
+            !track.muted
+        } else {
+            self.track_audible(track)
         }
     }
 

@@ -260,6 +260,9 @@ impl Studio {
                 daw_core::params::automation_device_param_info(&self.project, Some(track_id), target)
                     .map_or_else(|| "MISSING DEVICE PARAMETER".to_owned(), |info| info.name.to_uppercase())
             }
+            AutomationTarget::Send { return_id } => self.project.returns()
+                .find(|track| track.id == return_id)
+                .map_or_else(|| "MISSING RETURN".to_owned(), |track| format!("SEND {}", track.name.to_uppercase())),
             other => other.label().to_owned(),
         }
     }

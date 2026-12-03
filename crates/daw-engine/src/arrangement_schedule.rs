@@ -19,6 +19,10 @@ pub type TimedCommand = (u64, EngineCommand);
 pub enum AutomationParam {
     Gain,
     Pan,
+    /// Linear gain of an outgoing send to a return node.
+    Send {
+        to: u32,
+    },
     /// A plug-in parameter (normalized) of the live insert `insert`.
     Plugin {
         insert: u64,
@@ -78,6 +82,12 @@ impl AutomationCurve {
                 node: self.node,
                 pan: value,
             },
+            AutomationParam::Send { to } => EngineCommand::AutomateRouteGain {
+                from: self.node,
+                to,
+                gain: value,
+                frames: 0,
+            },
             AutomationParam::Plugin { insert, param } => EngineCommand::SetPluginParam {
                 node: self.node,
                 insert,
@@ -99,6 +109,12 @@ impl AutomationCurve {
                 node: self.node,
                 target_pan: value,
                 duration_frames,
+            },
+            AutomationParam::Send { to } => EngineCommand::AutomateRouteGain {
+                from: self.node,
+                to,
+                gain: value,
+                frames: duration_frames,
             },
             AutomationParam::Plugin { insert, param } => EngineCommand::RampPluginParam {
                 node: self.node,

@@ -404,10 +404,25 @@ impl Studio {
     }
 
     fn compiled_arrangement_schedule(&self) -> ArrangementSchedule {
+        self.arrangement_schedule_with_routes(&self.live_routes)
+    }
+
+    fn arrangement_schedule_with_routes(&self, routes: &[LiveRoute]) -> ArrangementSchedule {
         if self.view == View::Session {
             return ArrangementSchedule::default();
         }
-        ArrangementSchedule::new(self.compiled_midi_events(), self.compiled_automation_curves())
+        let mut curves = self.compiled_automation_curves();
+        curves.extend(routes.iter().filter_map(|route| {
+            let lane = route.send_lane(&self.project)?;
+            Some(AutomationCurve {
+                node: route.from,
+                param: AutomationParam::Send { to: route.to },
+                points: lane.points.iter()
+                    .map(|point| (self.tick_to_frame(point.time.ticks()), lane.target.clamp(point.value)))
+                    .collect(),
+            })
+        }));
+        ArrangementSchedule::new(self.compiled_midi_events(), curves)
             .with_setup(self.pitch_bend_range_setup())
     }
 
@@ -490,7 +505,7 @@ impl Studio {
                         });
                         continue;
                     }
-                    // Track device and send targets await their graph dispatch.
+                    // Send curves use the graph's routed endpoints; native targets await dispatch.
                     _ => continue,
                 };
                 let points: Vec<(u64, f32)> = lane
@@ -548,6 +563,7 @@ impl Studio {
                 return;
             }
             self.schedule = schedule;
+            self.push_mixer_routes();
         }
         let command = self.arrangement_loop_command();
         if let Some(driver) = self.driver.as_mut() {
@@ -613,6 +629,11 @@ impl Studio {
 
     fn add_automation_lane(&mut self, track_id: u64, target: AutomationTarget) {
         let playhead = self.tick_at_frame(self.playhead_frame);
+        if let AutomationTarget::Send { return_id } = target
+            && !self.project.returns().any(|track| track.id == return_id)
+        {
+            return;
+        }
         let plugin_value = match target {
             AutomationTarget::PluginParam { insert_uid, param_id } => self
                 .plugin_param_now(track_id, insert_uid, param_id)
@@ -631,6 +652,8 @@ impl Studio {
             AutomationTarget::Volume => track.volume,
             AutomationTarget::Pan => track.pan,
             AutomationTarget::PluginParam { .. } => plugin_value.unwrap_or(0.5),
+            AutomationTarget::Send { return_id } if sends_to_returns(track.kind) => track.sends.iter()
+                .find(|send| send.return_id == return_id).map_or(0.0, |send| send.clamped_level()),
             _ => return,
         };
         lane.set_point(MusicalTime::from_ticks(playhead.max(0)), value);

@@ -56,6 +56,18 @@ pub enum EngineCommand {
         to: u32,
         gain: f32,
     },
+    /// Chase immediately (zero frames) or ramp a route for exactly this many samples.
+    AutomateRouteGain {
+        from: u32,
+        to: u32,
+        gain: f32,
+        frames: u32,
+    },
+    GateRoute {
+        from: u32,
+        to: u32,
+        audible: bool,
+    },
     NoteOn {
         node: u32,
         note: u8,
@@ -999,6 +1011,17 @@ impl RenderEngine {
             }
             EngineCommand::SetRouteGain { from, to, gain } => {
                 self.graph.set_route_gain(from, to, gain);
+            }
+            EngineCommand::AutomateRouteGain {
+                from,
+                to,
+                gain,
+                frames,
+            } => {
+                self.graph.automate_route_gain(from, to, gain, frames);
+            }
+            EngineCommand::GateRoute { from, to, audible } => {
+                self.graph.gate_route(from, to, audible);
             }
             EngineCommand::NoteOn {
                 node,

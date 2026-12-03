@@ -199,6 +199,7 @@ pub struct Studio {
     /// the direct-to-master paths a soloed return cuts), with the gain last
     /// sent, so knob moves send only what changed (studio_sends.rs).
     live_routes: Vec<LiveRoute>,
+    offline_routes: Vec<LiveRoute>,
     /// Live knob values of every built-in effect, keyed by track and effect
     /// uid, shared with the DSP units of the playing graph
     /// (studio_live_params.rs). A knob writes here; it never recompiles.
@@ -688,6 +689,7 @@ impl Studio {
             fx_rebuild_pending: false,
             master_focus: None,
             live_routes: Vec::new(),
+            offline_routes: Vec::new(),
             effect_params: HashMap::new(),
             graph_compiles: 0,
             live_plugin_errors: HashMap::new(),
@@ -1840,6 +1842,8 @@ impl Studio {
                         to: destination,
                         send: Some((track.id, return_id)),
                         gain,
+                        pre_fader,
+                        automation_audible: None,
                     });
                     if pre_fader {
                         builder.route_pre_fader(source, destination, gain);
@@ -1874,17 +1878,31 @@ impl Studio {
                     to,
                     send: None,
                     gain,
+                    pre_fader: false,
+                    automation_audible: None,
                 });
             }
             builder.route(from, to, gain);
         }
+        add_sidechain_routes(&mut builder, &self.project, &key_nodes);
+        let mut graph = builder
+            .build()
+            .map_err(|err| format!("Cannot compile audio graph: {err:?}"))?;
+        if self.view == View::Arrangement {
+            for route in &mut live_routes {
+                if route.send_lane(&self.project).is_some() {
+                    let audible = route.send_audible(&self.project);
+                    graph.gate_route(route.from, route.to, audible);
+                    route.automation_audible = Some(audible);
+                }
+            }
+        }
         if enable_live {
             self.live_routes = live_routes;
+        } else {
+            self.offline_routes = live_routes;
         }
-        add_sidechain_routes(&mut builder, &self.project, &key_nodes);
-        builder
-            .build()
-            .map_err(|err| format!("Cannot compile audio graph: {err:?}"))
+        Ok(graph)
     }
 
     fn compiled_midi_events(&self) -> Vec<(u64, EngineCommand)> {

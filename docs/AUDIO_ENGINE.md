@@ -189,3 +189,7 @@ Avoid attributing all delays to buffer size without measuring the real signal pa
 - Song position: `EffectRack::begin_block_at(frame)` sets the position; every processed frame advances it. The synced FILTER LFO reads its phase from it, so loops repeat identically and export matches playback.
 - Latency: `EffectRack::latency_samples()` (LIMITER 1.5 ms lookahead, SATURATOR 11 frames) is added to the node's latency in `GraphBuilder::add_node`, so PDC aligns it like plug-in latency.
 - LIMITER gain reduction feeds the COMP's gain-reduction telemetry (`take_gain_reduction_db`).
+
+### Send automation
+
+The Arrangement sequencer addresses the graph edges compiled for each send. A chase sets the edge's gain immediately, and each segment advances a fixed-duration linear ramp in the edge itself. Manual send moves retain their existing dB glide. Pre-fader routes keep a separate mute/solo/monitor gate, so closing the gate does not stop the automation ramp. Arrangement export compiles its own routing endpoints and runs the same sequencer.

@@ -260,7 +260,7 @@ impl Studio {
         let before = self.view;
         self.view = View::Arrangement;
         let compiled = self.compiled_plugin_export_graph();
-        let schedule = self.compiled_arrangement_schedule();
+        let schedule = self.arrangement_schedule_with_routes(&self.offline_routes);
         self.view = before;
         let Some(compiled) = self.apply_error(compiled) else { return };
         let base_length = ((self.max_project_seconds().max(0.2) + 0.5)
@@ -682,6 +682,74 @@ mod export_tests {
         studio.playback_view = View::Session;
         assert!(matches!(studio.mixer_route_commands().as_slice(),
             [EngineCommand::RampGain { node: MASTER_ID, .. }]));
+    }
+
+    #[test]
+    fn authored_pre_fader_send_automation_matches_export_and_respects_mute() {
+        let (mut studio, frames) = automated_studio();
+        let source = studio.project.track_mut(91).unwrap();
+        source.volume = 0.0;
+        source.automation.clear();
+        source.sends.push(daw_core::TrackSend { return_id: 93, level: 0.5, pre_fader: true });
+        studio.project.tracks.push(Track::new(93, "A Return", TrackKind::Return));
+        let target = AutomationTarget::Send { return_id: 93 };
+        studio.add_automation_lane(91, target);
+        let lane = &mut studio.project.track_mut(91).unwrap().automation[0];
+        assert_eq!(lane.points[0].value, 0.5);
+        lane.set_point(MusicalTime::from_ticks(4 * PPQ), 0.0);
+        let graph = studio.compiled_graph_with_live(false).unwrap();
+        let schedule = studio.arrangement_schedule_with_routes(&studio.offline_routes);
+        assert_eq!(schedule.curves().len(), 1);
+        let file = std::env::temp_dir()
+            .join(format!("rusty-export-send-parity-{}.wav", std::process::id()));
+        render_mix_to_wav(graph, &schedule, frames, &file, 48_000).unwrap();
+        let exported: Vec<f32> = hound::WavReader::open(&file).unwrap()
+            .into_samples::<f32>().map(Result::unwrap).collect();
+        fs::remove_file(&file).unwrap();
+        let silent = studio.tick_to_frame(5 * PPQ) as usize;
+        assert!(exported[..silent * 2].iter().any(|sample| sample.abs() > 0.01));
+        assert!(exported[silent * 2..].iter().all(|sample| *sample == 0.0));
+
+        let mut graph = studio.compiled_graph_with_live(true).unwrap();
+        let live_schedule = studio.compiled_arrangement_schedule();
+        assert_eq!(live_schedule, schedule);
+        graph.set_sequencer(ArrangementSequencer::new(&live_schedule));
+        let (mut controller, mut engine) = daw_engine::create_engine(graph);
+        controller.immediate(EngineCommand::SetGain { node: METRONOME_ID, gain: 0.0 }).unwrap();
+        controller.seek_arrangement(0, 1).unwrap();
+        controller.immediate(EngineCommand::Play).unwrap();
+        let mut block = [0.0; 128 * 2];
+        for expected in exported.chunks(block.len()) {
+            engine.process_interleaved(&mut block[..expected.len()], 2);
+            assert_eq!(&block[..expected.len()], expected);
+        }
+
+        let loop_end = studio.tick_to_frame(6 * PPQ);
+        controller.immediate(EngineCommand::SetArrangementLoop {
+            start: 0, end: loop_end, enabled: true,
+        }).unwrap();
+        controller.seek_arrangement(loop_end - 128, 2).unwrap();
+        engine.process_interleaved(&mut block, 2);
+        assert!(block.iter().all(|sample| *sample == 0.0), "seek chases the zero send");
+        engine.process_interleaved(&mut block, 2);
+        assert_eq!(&block, &exported[..256], "loop restarts the send ramp");
+
+        studio.schedule = live_schedule;
+        studio.playing = true;
+        studio.playback_view = View::Arrangement;
+        studio.project.track_mut(91).unwrap().muted = true;
+        for command in studio.mixer_route_commands() {
+            controller.immediate(command).unwrap();
+        }
+        controller.seek_arrangement(0, 3).unwrap();
+        engine.process_interleaved(&mut block, 2);
+        assert!(block.iter().all(|sample| *sample == 0.0));
+        studio.project.track_mut(91).unwrap().muted = false;
+        for command in studio.mixer_route_commands() {
+            controller.immediate(command).unwrap();
+        }
+        engine.process_interleaved(&mut block, 2);
+        assert!(block.iter().any(|sample| sample.abs() > 0.01));
     }
 
     fn test_insert(name: &str) -> daw_core::ClapLiveInsert {

@@ -991,6 +991,9 @@ struct Edge {
     /// Gain applied to the current sample; glides toward `target`.
     gain: f32,
     target: f32,
+    ramp_step: f32,
+    ramp_remaining: u32,
+    gated: bool,
     /// Reads the source's pre-fader signal (`key_out`) instead of `node_out`.
     pre_fader: bool,
     delay: DelayLine,
@@ -1002,7 +1005,14 @@ impl Edge {
     #[inline]
     fn next_gain(&mut self) -> f32 {
         let gain = self.gain;
-        if gain != self.target {
+        if self.ramp_remaining != 0 {
+            self.ramp_remaining -= 1;
+            self.gain = if self.ramp_remaining == 0 {
+                self.target
+            } else {
+                gain + self.ramp_step
+            };
+        } else if gain != self.target {
             let step = 10_f32.powf(ROUTE_RAMP_DB_PER_SAMPLE / 20.0);
             self.gain = if self.target > gain {
                 let up = if gain < ROUTE_RAMP_FLOOR {
@@ -1020,7 +1030,7 @@ impl Edge {
                 }
             };
         }
-        gain
+        if self.gated { 0.0 } else { gain }
     }
 }
 
@@ -1301,6 +1311,33 @@ impl AudioGraph {
         if !gain.is_finite() {
             return;
         }
+        self.edit_route(from, to, |edge| {
+            edge.target = gain.clamp(0.0, 4.0);
+            edge.ramp_remaining = 0;
+            edge.gated = false;
+        });
+    }
+
+    pub(crate) fn automate_route_gain(&mut self, from: u32, to: u32, gain: f32, frames: u32) {
+        if !gain.is_finite() {
+            return;
+        }
+        self.edit_route(from, to, |edge| {
+            edge.target = gain.clamp(0.0, 1.0);
+            edge.ramp_remaining = frames;
+            if frames == 0 {
+                edge.gain = edge.target;
+            } else {
+                edge.ramp_step = (edge.target - edge.gain) / frames as f32;
+            }
+        });
+    }
+
+    pub fn gate_route(&mut self, from: u32, to: u32, audible: bool) {
+        self.edit_route(from, to, |edge| edge.gated = !audible);
+    }
+
+    fn edit_route(&mut self, from: u32, to: u32, mut edit: impl FnMut(&mut Edge)) {
         if let (Some(a), Some(b)) = (
             self.nodes.iter().position(|n| n.id == from),
             self.nodes.iter().position(|n| n.id == to),
@@ -1308,7 +1345,7 @@ impl AudioGraph {
             // Ramped per sample (`Edge::next_gain`): no recompile, no click.
             for &edge in &self.outgoing[a] {
                 if self.edges[edge].destination == b {
-                    self.edges[edge].target = gain.clamp(0.0, 4.0);
+                    edit(&mut self.edges[edge]);
                 }
             }
         }
@@ -2093,6 +2130,9 @@ impl GraphBuilder {
                 destination: b,
                 gain,
                 target: gain,
+                ramp_step: 0.0,
+                ramp_remaining: 0,
+                gated: false,
                 pre_fader,
                 delay: DelayLine::new(compensation),
             });
