@@ -44,7 +44,7 @@ The dock panels must be resizable, remember user intent when closed/reopened and
 - Sections: All, Instruments, Effects, Plugins, Samples, Places (optionally Packs/Presets later).
 - Search globally and within section. Display count, file type and installed/disabled state.
 - User-selected sample locations; bounded indexing with symlink loop protection and filtering. Scanning must run outside frame render and never starve audio.
-- Sample single-click auditions through the real previewer (when an output device exists); drag places/imports. A click never creates a track or clip.
+- Sample single-click auditions through the real previewer (when an output device exists; factory Auto audition can be disabled); drag places/imports. Clicking or double-clicking factory instruments, kits or samples never inserts them into the project.
 - Plugin listing is **not plugin execution**. Disabled entry and tooltip until a genuine CLAP/VST3/LV2 host exists.
 - Avoid scanning user home recursively without explicit consent; no samples or plugin binaries in source control.
 
