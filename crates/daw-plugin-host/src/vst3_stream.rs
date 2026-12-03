@@ -15,7 +15,8 @@ use vst3_host::midi::{MidiChannel, MidiEvent};
 
 use crate::worker_link::{AudioLink, MainJob};
 use daw_engine::plugin_editor::{
-    EditorCommand, OPCODE_COMMAND, OPCODE_CONTROL, STATUS_CONTROL, STATUS_NOTICES, encode_notices,
+    EditorCommand, OPCODE_COMMAND, OPCODE_CONTROL, STATUS_AUDIO_SUBSTITUTED, STATUS_CONTROL,
+    STATUS_NOTICES, encode_notices,
 };
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -250,7 +251,15 @@ fn run_stream(
         .name("rusty-vst3-audio".into())
         .spawn(move || {
             let mut link = audio_link;
-            let result = audio_loop(&audio_plugin, &mut link, params, rate, instrument);
+            let result = audio_loop(
+                io::stdin().lock(),
+                io::stdout().lock(),
+                || lock_for_block(&audio_plugin),
+                &mut link,
+                params,
+                rate,
+                instrument,
+            );
             done.store(true, std::sync::atomic::Ordering::Release);
             link.finish();
             result
@@ -295,18 +304,16 @@ fn read_block(input: &mut impl Read, bytes: &mut [u8], what: &str) -> Result<boo
     Ok(true)
 }
 
-fn audio_loop(
-    plugin: &Mutex<vst3_host::Plugin>,
+fn audio_loop<'plugin>(
+    mut input: impl Read,
+    mut output: impl Write,
+    acquire_plugin: impl Fn() -> Option<MutexGuard<'plugin, vst3_host::Plugin>>,
     link: &mut AudioLink,
     mut params: Vst3Params,
     rate: u32,
     instrument: bool,
 ) -> Result<(), String> {
     let mut buffers = AudioBuffers::new(if instrument { 0 } else { 2 }, 2, BLOCK, f64::from(rate));
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut input = stdin.lock();
-    let mut output = stdout.lock();
     let mut audio = [0u8; BYTES];
     let mut notes = [0u8; LIVE_MIDI_PACKET_BYTES];
     let mut held = [[0_u8; 128]; 16];
@@ -344,7 +351,7 @@ fn audio_loop(
         let mut report = None;
         let mut saved_state = None;
         let guard = (!control || refresh_pending || want_state)
-            .then(|| lock_for_block(plugin))
+            .then(&acquire_plugin)
             .flatten();
         match guard {
             Some(mut plugin) => {
@@ -406,6 +413,7 @@ fn audio_loop(
                 // The editor holds the plug-in: answer without it. An effect
                 // passes its input through; an instrument is silent, and
                 // releases its notes once it is back.
+                status |= STATUS_AUDIO_SUBSTITUTED;
                 if instrument {
                     audio.fill(0);
                     panic_next |= notes[0] != 0;
@@ -701,6 +709,46 @@ fn write_ready(output: &mut impl Write, latency: u32, tail: u32, uid: &str) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_editor_marks_dry_or_silent_audio_without_marking_control_replies() {
+        for instrument in [false, true] {
+            let dry = [0x3e; BYTES];
+            let mut packets = vec![1 | OPCODE_REFRESH];
+            packets.extend_from_slice(&dry);
+            if instrument {
+                packets.extend_from_slice(&[0; LIVE_MIDI_PACKET_BYTES]);
+            }
+            packets.push(OPCODE_CONTROL);
+            let (waker, _reader) = crate::worker_link::wake_pipe().unwrap();
+            let (mut link, _main) = crate::worker_link::link(waker);
+            let mut reply = Vec::new();
+            audio_loop(
+                packets.as_slice(),
+                &mut reply,
+                || None,
+                &mut link,
+                Vst3Params {
+                    ids: vec![],
+                    known: Default::default(),
+                    reported: Default::default(),
+                    events: vec![],
+                    carried: Default::default(),
+                    touched: vec![],
+                },
+                48_000,
+                instrument,
+            )
+            .unwrap();
+            assert_eq!(reply.len(), BYTES + 2);
+            assert_eq!(reply[0], STATUS_AUDIO_SUBSTITUTED | STATE_FAILED);
+            assert_eq!(
+                &reply[1..=BYTES],
+                if instrument { &[0; BYTES] } else { &dry }
+            );
+            assert_eq!(reply[BYTES + 1], STATUS_CONTROL);
+        }
+    }
 
     #[test]
     fn occupied_editor_mutex_does_not_wait_for_editor_to_finish() {

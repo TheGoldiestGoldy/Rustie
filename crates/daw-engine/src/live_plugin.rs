@@ -766,6 +766,12 @@ impl LivePluginWorker {
     pub fn send(&mut self, block: LiveAudioBlock) -> bool {
         self.output.push(block).is_ok()
     }
+    /// Deliver the worker's time-aligned fallback and count it as a missed
+    /// processing block even when the process replied on time.
+    pub fn send_substituted(&mut self, block: LiveAudioBlock) -> bool {
+        self.missed_blocks.fetch_add(1, Ordering::Relaxed);
+        self.send(block)
+    }
     pub fn stopped(&self) -> bool {
         self.stop.load(Ordering::Acquire)
     }
@@ -934,6 +940,31 @@ mod tests {
         assert!(!worker.stopped());
         drop(callback);
         assert!(worker.stopped());
+    }
+
+    #[test]
+    fn on_time_worker_substitution_is_counted_and_stays_aligned() {
+        let (mut callback, mut worker) = live_plugin_pair();
+        let missed = callback.missed_counter();
+        for n in 0..(LIVE_DELAY + LIVE_BLOCK) {
+            let value = StereoFrame {
+                left: n as f32 + 1.0,
+                right: 0.0,
+            };
+            let output = callback.process(value);
+            if n >= LIVE_DELAY {
+                assert_eq!(output.left, (n - LIVE_DELAY) as f32 + 1.0);
+            }
+            if n % LIVE_BLOCK == LIVE_BLOCK - 1 {
+                let block = worker.recv().unwrap();
+                if n == LIVE_BLOCK - 1 {
+                    assert!(worker.send_substituted(block));
+                } else {
+                    assert!(worker.send(block));
+                }
+            }
+        }
+        assert_eq!(missed.load(Ordering::Relaxed), 1);
     }
 
     #[test]

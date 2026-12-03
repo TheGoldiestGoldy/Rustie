@@ -16,6 +16,8 @@
 //! - status bit [`STATUS_NOTICES`]: notices follow everything else in the
 //!   reply: `count:u8` + `count` x (`kind:u8 value:u32`) ([`Notice`]);
 //! - status bit [`STATUS_CONTROL`]: the reply answers a control packet.
+//! - status bit [`STATUS_AUDIO_SUBSTITUTED`]: the audio payload is dry or
+//!   silent because the processor was unavailable.
 //!
 //! A state snapshot (opcode bit 0) may now be answered on a later reply than
 //! the one that asked: status bit 0 (saved) or 1 (failed) is the answer.
@@ -27,6 +29,8 @@ pub const OPCODE_COMMAND: u8 = 8;
 pub const OPCODE_CONTROL: u8 = 128;
 /// Status bit: notices follow the reply's other payloads.
 pub const STATUS_NOTICES: u8 = 8;
+/// Status bit: an on-time reply carried fallback audio instead of processor output.
+pub const STATUS_AUDIO_SUBSTITUTED: u8 = 16;
 /// Status bit: the reply answers a control packet (no audio in it).
 pub const STATUS_CONTROL: u8 = 128;
 

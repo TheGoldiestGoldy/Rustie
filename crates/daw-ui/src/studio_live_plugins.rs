@@ -85,7 +85,8 @@ use daw_engine::live_plugin::{
     LIVE_BLOCK, LIVE_MIDI_EVENT_BYTES, LIVE_MIDI_PACKET_BYTES, LiveMidiMessage, LivePluginEffect, live_plugin_pair,
 };
 use daw_engine::plugin_editor::{
-    EditorFailure, EditorState, MAX_TITLE_BYTES, OPCODE_COMMAND, OPCODE_CONTROL, STATUS_CONTROL,
+    EditorFailure, EditorState, MAX_TITLE_BYTES, OPCODE_COMMAND, OPCODE_CONTROL,
+    STATUS_AUDIO_SUBSTITUTED, STATUS_CONTROL,
     STATUS_NOTICES, notice, read_notices,
 };
 use daw_engine::plugin_params::{
@@ -585,7 +586,11 @@ fn prepare_live_plugin(
                         frame.right = 0.0;
                     }
                 }
-                let _ = worker.send(processed);
+                if status[0] & STATUS_AUDIO_SUBSTITUTED != 0 {
+                    let _ = worker.send_substituted(processed);
+                } else {
+                    let _ = worker.send(processed);
+                }
             }
             // The editor window lived in the worker process.
             if control.editor_state() != EditorState::Failed {
