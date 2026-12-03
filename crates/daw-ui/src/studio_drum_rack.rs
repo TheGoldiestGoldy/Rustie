@@ -1092,7 +1092,8 @@ mod drum_rack_ui_tests {
         assert!(matches!(studio.native_samples.status(&missing), NativeSampleStatus::Failed(_)));
         let graph = studio.compiled_graph_with_live(false);
         assert!(graph.is_ok(), "{:?}", graph.err());
-        assert!(studio.drum_rack_handles.contains_key(&track_id));
+        // Offline graph compilation must not create a handle in the live map.
+        assert!(!studio.drum_rack_handles.contains_key(&track_id));
         let labels = studio.drum_pad_labels(track_id).unwrap();
         assert_eq!(labels.len(), DRUM_PADS);
         assert!(labels.contains_key(&36) && labels.contains_key(&51));
@@ -1126,7 +1127,7 @@ mod drum_rack_ui_tests {
         let mut studio = Studio::with_sample_rate(48_000);
         studio.load_native_device(None, DRUM_RACK_BANK);
         let track_id = studio.selected_track.unwrap();
-        let _ = studio.compiled_graph_with_live(false);
+        let _ = studio.compiled_graph_with_live(true);
         let selection = studio.editor_selection();
         studio.history.observe(&mut studio.project, selection.clone(), false);
         studio.edit_drum_rack(track_id, false, |rack| rack.pads[0].gain = 0.25);
@@ -1141,7 +1142,7 @@ mod drum_rack_ui_tests {
         let mut studio = Studio::with_sample_rate(48_000);
         studio.load_native_device(None, DRUM_RACK_BANK);
         let track_id = studio.selected_track.unwrap();
-        let _ = studio.compiled_graph_with_live(false);
+        let _ = studio.compiled_graph_with_live(true);
         studio.soundfont_rebuild_pending = false;
         studio.edit_drum_rack(track_id, false, |rack| rack.pads[2].tune_st = 5.0);
         assert!(!studio.soundfont_rebuild_pending);

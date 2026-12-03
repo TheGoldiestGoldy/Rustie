@@ -172,3 +172,71 @@ impl InstrumentSources<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod instrument_source_isolation_tests {
+    use super::*;
+
+    fn studio_with(instrument: BuiltinInstrument) -> Studio {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project.tracks[0].instrument = Some(instrument);
+        studio
+    }
+
+    #[test]
+    fn offline_graphs_do_not_share_or_reset_live_native_handles() {
+        let mut lnf = studio_with(BuiltinInstrument::lnf1(*daw_engine::Lnf1Params::default().values()));
+        let _live = lnf.compiled_graph_with_live(true).unwrap();
+        let handle = lnf.lnf1_handles[&1].clone();
+        let before = std::sync::Arc::strong_count(&handle);
+        let _offline = lnf.compiled_graph_with_live(false).unwrap();
+        assert_eq!(std::sync::Arc::strong_count(&handle), before);
+
+        let kind = daw_engine::NativeKind::Piano;
+        let mut native = studio_with(BuiltinInstrument::native(kind.bank(), "mda Piano", kind.default_values()));
+        let _live = native.compiled_graph_with_live(true).unwrap();
+        let handle = native.native_handles[&1].clone();
+        let mut values = kind.default_values();
+        values[0] = 0.123;
+        handle.set_values(&values);
+        let before = std::sync::Arc::strong_count(&handle);
+        let _offline = native.compiled_graph_with_live(false).unwrap();
+        assert_eq!(std::sync::Arc::strong_count(&handle), before);
+        assert_eq!(handle.get(0), 0.123);
+
+        let mut sampler = studio_with(BuiltinInstrument::sampler(SamplerState::default()));
+        let _live = sampler.compiled_graph_with_live(true).unwrap();
+        let handle = sampler.sampler_handles[&1].clone();
+        let mut params = handle.params();
+        params.gain = 0.123;
+        handle.set_params(params);
+        let before = std::sync::Arc::strong_count(&handle);
+        let _offline = sampler.compiled_graph_with_live(false).unwrap();
+        assert_eq!(std::sync::Arc::strong_count(&handle), before);
+        assert_eq!(handle.params().gain, 0.123);
+
+        let mut drum = studio_with(BuiltinInstrument::drum_rack(daw_core::DrumRackState::default()));
+        let _live = drum.compiled_graph_with_live(true).unwrap();
+        let handle = drum.drum_rack_handles[&1].clone();
+        let mut params = handle.params();
+        params.pads[0].gain = 0.123;
+        handle.set_params(params);
+        let before = std::sync::Arc::strong_count(&handle);
+        let _offline = drum.compiled_graph_with_live(false).unwrap();
+        assert_eq!(std::sync::Arc::strong_count(&handle), before);
+        assert_eq!(handle.params().pads[0].gain, 0.123);
+    }
+
+    #[test]
+    fn offline_multisampler_does_not_share_the_live_handle() {
+        let sfz = SampleRef::File { path: "isolated-fixture.sfz".into() };
+        let state = MultiSamplerState { sfz: Some(sfz.clone()), ..Default::default() };
+        let mut studio = studio_with(BuiltinInstrument::multisampler(state));
+        studio.multi_samples.slots.insert(sfz, MultiSlot::Ready(std::sync::Arc::new(MultiSampleSet::default())));
+        let _live = studio.compiled_graph_with_live(true).unwrap();
+        let handle = studio.multi_handles[&1].clone();
+        let before = std::sync::Arc::strong_count(&handle);
+        let _offline = studio.compiled_graph_with_live(false).unwrap();
+        assert_eq!(std::sync::Arc::strong_count(&handle), before);
+    }
+}

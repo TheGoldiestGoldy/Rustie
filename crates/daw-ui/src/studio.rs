@@ -1220,6 +1220,13 @@ impl Studio {
     ) -> Result<daw_engine::AudioGraph, String> {
         let enable_live = plugin_mode == PluginGraphMode::Realtime;
         let enable_plugins = plugin_mode != PluginGraphMode::Disabled;
+        // Offline nodes for a track share a graph-private parameter bank.
+        // They must never publish into the live UI/audio handles.
+        let mut offline_lnf1_handles = HashMap::new();
+        let mut offline_native_handles = HashMap::new();
+        let mut offline_drum_handles = HashMap::new();
+        let mut offline_sampler_handles = HashMap::new();
+        let mut offline_multi_handles = HashMap::new();
         self.graph_compiles += 1;
         // Pasted or hand-built inserts may lack a unique id; live parameters
         // are addressed by it.
@@ -1535,15 +1542,35 @@ impl Studio {
                                 sample_rate: self.sample_rate,
                                 soundfonts: &self.soundfonts,
                                 instrument_tones: &self.instrument_tones,
-                                lnf1_handles: &mut self.lnf1_handles,
-                                native_handles: &mut self.native_handles,
+                                lnf1_handles: if enable_live {
+                                    &mut self.lnf1_handles
+                                } else {
+                                    &mut offline_lnf1_handles
+                                },
+                                native_handles: if enable_live {
+                                    &mut self.native_handles
+                                } else {
+                                    &mut offline_native_handles
+                                },
                                 soundfont_handles: &mut self.soundfont_handles,
                                 soundfont_error: &mut self.soundfont_error,
                                 native_samples: &mut self.native_samples,
                                 multi_samples: &mut self.multi_samples,
-                                multi_handles: &mut self.multi_handles,
-                                drum_rack_handles: &mut self.drum_rack_handles,
-                                sampler_handles: &mut self.sampler_handles,
+                                multi_handles: if enable_live {
+                                    &mut self.multi_handles
+                                } else {
+                                    &mut offline_multi_handles
+                                },
+                                drum_rack_handles: if enable_live {
+                                    &mut self.drum_rack_handles
+                                } else {
+                                    &mut offline_drum_handles
+                                },
+                                sampler_handles: if enable_live {
+                                    &mut self.sampler_handles
+                                } else {
+                                    &mut offline_sampler_handles
+                                },
                             })
                             .build(
                                 track.id,
