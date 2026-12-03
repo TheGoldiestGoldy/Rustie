@@ -164,6 +164,15 @@ fn sixty_four_send_lanes_chase_and_ramp_alongside_mixer_automation_without_alloc
 
 #[test]
 fn sixty_four_native_filter_lanes_chase_and_ramp_without_allocations() {
+    native_effect_lanes_without_allocations(false);
+}
+
+#[test]
+fn mixed_native_effect_lanes_chase_and_ramp_without_allocations() {
+    native_effect_lanes_without_allocations(true);
+}
+
+fn native_effect_lanes_without_allocations(mixed: bool) {
     use daw_core::{BuiltinEffect, BuiltinEffectKind, EffectParam};
     use daw_engine::effects::EffectRack;
     use daw_engine::{ArrangementSchedule, ArrangementSequencer, AutomationCurve, AutomationParam};
@@ -176,7 +185,12 @@ fn sixty_four_native_filter_lanes_chase_and_ramp_without_allocations() {
         points: vec![(0, 0.6), (512, 0.3)],
     }];
     for node in 1..=64 {
-        let effect = BuiltinEffect::new(BuiltinEffectKind::Filter);
+        let (kind, param) = match (mixed, node % 3) {
+            (true, 0) => (BuiltinEffectKind::Filter, EffectParam::Resonance),
+            (true, 1) => (BuiltinEffectKind::Bitcrusher, EffectParam::Wet),
+            _ => (BuiltinEffectKind::Filter, EffectParam::Cutoff),
+        };
+        let effect = BuiltinEffect::new(kind);
         let mut source = NodeSpec::audio(
             node,
             Source::Tone {
@@ -191,7 +205,7 @@ fn sixty_four_native_filter_lanes_chase_and_ramp_without_allocations() {
             node,
             param: AutomationParam::NativeEffect {
                 device: effect.uid,
-                param: EffectParam::Cutoff as u16,
+                param: param as u16,
             },
             points: vec![(0, 1.0), (512, 0.25)],
         });

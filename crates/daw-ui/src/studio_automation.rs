@@ -407,21 +407,26 @@ impl Studio {
         }
     }
 
-    fn show_filter_cutoff_lane(&mut self, ctx: &egui::Context, owner: u64, device_uid: u64) {
+    fn show_native_effect_lane(&mut self, ctx: &egui::Context, owner: u64, device_uid: u64, param: daw_core::EffectParam) {
         if self.recorder.is_some() || self.midi_take.is_some() {
             return;
         }
-        let param = daw_core::EffectParam::Cutoff as u16;
         let target = if owner == MASTER_CHANNEL_KEY {
-            AutomationTarget::MasterDevice { device_uid, param }
+            AutomationTarget::MasterDevice { device_uid, param: param as u16 }
         } else {
-            AutomationTarget::DeviceParam { device_uid, param }
+            AutomationTarget::DeviceParam { device_uid, param: param as u16 }
         };
         let Some(info) = self.device_automation_info(owner, target) else { return };
         let Some(effect) = self.effect_chain(owner).and_then(|chain| {
-            chain.iter().find(|effect| effect.uid == device_uid && effect.kind == BuiltinEffectKind::Filter)
+            chain.iter().find(|effect| effect.uid == device_uid && daw_engine::effects::supports_native_effect_automation(effect.kind, param as u16))
         }) else { return };
-        let value = info.normalize(effect.beat.cutoff_hz);
+        let raw = match param {
+            daw_core::EffectParam::Cutoff => effect.beat.cutoff_hz,
+            daw_core::EffectParam::Resonance => effect.beat.resonance,
+            daw_core::EffectParam::Wet => effect.wet,
+            _ => return,
+        };
+        let value = info.normalize(raw);
         let tick = self.tick_at_frame(self.playhead_frame).max(0);
         let Some(lanes) = self.automation_lanes_mut(owner) else { return };
         if !lanes.iter().any(|lane| lane.target == target) {
@@ -433,7 +438,7 @@ impl Studio {
         }
         self.change_view(View::Arrangement);
         self.detail = Detail::Channel;
-        self.status = "FILTER cutoff automation · click to add points, drag to move".into();
+        self.status = format!("{} automation · click to add points, drag to move", info.name);
         ctx.data_mut(|data| {
             data.insert_temp(egui::Id::new(REVEAL_AUTOMATION_LANE), (owner, target));
         });
@@ -614,9 +619,9 @@ impl Studio {
         };
         if !lane.enabled
             || lane.points.is_empty()
-            || param != daw_core::EffectParam::Cutoff as u16
             || !effects.iter().any(|effect| {
-                effect.uid == device && effect.enabled && effect.kind == BuiltinEffectKind::Filter
+                effect.uid == device && effect.enabled
+                    && daw_engine::effects::supports_native_effect_automation(effect.kind, param)
             })
             || daw_core::params::automation_device_param_info(&self.project, owner, lane.target)
                 .is_none()

@@ -1,5 +1,7 @@
 # Changelog
 
+- Launch 07A: Arrangement lanes for FILTER resonance and BITCRUSHER wet, with graph-local ramps and manual fallback.
+
 ## 3 December 2026: Stable native device IDs (launch 07A checkpoint)
 
 - Project format 5 adds persistent native instrument IDs and space for device, send and master automation lanes. Projects from format 4 and earlier retain their existing volume, pan and plug-in lanes.

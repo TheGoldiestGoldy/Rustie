@@ -359,7 +359,7 @@ impl Studio {
         }
         let mut changed = false;
         let mut operation: Option<(usize, &'static str)> = None;
-        let mut cutoff_lane = None;
+        let mut native_lane = None;
         let sample_rate = self.sample_rate;
         let gain_reduction = self.track_gain_reduction_db(id);
         let key_level = self.track_key_level(id);
@@ -438,13 +438,18 @@ impl Studio {
                             operation = Some((index, "remove"));
                         }
                     });
-                    if effect.kind == BuiltinEffectKind::Filter
-                        && ui.button("Show cutoff automation")
-                            .help("FILTER CUTOFF AUTOMATION",
-                                "Show the cutoff lane in Arrangement. A new lane starts at the current cutoff.")
+                    let lane_actions: &[(daw_core::EffectParam, &str)] = match effect.kind {
+                        BuiltinEffectKind::Filter => &[(daw_core::EffectParam::Cutoff, "Show cutoff automation"), (daw_core::EffectParam::Resonance, "Show resonance automation")],
+                        BuiltinEffectKind::Bitcrusher => &[(daw_core::EffectParam::Wet, "Show wet automation")],
+                        _ => &[],
+                    };
+                    for &(param, label) in lane_actions {
+                        if ui.button(label)
+                            .help("DEVICE AUTOMATION", "Show this parameter's Arrangement lane, starting at its current value.")
                             .clicked()
-                    {
-                        cutoff_lane = Some(effect.uid);
+                        {
+                            native_lane = Some((effect.uid, param));
+                        }
                     }
                     match effect.kind {
                         BuiltinEffectKind::Eq3 => {
@@ -570,8 +575,8 @@ impl Studio {
             // rebuild (studio_live_params.rs).
             self.effect_chain_edited(id, &structure_before);
         }
-        if let Some(uid) = cutoff_lane {
-            self.show_filter_cutoff_lane(ui.ctx(), id, uid);
+        if let Some((uid, param)) = native_lane {
+            self.show_native_effect_lane(ui.ctx(), id, uid, param);
         }
         ui.add_space(3.0);
         ui.label(egui::RichText::new(

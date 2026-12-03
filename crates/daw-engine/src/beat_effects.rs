@@ -398,7 +398,7 @@ pub(crate) struct Filter {
     /// Graph-local overlay; the base target keeps following the UI bank.
     cutoff_automation: Option<Linear>,
     smooth: f32,
-    resonance: Linear,
+    resonance: crate::params::AutomatedLinear,
     drive_db: Linear,
     lfo_sync: LfoSync,
     lfo_hz: f32,
@@ -422,7 +422,7 @@ impl Filter {
             log_target: 0.0,
             cutoff_automation: None,
             smooth: 1.0 - (-1.0 / (CUTOFF_SMOOTH_S * rate)).exp(),
-            resonance: Linear::new(0.0),
+            resonance: crate::params::AutomatedLinear::new(0.0),
             drive_db: Linear::new(0.0),
             lfo_sync: LfoSync::Bar,
             lfo_hz: 1.0,
@@ -447,7 +447,7 @@ impl Filter {
         self.log_target = finite_or(values[P::Cutoff.index()], 20_000.0)
             .clamp(20.0, 20_000.0)
             .log2();
-        self.resonance.set_target(
+        self.resonance.set_manual(
             finite_or(values[P::Resonance.index()], 0.0).clamp(0.0, 1.0),
             glide,
         );
@@ -484,8 +484,13 @@ impl Filter {
         }
     }
 
-    pub fn clear_cutoff_automation(&mut self) {
+    pub fn automate_resonance(&mut self, value: f32, frames: u32) {
+        self.resonance.automate(value, frames);
+    }
+
+    pub fn clear_automation(&mut self) {
         self.cutoff_automation = None;
+        self.resonance.clear(self.glide);
     }
 
     /// LFO value in -1..=1 for this frame. Synced rates read the phase off
@@ -568,7 +573,7 @@ impl Filter {
     pub fn copy_state_from(&mut self, other: &Self) {
         self.stages = other.stages;
         self.log_cutoff = other.log_cutoff;
-        self.resonance = other.resonance;
+        self.resonance.copy_manual_from(&other.resonance);
         self.drive_db = other.drive_db;
         self.lfo_depth = other.lfo_depth;
         self.phase = other.phase;
@@ -1004,7 +1009,7 @@ impl Limiter {
 pub(crate) struct Bitcrusher {
     bits: Linear,
     downsample: f32,
-    wet: Linear,
+    wet: crate::params::AutomatedLinear,
     counter: f32,
     held: StereoFrame,
     glide: u32,
@@ -1015,7 +1020,7 @@ impl Bitcrusher {
         let mut crusher = Self {
             bits: Linear::new(8.0),
             downsample: 1.0,
-            wet: Linear::new(1.0),
+            wet: crate::params::AutomatedLinear::new(1.0),
             counter: f32::MAX,
             held: StereoFrame::ZERO,
             glide: glide_frames(GLIDE_S, rate.max(1) as f32),
@@ -1030,7 +1035,7 @@ impl Bitcrusher {
             glide,
         );
         self.downsample = finite_or(values[P::Downsample.index()], 1.0).clamp(1.0, 50.0);
-        self.wet.set_target(
+        self.wet.set_manual(
             finite_or(values[P::Wet.index()], 1.0).clamp(0.0, 1.0),
             glide,
         );
@@ -1038,6 +1043,14 @@ impl Bitcrusher {
 
     pub fn retarget(&mut self, values: &Values) {
         self.apply(values, self.glide);
+    }
+
+    pub fn automate_wet(&mut self, value: f32, frames: u32) {
+        self.wet.automate(value, frames);
+    }
+
+    pub fn clear_automation(&mut self) {
+        self.wet.clear(self.glide);
     }
 
     #[inline]
@@ -1067,7 +1080,7 @@ impl Bitcrusher {
 
     pub fn copy_state_from(&mut self, other: &Self) {
         self.bits = other.bits;
-        self.wet = other.wet;
+        self.wet.copy_manual_from(&other.wet);
         self.counter = other.counter;
         self.held = other.held;
     }

@@ -760,7 +760,7 @@ mod export_tests {
         let filter = BuiltinEffect::new(BuiltinEffectKind::Filter);
         let uid = filter.uid;
         track.effects.push(filter);
-        studio.show_filter_cutoff_lane(&egui::Context::default(), 91, uid);
+        studio.show_native_effect_lane(&egui::Context::default(), 91, uid, daw_core::EffectParam::Cutoff);
         let lane = &mut studio.project.track_mut(91).unwrap().automation[0];
         lane.set_point(MusicalTime::ZERO, 1.0);
         lane.set_point(MusicalTime::from_ticks(2 * PPQ), 1.0);
@@ -834,7 +834,7 @@ mod export_tests {
         let master_filter = BuiltinEffect::new(BuiltinEffectKind::Filter);
         let master_uid = master_filter.uid;
         studio.project.master.effects.push(master_filter);
-        studio.show_filter_cutoff_lane(&egui::Context::default(), MASTER_CHANNEL_KEY, master_uid);
+        studio.show_native_effect_lane(&egui::Context::default(), MASTER_CHANNEL_KEY, master_uid, daw_core::EffectParam::Cutoff);
         let lane = &mut studio.project.master.automation[0];
         lane.set_point(MusicalTime::ZERO, 0.0);
         lane.set_point(MusicalTime::from_ticks(PPQ), 0.0);
@@ -860,6 +860,81 @@ mod export_tests {
             assert_eq!(&block[..expected.len()], expected, "master cutoff parity");
         }
         assert!(peak(&exported[beat * 5 * 2..beat * 6 * 2]) > 0.05, "master cutoff opens");
+    }
+
+    #[test]
+    fn resonance_and_crusher_mix_match_export_and_restore_manual_values() {
+        use daw_core::EffectParam;
+
+        for (kind, param) in [
+            (BuiltinEffectKind::Filter, EffectParam::Resonance),
+            (BuiltinEffectKind::Bitcrusher, EffectParam::Wet),
+        ] {
+            let (mut studio, _) = automated_studio();
+            let track = studio.project.track_mut(91).unwrap();
+            track.automation.clear();
+            let mut effect = BuiltinEffect::new(kind);
+            effect.beat.cutoff_hz = 220.0;
+            effect.beat.slope_24 = false;
+            effect.beat.bits = 1.0;
+            let uid = effect.uid;
+            track.effects.push(effect);
+            let manual_schedule = studio.compiled_arrangement_schedule();
+            let mut lane = AutomationLane::new(AutomationTarget::DeviceParam {
+                device_uid: uid, param: param as u16,
+            });
+            for (beat, value) in [(0, 0.0), (1, 0.0), (2, 1.0)] {
+                lane.set_point(MusicalTime::from_ticks(beat * PPQ), value);
+            }
+            studio.project.track_mut(91).unwrap().automation.push(lane);
+            let schedule = studio.compiled_arrangement_schedule();
+            assert_eq!(schedule.curves().len(), 1);
+            let file = std::env::temp_dir()
+                .join(format!("rusty-export-native-{kind:?}-{}.wav", std::process::id()));
+            let beat = studio.tick_to_frame(PPQ) as usize;
+            let graph = studio.compiled_graph_with_live(false).unwrap();
+            render_mix_to_wav(graph, &schedule, (beat * 3) as u64, &file, 48_000).unwrap();
+            let exported: Vec<f32> = hound::WavReader::open(&file).unwrap()
+                .into_samples::<f32>().map(Result::unwrap).collect();
+            fs::remove_file(&file).unwrap();
+            let peak = |pcm: &[f32]| pcm[beat / 2..beat]
+                .iter().fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+            let first = peak(&exported[..beat * 2]);
+            let last = peak(&exported[beat * 4..]);
+            assert!((first - last).abs() > 0.03, "{kind:?}: {first} vs {last}");
+
+            for block_frames in [64, 512] {
+                let mut graph = studio.compiled_graph_with_live(true).unwrap();
+                graph.set_sequencer(ArrangementSequencer::new(&schedule));
+                let (mut controller, mut engine) = daw_engine::create_engine(graph);
+                controller.immediate(EngineCommand::SetGain { node: METRONOME_ID, gain: 0.0 }).unwrap();
+                controller.seek_arrangement(0, 1).unwrap();
+                controller.immediate(EngineCommand::Play).unwrap();
+                let mut block = vec![0.0; block_frames * 2];
+                for expected in exported.chunks(block.len()) {
+                    engine.process_interleaved(&mut block[..expected.len()], 2);
+                    assert_eq!(&block[..expected.len()], expected, "{kind:?}, {block_frames} frames");
+                }
+
+                controller.immediate(EngineCommand::SetArrangementLoop {
+                    start: 0, end: (beat * 3) as u64, enabled: true,
+                }).unwrap();
+                studio.effect_params[&(91, uid)].set(param.index(), 0.0);
+                let mut pcm = vec![0.0; beat * 2];
+                let mut read_peak = || {
+                    for chunk in pcm.chunks_mut(block_frames * 2) {
+                        engine.process_interleaved(chunk, 2);
+                    }
+                    peak(&pcm)
+                };
+                controller.seek_arrangement((beat * 2) as u64, 2).unwrap();
+                assert!((read_peak() - last).abs() < 0.02, "{kind:?}: seek with live bank edit");
+                assert!((read_peak() - first).abs() < 0.02, "{kind:?}: loop chase");
+                controller.replace_sequencer(ArrangementSequencer::new(&manual_schedule).with_revision(1)).unwrap();
+                controller.seek_arrangement((beat * 2) as u64, 3).unwrap();
+                assert!((read_peak() - first).abs() < 0.02, "{kind:?}: manual fallback");
+            }
+        }
     }
 
     fn test_insert(name: &str) -> daw_core::ClapLiveInsert {

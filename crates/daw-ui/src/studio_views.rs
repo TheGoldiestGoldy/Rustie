@@ -2150,6 +2150,39 @@ mod track_lane_context_tests {
     }
 
     #[test]
+    fn native_effect_cards_author_resonance_and_wet_lanes() {
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        let track = studio.project.tracks[0].id;
+        studio.selected_track = Some(track);
+        for (kind, param, label, value) in [
+            (BuiltinEffectKind::Filter, daw_core::EffectParam::Resonance, "Show resonance automation", 0.37),
+            (BuiltinEffectKind::Bitcrusher, daw_core::EffectParam::Wet, "Show wet automation", 0.63),
+        ] {
+            let mut effect = BuiltinEffect::new(kind);
+            effect.beat.resonance = value;
+            effect.wet = value;
+            let uid = effect.uid;
+            studio.effect_chain_mut(track).unwrap().clear();
+            studio.effect_chain_mut(track).unwrap().push(effect);
+            let mut frame = |events| ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 480.0))),
+                events, ..Default::default()
+            }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| studio.draw_effect_chain(ui)); });
+            let output = frame(Vec::new());
+            let button = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos + text.galley.size() * 0.5),
+                _ => None,
+            }).expect("device card exposes automation action");
+            for pressed in [true, false] {
+                let _ = frame(vec![egui::Event::PointerMoved(button), pointer_button(button, pressed, egui::Modifiers::NONE)]);
+            }
+            let lane = studio.project.tracks[0].automation.iter().find(|lane| lane.target == AutomationTarget::DeviceParam { device_uid: uid, param: param as u16 }).expect("lane created");
+            assert!((lane.points[0].value - value).abs() < 1e-6);
+        }
+    }
+
+    #[test]
     fn filter_card_authors_and_reveals_track_and_master_cutoff_lanes() {
         let ctx = eg_test_context();
         let mut studio = Studio::with_sample_rate(48_000);
