@@ -1553,7 +1553,7 @@ impl Studio {
                     (track.id, arrangement_track_height(track), track.automation.as_slice())
                 }).chain(std::iter::once((
                     MASTER_CHANNEL_KEY,
-                    if track_count == 0 { TRACK_ROW_H } else { 0.0 },
+                    TRACK_ROW_H + (track_height.max(TRACK_ROW_H) - track_height),
                     self.project.master.automation.as_slice(),
                 )));
                 for ((owner, row_height, lanes), labels) in owners.zip(&lane_labels) {
@@ -1633,16 +1633,20 @@ impl Studio {
                 }
                 // Empty space below the tracks: an instrument or sample dropped
                 // here gets a new track of the right kind.
+                let master_y = canvas.top() + TIMELINE_TOP + track_height.max(TRACK_ROW_H);
+                let empty_top = if master_lane_height > 0.0 {
+                    master_y + TRACK_ROW_H + master_lane_height
+                } else {
+                    next_row_y
+                };
                 let empty_space = Rect::from_min_max(
-                    Pos2::new(canvas.left(), next_row_y), canvas.max);
-                help_at(ui, Rect::from_min_max(Pos2::new(canvas.left() + TRACK_HEADER_W, next_row_y), canvas.max),
+                    Pos2::new(canvas.left(), empty_top), canvas.max);
+                help_at(ui, Rect::from_min_max(Pos2::new(canvas.left() + TRACK_HEADER_W, empty_top), canvas.max),
                     "EMPTY SPACE", "Drop an instrument or sample here for a new track.");
                 if empty_space.height() > 4.0
                     && let Some(item) = library_drop_on(ui, empty_space, None) {
                     library_drop = Some((None, item));
                 }
-                let master_y = canvas.top() + TIMELINE_TOP
-                    + track_height.max(TRACK_ROW_H);
                 let master = Rect::from_min_size(Pos2::new(canvas.left(), master_y),
                     Vec2::new(TRACK_HEADER_W, TRACK_ROW_H));
                 painter.rect_filled(master, 0.0, EG_CARBON);
