@@ -10,7 +10,7 @@ UI changes are in `crates/daw-ui/src/{studio_devices,studio_automation,studio_pl
 
 ## Verification
 
-The headless egui test presses the actual FILTER card button for a track and for the master, checks duplicate prevention, automatic scroll, normalized initial value, point creation, lane toggle, unchanged manual cutoff and save/reopen. The PCM regression exercises authored track and master lanes. Physical listening and manual GUI acceptance are pending.
+The headless egui test presses the actual FILTER card button for a track and for the master, checks duplicate prevention, automatic scroll, normalized initial value, point creation, lane toggle, unchanged manual cutoff and save/reopen. The PCM regression exercises authored track and master lanes. A synthetic project also opened in the release build on Xvfb. The first capture revealed that the MASTER header covered the lane controls; a follow-up moved the lanes beneath the header. Physical listening and owner GUI acceptance are pending.
 
 ## Git and handoff
 

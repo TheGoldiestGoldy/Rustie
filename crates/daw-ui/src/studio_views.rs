@@ -903,11 +903,10 @@ impl Studio {
         let lane_labels: Vec<Vec<_>> = self.project.tracks.iter()
             .map(|track| (track.id, track.automation.as_slice()))
             .chain(std::iter::once((MASTER_CHANNEL_KEY, self.project.master.automation.as_slice())))
-            .map(|(owner, lanes)| lanes.iter().map(|lane| {
-                let label = self.automation_lane_label(owner, lane.target);
-                let label = if owner == MASTER_CHANNEL_KEY { format!("MSTR · {label}") } else { label };
-                (label, self.device_automation_info(owner, lane.target))
-            }).collect())
+            .map(|(owner, lanes)| lanes.iter().map(|lane| (
+                self.automation_lane_label(owner, lane.target),
+                self.device_automation_info(owner, lane.target),
+            )).collect())
             .collect();
         let reveal_lane = ui.ctx().data_mut(|data| {
             let key = egui::Id::new(REVEAL_AUTOMATION_LANE);
