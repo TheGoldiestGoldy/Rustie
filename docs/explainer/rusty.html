@@ -294,7 +294,7 @@ a{color:var(--emberhi);text-decoration:none}a:hover{text-decoration:underline}
 <tr><td><b>Rendering</b></td><td>128-frame blocks render level by level on worker threads. Gain and pan ramps render inside blocks, so automation stays multi-core and bit-identical.</td><td><code>parallel.rs</code></td></tr>
 <tr><td><b>Session</b></td><td>One lane node per Session track, 1,024 scenes and 8,192 slots, up from the old 48-clip ceiling.</td><td><code>session.rs</code></td></tr>
 <tr><td><b>Devices</b></td><td>DELAY, FILTER, SATURATOR, LIMITER and BITCRUSH; drum step sequencer; per-pad swing.</td><td><code>beat_effects.rs</code></td></tr>
-<tr><td><b>Plug-ins</b></td><td>Several inserts per track with stable runtime uids, parameter cards and Arrangement automation. Export renders through enabled CLAP/VST3 inserts.</td><td><code>live_plugin.rs</code></td></tr>
+<tr><td><b>Plug-ins</b></td><td>Several inserts per audio/group track, one instrument on MIDI, with stable runtime uids, parameter cards and Arrangement automation. Export renders through enabled CLAP/VST3 inserts.</td><td><code>live_plugin.rs</code></td></tr>
 <tr><td><b>Mixing</b></td><td>Up to eight return tracks, pre/post sends, a master channel and built-in master effects, with sample-parity export.</td><td><code>graph.rs</code></td></tr>
 <tr><td><b>Durability</b></td><td>Schema v4, four migration steps, background save and rotating autosaves.</td><td><code>migrate.rs</code></td></tr>
 <tr><td><b>Interface</b></td><td>Settings window, stereo master meter and scope, GRID/SNAP, split time signature, TAP, CHANNEL tab, Plug-ins menu, Library left/right and non-destructive clip trim. The top-bar swing knob is gone.</td><td><code>studio_*.rs</code></td></tr>
