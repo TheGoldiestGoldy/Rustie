@@ -128,7 +128,8 @@ impl Studio {
         &self,
         ui: &mut egui::Ui,
         query: &str,
-        add: &mut Option<(BuiltinKind, usize)>,
+        selected: Option<&str>,
+        select: &mut Option<String>,
     ) {
         let query = query.to_lowercase();
         let idle = self.recorder.is_none() && self.midi_take.is_none();
@@ -150,23 +151,24 @@ impl Studio {
             if presets.is_empty() {
                 continue;
             }
+            let device_id = format!("native-device:{}", kind.bank());
             let row = eg_list_row(
                 ui,
                 EgGlyph::Square,
                 &format!("{}  {}", device.name, kind.role().to_lowercase()),
-                "+ ADD",
-                false,
+                "DRAG",
+                selected == Some(device_id.as_str()),
                 idle,
             )
             .on_hover_text(format!(
-                "{} · {} presets · Click to load on the selected MIDI track, or drag onto a track",
+                "{} · {} presets · Select it, then drag it onto a MIDI track or empty space to load it",
                 device.summary,
                 kind.presets().len()
             ))
             .on_disabled_hover_text("Finish the active take to change instruments.");
             row.dnd_set_drag_payload(LibraryItem::Device(kind, 0));
             if row.clicked() {
-                *add = Some((kind, 0));
+                *select = Some(device_id);
             }
             // Searching opens the preset list so matching patches show.
             let open = (!query.is_empty()).then_some(true);
@@ -180,17 +182,20 @@ impl Studio {
             .open(open)
             .show(ui, |ui| {
                 for (index, name) in presets {
+                    let preset_id = format!("native-preset:{}:{index}", kind.bank());
                     let button = ui
                         .add_enabled(
                             idle,
                             egui::Button::new(egui::RichText::new(name).size(11.0))
+                                .selected(selected == Some(preset_id.as_str()))
                                 .frame(false)
                                 .sense(Sense::click_and_drag()),
                         )
-                        .on_hover_text(format!("Load {} {name}", device.name));
+                        .on_hover_text(format!(
+                            "Select it, then drag it onto a MIDI track to load {} {name}", device.name));
                     button.dnd_set_drag_payload(LibraryItem::Device(kind, index));
                     if button.clicked() {
-                        *add = Some((kind, index));
+                        *select = Some(preset_id);
                     }
                 }
             });

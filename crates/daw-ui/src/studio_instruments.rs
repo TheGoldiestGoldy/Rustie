@@ -634,7 +634,8 @@ impl Studio {
         &self,
         ui: &mut egui::Ui,
         query: &str,
-        add: &mut Option<InstrumentPreset>,
+        selected: Option<&str>,
+        select: &mut Option<String>,
         rescan: &mut bool,
     ) {
         if self.soundfont_banks.is_empty() {
@@ -670,16 +671,18 @@ impl Studio {
                         } else {
                             preset.name.to_string()
                         };
+                        let preset_id = format!("soundfont:{}:{}", category.label(), preset.name);
                         let button = ui
                             .add(egui::Button::new(egui::RichText::new(label).size(11.5))
+                                .selected(selected == Some(preset_id.as_str()))
                                 .sense(Sense::click_and_drag()))
                             .help(preset.name, format!(
-                                "Assign {} (GM program {}) to a MIDI track. Drag onto a MIDI track, or onto empty space for a new one.",
+                                "Select {} (GM program {}), then drag it onto a MIDI track or empty space to assign it.",
                                 preset.name, preset.program
                             ));
                         button.dnd_set_drag_payload(LibraryItem::Instrument(preset));
                         if button.clicked() {
-                            *add = Some(preset);
+                            *select = Some(preset_id);
                         }
                     }
                 });
