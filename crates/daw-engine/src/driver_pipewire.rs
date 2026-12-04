@@ -173,13 +173,13 @@ mod native {
                 })
                 .unwrap_or(false);
             let usable = rate_ok
-                && size <= MAX_DUPLEX_FRAMES
+                && (1..=MAX_DUPLEX_FRAMES).contains(&size)
                 && buffers.iter().all(|p| !p.is_null())
                 && output_ranges_disjoint;
             if usable {
                 for (channel, &source) in buffers[..2].iter().enumerate() {
-                    // SAFETY: a non-null DSP buffer contains the requested samples.
-                    // Scratch storage is disjoint from all server-owned buffers.
+                    // SAFETY: the caller validated the readable span. Scratch
+                    // storage is disjoint from all server-owned buffers.
                     unsafe {
                         ptr::copy_nonoverlapping(source, self.input[channel].as_mut_ptr(), size)
                     };
@@ -195,9 +195,8 @@ mod native {
             }
             for (channel, &dest) in buffers[2..].iter().enumerate() {
                 if !dest.is_null() {
-                    // SAFETY: PipeWire supplied space for `frames` samples. Copying
-                    // sequentially from separate scratch avoids Rust references to
-                    // server buffers which might overlap either inputs or outputs.
+                    // SAFETY: the caller validated the writable span. Copying
+                    // sequentially from scratch also handles aliases between ports.
                     unsafe {
                         if usable {
                             ptr::copy_nonoverlapping(self.output[channel].as_ptr(), dest, size);
@@ -208,6 +207,124 @@ mod native {
                 }
             }
         }
+    }
+
+    /// Holds a dequeued buffer until its mapped audio and metadata are finished.
+    struct PortBuffer {
+        port: *mut c_void,
+        buffer: ptr::NonNull<sys::pw_buffer>,
+    }
+
+    impl PortBuffer {
+        /// The port must belong to this filter and be used on its process thread.
+        unsafe fn dequeue(port: *mut c_void) -> Option<Self> {
+            // SAFETY: the caller supplies a live port on this filter's RT thread.
+            let buffer = ptr::NonNull::new(unsafe { sys::pw_filter_dequeue_buffer(port) })?;
+            Some(Self { port, buffer })
+        }
+
+        fn plane(&self) -> Option<spa::sys::spa_data> {
+            // SAFETY: PipeWire owns both descriptors and keeps them alive while
+            // the enclosing buffer is dequeued. Copy metadata without borrowing
+            // the sample memory, which may be shared between ports.
+            unsafe {
+                let buffer = self.buffer.as_ref().buffer.as_ref()?;
+                if buffer.n_datas != 1 {
+                    return None;
+                }
+                buffer.datas.as_ref().copied()
+            }
+        }
+
+        fn input(&self, bytes: u32) -> *mut f32 {
+            let Some(plane) = self.plane() else {
+                return ptr::null_mut();
+            };
+            // SAFETY: the chunk metadata belongs to the dequeued plane and
+            // remains valid until the buffer is returned to PipeWire.
+            let Some(chunk) = (unsafe { plane.chunk.as_ref() }) else {
+                return ptr::null_mut();
+            };
+            if plane.maxsize == 0
+                || chunk.size < bytes
+                || chunk.stride != size_of::<f32>() as i32
+                || chunk.flags
+                    & (spa::sys::SPA_CHUNK_FLAG_CORRUPTED | spa::sys::SPA_CHUNK_FLAG_EMPTY) as i32
+                    != 0
+            {
+                return ptr::null_mut();
+            }
+            Self::samples(plane, chunk.offset % plane.maxsize, bytes)
+        }
+
+        fn output(&self, bytes: u32) -> *mut f32 {
+            let Some(plane) = self.plane() else {
+                return ptr::null_mut();
+            };
+            // SAFETY: output metadata is writable while its buffer is dequeued.
+            let Some(chunk) = (unsafe { plane.chunk.as_mut() }) else {
+                return ptr::null_mut();
+            };
+            let samples = Self::samples(plane, 0, bytes);
+            *chunk = spa::sys::spa_chunk {
+                offset: 0,
+                size: if samples.is_null() { 0 } else { bytes },
+                stride: size_of::<f32>() as i32,
+                flags: if samples.is_null() {
+                    spa::sys::SPA_CHUNK_FLAG_EMPTY as i32
+                } else {
+                    0
+                },
+            };
+            samples
+        }
+
+        fn samples(plane: spa::sys::spa_data, offset: u32, bytes: u32) -> *mut f32 {
+            if plane.data.is_null() || bytes == 0 || bytes > plane.maxsize.saturating_sub(offset) {
+                return ptr::null_mut();
+            }
+            let samples = plane
+                .data
+                .cast::<u8>()
+                .wrapping_add(offset as usize)
+                .cast::<f32>();
+            if samples.is_aligned() {
+                samples
+            } else {
+                ptr::null_mut()
+            }
+        }
+    }
+
+    impl Drop for PortBuffer {
+        fn drop(&mut self) {
+            // SAFETY: dequeue supplied this buffer for this port. Neither the
+            // buffer nor its audio memory is accessed after it is queued back.
+            unsafe { sys::pw_filter_queue_buffer(self.port, self.buffer.as_ptr()) };
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn mapped_plane_accepts_only_aligned_samples_inside_its_capacity() {
+        let mut samples = [0.0_f32; 4];
+        let plane = spa::sys::spa_data {
+            type_: 0,
+            flags: 0,
+            fd: -1,
+            mapoffset: 0,
+            maxsize: size_of_val(&samples) as u32,
+            data: samples.as_mut_ptr().cast(),
+            chunk: ptr::null_mut(),
+        };
+        assert_eq!(
+            PortBuffer::samples(plane, 4, 12),
+            samples.as_mut_ptr().wrapping_add(1)
+        );
+        assert!(PortBuffer::samples(plane, 4, 16).is_null());
+        assert!(PortBuffer::samples(plane, 1, 4).is_null());
+        assert!(PortBuffer::samples(plane, 16, 4).is_null());
+        assert!(PortBuffer::samples(plane, 0, 0).is_null());
     }
 
     unsafe extern "C" fn process(data: *mut c_void, position: *mut spa::sys::spa_io_position) {
@@ -227,28 +344,40 @@ mod native {
             .timing
             .on_callback(&mut rt.processor.first_callback, now);
         state.quantum.store(clock.duration, Ordering::Relaxed);
-        let Ok(frames) = u32::try_from(clock.duration) else {
-            return;
-        };
-        if frames == 0 {
-            return;
-        }
-        let mut buffers = [ptr::null_mut::<f32>(); 4];
-        for (port, buffer) in state.ports.iter().zip(&mut buffers) {
-            // SAFETY: all ports belong to the live filter, and PipeWire permits
-            // this RT-safe call while its process event is running.
-            *buffer = unsafe { sys::pw_filter_get_dsp_buffer(*port, frames).cast() };
-        }
-        let size = frames as usize;
+        let buffers = state.ports.map(|port| {
+            // SAFETY: all ports belong to the live filter on its RT thread.
+            unsafe { PortBuffer::dequeue(port) }
+        });
+        let size = usize::try_from(clock.duration)
+            .ok()
+            .filter(|size| *size <= MAX_DUPLEX_FRAMES)
+            .unwrap_or(0);
+        let bytes = (size * size_of::<f32>()) as u32;
+        let [left_in, right_in, left_out, right_out] = buffers.each_ref();
+        let samples = [
+            left_in
+                .as_ref()
+                .map_or(ptr::null_mut(), |buf| buf.input(bytes)),
+            right_in
+                .as_ref()
+                .map_or(ptr::null_mut(), |buf| buf.input(bytes)),
+            left_out
+                .as_ref()
+                .map_or(ptr::null_mut(), |buf| buf.output(bytes)),
+            right_out
+                .as_ref()
+                .map_or(ptr::null_mut(), |buf| buf.output(bytes)),
+        ];
         let rate_ok = u64::from(clock.rate.num) * u64::from(state.rate)
             == u64::from(clock.rate.denom)
             && clock.rate.num != 0;
         if !rate_ok {
             state.bad_rate.store(1, Ordering::Relaxed);
         }
-        // SAFETY: PipeWire supplied each non-null buffer for this cycle. The
-        // RT state is exclusively owned by this callback.
-        unsafe { rt.process_buffers(buffers, size, rate_ok, now) };
+        // SAFETY: each non-null pointer has the checked capacity and alignment,
+        // and its buffer stays dequeued until after the copy. The RT state is
+        // exclusively owned by this callback.
+        unsafe { rt.process_buffers(samples, size, rate_ok, now) };
     }
 
     static EVENTS: sys::pw_filter_events = sys::pw_filter_events {
