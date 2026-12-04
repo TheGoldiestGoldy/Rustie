@@ -29,3 +29,43 @@ Implement the cache, sharing and accounting, blocking reader, head and offset wi
 ## 7. Instructions for the next agent / resume handoff
 
 Resume in the existing worktree under coordinator ownership. Follow the bounded 24B brief and preserve 25A's driver and realtime-allocation test ownership. The original 24B attempt and its failure evidence remain in the coordinator history.
+
+## Resume handoff — 4 December 2026, bounded repair continuation
+
+**State: blocked, partial implementation.** Worktree `/home/johnny/Projects/Rustie-wt/cube-24B`, branch `cube/24B`, starting and current HEAD `bd8cc0b8b4c79adc186321cede4ccb2eccb873ee`, original base `684762ff0695ea05d9962f42b18935b8c2a5616a`. Subscription usage and reset readings are unknown. No independent review, push, merge, or installation was performed. The external brief and coordinator state are outside this task's writable paths; the coordinator must copy this handoff there.
+
+### 1. What I implemented
+
+In `crates/daw-engine/src/audio_file.rs`, the chunked decoder now tracks stream lengths with checked `u64` counts and does not apply the resident PCM allocation cap; the existing resident decoder and its cap remain unchanged. A length-arithmetic test and an explicitly run, opt-in long-file test were added. This is only a decoder step: no cache loader or application playback integration exists yet.
+
+### 2. Current state / screenshots
+
+No user-facing UI change; no screenshots. Existing application playback continues using the resident decoder. The long-file test generated a sparse mono 96 kHz WAV with 172,800,001 frames (30 minutes plus one frame), counted each delivered chunk, then removed the test file. It does not measure retained cache PCM or converted long-source parity.
+
+### 3. Verification
+
+Logs and exit codes are in `target/cube-24b-validation/`; previous SIGKILL and interrupted retry logs remain intact. The focused `env CARGO_TARGET_DIR=/home/johnny/Projects/Rustie-wt/cube-24B/target CARGO_BUILD_JOBS=2 /home/johnny/.cargo/bin/cargo +1.97.0 test -p daw-engine --locked media --lib` passed 6, ignored the new resource-intensive test, and failed 0. Explicit `env CARGO_TARGET_DIR=/home/johnny/Projects/Rustie-wt/cube-24B/target CARGO_BUILD_JOBS=1 /home/johnny/.cargo/bin/cargo +1.97.0 test -p daw-engine --locked --lib media_chunked_decodes_past_resident_limit_at_96khz -- --ignored` passed 1, failed 0 in 22.04 seconds. Format check and both working-tree and base-to-HEAD whitespace checks passed. The required cache integration command exited 101: `no test target named media_cache`; this feature and its test have not yet been implemented. These results do not prove audio output, playback, latency, or cache correctness.
+
+### 4. Known issues and honest limitations
+
+The complete cache stage remains unfinished. Git metadata is read-only: `git add -- crates/daw-engine/src/audio_file.rs` exited 128 with `Unable to create '/home/johnny/Projects/Rustie/.git/worktrees/cube-24B/index.lock': Read-only file system`. This run cannot create the required clean commit. The long-file test covers same-rate silence only, not a resampled long file or peak RAM. The original decoder parity test covers the small mono/stereo and rate-conversion cases documented above. An independent exact-commit review remains required.
+
+### 5. What remains and recommended next priorities
+
+Implement the bounded disk cache and source-identity recheck, atomic publication/reuse and corruption/concurrency handling; resident/streamed shared handles and captured kill-switch; deduplicated heads and offset windows and exact retained-buffer accounting; checked non-RT positional reader; persistent validated 256-frame and 4x mip peak pyramids. Add all cache integration, parity, corruption, concurrency, boundary, 20-minute retained-memory and workspace checks required by `tasks/24B-cache.md`. Review long-source resampler parity and bounded decoder allocations. Only then obtain an exact-commit independent review; later work owns the actual realtime reader and graph integration.
+
+### 6. Git and files
+
+Uncommitted owned paths are `crates/daw-engine/src/audio_file.rs` and this report. Retained logs and the source hash manifest are under ignored `target/cube-24b-validation/`. No changes were committed or pushed by this continuation. `driver.rs` and `rt_no_alloc.rs` remain untouched. HEAD and base-to-HEAD diff checks do not include these uncommitted changes.
+
+### 7. Instructions for the next agent
+
+Preserve the current partial diff and original failure logs, then complete the cache brief in this worktree; do not treat this partial checkpoint as complete or independently reviewed. Run the required gates on the final candidate, regenerate the hash manifest, and have the authorized supervisor perform Git bookkeeping when its metadata mount permits it. Preserve 25A ownership and the separate listening/hardware gates.
+
+Additional checks on this partial candidate (all exit 0; logs and `.exit` files in `target/cube-24b-validation/`):
+
+- `env CARGO_TARGET_DIR=/home/johnny/Projects/Rustie-wt/cube-24B/target CARGO_BUILD_JOBS=2 /home/johnny/.cargo/bin/cargo +1.97.0 clippy --workspace --all-targets --locked -- -D warnings`.
+- `env CARGO_TARGET_DIR=/home/johnny/Projects/Rustie-wt/cube-24B/target CARGO_BUILD_JOBS=2 LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe __GLX_VENDOR_LIBRARY_NAME=mesa __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json /usr/bin/xvfb-run -a /home/johnny/.cargo/bin/cargo +1.97.0 test --workspace --locked`: 715 passed, 0 failed, 18 ignored across 24 test-result summaries (including the new opt-in long test).
+- `env CARGO_TARGET_DIR=/home/johnny/Projects/Rustie-wt/cube-24B/target CARGO_BUILD_JOBS=2 /home/johnny/.cargo/bin/cargo +1.97.0 test -p daw-engine --release --locked --test rt_no_alloc`: 37 passed, 0 failed, 0 ignored.
+
+These checks apply to the partial source, not a finished cache implementation. `resume-source-sha256.txt` records the changed source SHA-256 `7c945d13098438b013508bc34548908081f7d764483bf9ced7da2494a562b4ed` and Cargo.lock SHA-256 `fed2453581ad1addbdff46bd8ce8b94677fb62e716ee657b77dc86f9b7517e15`.

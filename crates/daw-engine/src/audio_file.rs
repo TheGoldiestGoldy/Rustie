@@ -200,8 +200,8 @@ pub fn decode_to_chunks(
     let mut wave_in = vec![vec![0.0_f32; chunk_in]; 2];
     let mut wave_out = vec![vec![0.0_f32; chunk_out]; 2];
     let mut pending = 0usize;
-    let mut input_frames = 0usize;
-    let mut emitted = 0usize;
+    let mut input_frames = 0u64;
+    let mut emitted = 0u64;
     let mut discard = resampler.as_ref().map_or(0, |r| r.output_delay());
     let mut output = Vec::with_capacity(chunk_out.max(4096));
 
@@ -211,9 +211,9 @@ pub fn decode_to_chunks(
     let process = |resampler: &mut rubato::FftFixedInOut<f32>,
                    wave_in: &mut Vec<Vec<f32>>,
                    wave_out: &mut Vec<Vec<f32>>,
-                   limit: usize,
+                   limit: u64,
                    discard: &mut usize,
-                   emitted: &mut usize,
+                   emitted: &mut u64,
                    output: &mut Vec<StereoFrame>,
                    consume: &mut dyn FnMut(&[StereoFrame]) -> Result<(), AudioLoadError>|
      -> Result<(), AudioLoadError> {
@@ -266,11 +266,8 @@ pub fn decode_to_chunks(
         samples.copy_interleaved_ref(decoded);
         let count = samples.samples().len() / channels;
         input_frames = input_frames
-            .checked_add(count)
+            .checked_add(u64::try_from(count).map_err(|_| AudioLoadError::TooLong)?)
             .ok_or(AudioLoadError::TooLong)?;
-        if input_frames > MAX_FRAMES {
-            return Err(AudioLoadError::TooLong);
-        }
         if let Some(resampler) = resampler.as_mut() {
             for channel in samples.samples().chunks_exact(channels) {
                 wave_in[0][pending] = channel[0];
@@ -281,7 +278,7 @@ pub fn decode_to_chunks(
                         resampler,
                         &mut wave_in,
                         &mut wave_out,
-                        usize::MAX,
+                        u64::MAX,
                         &mut discard,
                         &mut emitted,
                         &mut output,
@@ -305,12 +302,7 @@ pub fn decode_to_chunks(
     if input_frames == 0 {
         return Err(AudioLoadError::Empty);
     }
-    let output_frames =
-        (input_frames as u128 * u128::from(project_sample_rate)).div_ceil(u128::from(input_rate));
-    let output_frames = usize::try_from(output_frames).map_err(|_| AudioLoadError::TooLong)?;
-    if output_frames > MAX_FRAMES {
-        return Err(AudioLoadError::TooLong);
-    }
+    let output_frames = chunked_output_frames(input_frames, input_rate, project_sample_rate)?;
     if let Some(resampler) = resampler.as_mut() {
         while emitted < output_frames {
             for channel in &mut wave_in {
@@ -329,7 +321,18 @@ pub fn decode_to_chunks(
             pending = 0;
         }
     }
-    Ok(output_frames as u64)
+    Ok(output_frames)
+}
+
+// Chunked decoding has no resident-allocation frame cap. Bound the total only
+// by the representable stream length, without changing the resident decoder.
+fn chunked_output_frames(
+    input: u64,
+    input_rate: u32,
+    output_rate: u32,
+) -> Result<u64, AudioLoadError> {
+    let frames = (u128::from(input) * u128::from(output_rate)).div_ceil(u128::from(input_rate));
+    u64::try_from(frames).map_err(|_| AudioLoadError::TooLong)
 }
 
 /// Band-limited (FFT, rubato) sample-rate conversion for imported files.
@@ -421,6 +424,63 @@ fn resample_linear(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_chunked_lengths_are_not_limited_by_resident_cap() {
+        let long_96k = 96_000_u64 * 60 * 60;
+        assert!(long_96k > MAX_FRAMES as u64);
+        assert_eq!(
+            chunked_output_frames(long_96k, 96_000, 96_000).unwrap(),
+            long_96k
+        );
+        assert_eq!(
+            chunked_output_frames(long_96k, 96_000, 48_000).unwrap(),
+            48_000 * 60 * 60
+        );
+        assert_eq!(chunked_output_frames(1, 48_000, 44_100).unwrap(), 1);
+        assert!(matches!(
+            chunked_output_frames(u64::MAX, 1, u32::MAX),
+            Err(AudioLoadError::TooLong)
+        ));
+    }
+
+    // This scans 345.6 MB of sparse PCM; run explicitly for long-file changes.
+    #[test]
+    #[ignore = "long-file integration check"]
+    fn media_chunked_decodes_past_resident_limit_at_96khz() {
+        use std::io::Write;
+
+        let path = std::env::temp_dir().join(format!(
+            "rusty-long-chunk-{}-{:?}.wav",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let frames = MAX_FRAMES as u32 + 1;
+        let data_bytes = frames * 2;
+        let mut file = File::create(&path).unwrap();
+        file.write_all(b"RIFF").unwrap();
+        file.write_all(&(36 + data_bytes).to_le_bytes()).unwrap();
+        file.write_all(b"WAVEfmt ").unwrap();
+        file.write_all(&16_u32.to_le_bytes()).unwrap();
+        file.write_all(&1_u16.to_le_bytes()).unwrap();
+        file.write_all(&1_u16.to_le_bytes()).unwrap();
+        file.write_all(&96_000_u32.to_le_bytes()).unwrap();
+        file.write_all(&192_000_u32.to_le_bytes()).unwrap();
+        file.write_all(&2_u16.to_le_bytes()).unwrap();
+        file.write_all(&16_u16.to_le_bytes()).unwrap();
+        file.write_all(b"data").unwrap();
+        file.write_all(&data_bytes.to_le_bytes()).unwrap();
+        file.set_len(u64::from(data_bytes) + 44).unwrap();
+        drop(file);
+        let mut seen = 0_u64;
+        let result = decode_to_chunks(&path, 96_000, |chunk| {
+            seen += chunk.len() as u64;
+            Ok(())
+        });
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(result.unwrap(), u64::from(frames));
+        assert_eq!(seen, u64::from(frames));
+    }
 
     #[test]
     fn media_chunked_decode_matches_resident_pcm() {
