@@ -1,5 +1,17 @@
 # Changelog
 
+## 4 December 2026: Read-ahead transport (launch 24C)
+
+- Added the per-voice read-ahead transport in `media`: one normal-priority
+  reader thread services lock-free per-voice rings filled two seconds ahead in
+  the playback direction, forward and reverse, through the checksummed cache
+  reader. Seeks publish position, direction and generation together. Voices
+  use shared RAM windows for prepared starts and separate ring cursors.
+  Interpolated reads and loop seams use the same Hermite calculation as clip
+  playback. Starvation counts one episode per gap, and recovery fades carry
+  across render blocks. Arrangement, Session and export wiring follow in
+  later stages.
+
 ## 4 December 2026: Plug-in workers survive edits (launch 04, PR A)
 
 - **Plug-ins keep running through structural edits.** While the Arrangement
