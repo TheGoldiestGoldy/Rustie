@@ -5,13 +5,12 @@
 - Added the per-voice read-ahead transport in `media`: one normal-priority
   reader thread services lock-free per-voice rings filled two seconds ahead in
   the playback direction, forward and reverse, through the checksummed cache
-  reader. Seeks publish a generation so in-flight reads are rejected by tag.
-  Starvation counts one episode per gap and recovers through a fade whose
-  adjacent-sample step stays within -40 dBFS; intentional silence at true
-  source boundaries never counts. Interpolated reads match
-  `graph.rs::read_clip_frame`, and loop seams sample a prepared two-second
-  window without disturbing a live voice cursor. No production playback path
-  uses the transport yet; wiring is the next stage.
+  reader. Seeks publish position, direction and generation together. Voices
+  use shared RAM windows for prepared starts and separate ring cursors.
+  Interpolated reads and loop seams use the same Hermite calculation as clip
+  playback. Starvation counts one episode per gap, and recovery fades carry
+  across render blocks. Arrangement, Session and export wiring follow in
+  later stages.
 
 ## 4 December 2026: Plug-in workers survive edits (launch 04, PR A)
 

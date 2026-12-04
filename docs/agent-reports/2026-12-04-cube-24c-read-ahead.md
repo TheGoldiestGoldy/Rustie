@@ -112,3 +112,38 @@ paths are owned by the 24C queue entry. Independent review via `review24C` is
 queued in the coordinator with `tasks/24C-read-ahead-review.md`; the
 implementation lane belongs to the owner-assigned OpenCode session, so the
 reviewer must be a different session. No merge or installation yet.
+
+
+## Exact-review repair, 4 December 2026
+
+The earlier sections record the original checkpoint. The independent review of
+`e9efaad0851a9bd386ab51d4c88d3d636a2d04cd` rejected that candidate on seek
+publication, scheduling fairness, interpolation, declicking, block cleanup
+and prepared PCM coverage. The repair reuses the enrolled worktree and PR #68.
+
+- Position and direction are published between sequence markers. The disk
+  reader ignores partial requests and rechecks the seek generation after I/O.
+- The scheduler skips EOF and full rings, prioritizes the lowest coverage in
+  either direction and re-enables a failed reader on a new generation.
+- The callback uses one cleanup budget per block, blends from its last emitted
+  frame across starvation and seek, and uses the same prepared windows and
+  Hermite calculation for forward and reverse interpolation. The graph caller
+  must render the fade sample carried by `FrameStatus::Unavailable`.
+- Tests compare every expected sample at four rates in both directions. They
+  cover mixed prepared-window/ring brackets, a full pass across both stores,
+  late writes after consecutive direction changes, unavailable PCM during
+  corruption and callback allocation guards.
+
+The rejected-source regression run recorded an approximately 0.99997 FS
+cross-block step and failures in reverse interpolation and the aggregate
+cleanup test. Focused repaired runs measured a maximum 0.00999993 FS
+adjacent-sample change on constant signed PCM, including entry and exit across
+blocks. The scripted seek resumed valid PCM at output frame 512 after the
+seek. That delay came from the fixture's forced refill schedule. These
+measurements are for the isolated transport.
+
+Source-bound command, exit and result files for this candidate are stored
+under `target/cube-24c-validation/review-repair/` on the workstation. Review
+and integration are separate coordinator gates. Arrangement, Session, offline
+export, recording, Settings, waveform drawing, the paced 32-track test and
+hardware/listening acceptance remain open.

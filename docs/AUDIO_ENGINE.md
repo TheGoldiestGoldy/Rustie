@@ -46,23 +46,23 @@ UI / control thread
   Arrangement, Session, waveform drawing, recording and export still use the
   existing application paths until the later integration stages.
 
-- Launch 24C adds the per-voice read-ahead transport. `MediaTransport` owns one
-  normal-priority reader thread and each voice's SPSC ring (two seconds of
-  source frames, allocated on the control thread). Segments carry a
-  generation tag and first-frame index; a voice publishes its retention
-  boundary and seek generation, so data from an in-flight read that finished
-  after a seek is discarded instead of played. Forward voices buffer ascending
-  frames, reverse voices descending ones, so the frames a voice finishes with
-  always sit at the reclaimable front. The reader services the emptiest voice
-  first through the checksummed blocking reader and backs a voice off until it
-  seeks again when its cache fails validation. Starvation counts one episode
-  per gap, recovers through a fade whose adjacent-sample step stays within
-  -40 dBFS (64 frames minimum, longer only when full-scale recovery requires
-  it), and intentional silence at true source boundaries never counts. The
-  audio-thread consumer is lock-free and allocation-free; cleanup per render
-  block is bounded. Loop seams sample a prepared two-second window (look-back
-  plus post-wrap) without disturbing a live cursor. Playback wiring, Settings
-  budget, recording/export and the paced 32-track run are later stages.
+- Launch 24C adds one normal-priority disk reader and one SPSC ring per
+  playback voice. Each ring covers two seconds of source frames plus segment
+  overhead. The callback publishes position, direction and seek generation
+  coherently, and drops PCM from older generations within a shared per-block
+  cleanup budget. The reader prioritizes the least-covered eligible voice,
+  skips full rings and EOF, and retries a failed voice on a new seek.
+  Shared heads and prepared offset windows feed both integer and interpolated
+  playback. The same Hermite bracket can span a RAM window and ring segments
+  in either direction. A separate seam reader samples the look-back and
+  post-wrap PCM without moving the live cursor.
+- The transport counts one underrun per starvation episode. It carries a
+  declick envelope across blocks, with a minimum 64-frame transition. Tests
+  measured the recovery contribution at or below -40 dBFS for normalized
+  constant PCM. Source transients keep their own sample differences.
+  Graph retirement will reclaim rings and windows on the control thread.
+  Playback wiring, Settings, recording, export and paced 32-track verification
+  are later stages.
 - Lock-free `rtrb` single producer/single consumer command queue capacity **1,024**.
 - Fixed pending staging capacity **1,024** commands (UI actions, live MIDI and Session events; Arrangement events use the sequencer instead), **64** simultaneous linear gain ramps. Overflow of either queue shows as DROPPED in the status bar.
 - Node routing graph with up to **64** nodes and declared latency delay buffers; calculated PDC does **not** prove correct external plugin latency handling.

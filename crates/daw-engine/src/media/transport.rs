@@ -5,17 +5,17 @@
 //! normal-priority reader thread:
 //!
 //! - [`MediaTransport`] (control thread) owns the reader thread and a registry
-//!   of voices. It allocates every voice's SPSC ring and interpolation history
-//!   off the audio path and joins the thread on shutdown.
+//!   of voices. It allocates each SPSC ring, attaches shared PCM windows,
+//!   and joins the thread off the audio path.
 //! - The reader thread owns all file handles and reusable I/O buffers. It
 //!   services the emptiest voice first, reads through the checksummed
 //!   [`BlockingReader`] in roughly 64 KiB segments, and keeps each ring filled
 //!   two seconds of source frames ahead of the voice's published position in
 //!   its playback direction. It never blocks, locks, allocates or joins on
 //!   behalf of the audio thread.
-//! - [`VoiceReader`] is the audio-thread consumer. Every method is
-//!   non-blocking, lock-free and allocation-free; buffers are allocated at
-//!   construction. The ring carries tagged segments (generation, first frame,
+//! - [`VoiceReader`] consumes on the audio thread. Its render and seek
+//!   paths use only preallocated storage and atomics. The ring carries
+//!   tagged segments (generation, first frame,
 //!   count), so data from an in-flight read that finished after a seek is
 //!   rejected instead of played.
 //!
@@ -27,23 +27,24 @@
 //!
 //! Intentional silence (positions outside the source) never counts as an
 //! underrun. A starvation episode is counted once per transition into a gap;
-//! recovery fades into the first valid frame of the current generation with an
-//! adjacent-sample step within -40 dBFS.
+//! the declick envelope bridges block boundaries. Its contribution to the
+//! adjacent-sample step is bounded at -40 dBFS for normalized PCM.
 //!
 //! Arrangement, Session, export, recording and the graph itself are later
 //! integration stages; nothing in the product calls this module yet.
 
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rtrb::{Consumer, Producer, RingBuffer};
 
+use crate::drum_rack::hermite;
 use crate::graph::StereoFrame;
 
-use super::cache::StreamedAsset;
+use super::cache::{SampleWindow, StreamedAsset};
 use super::pcm::decode_frame;
 
 /// Source-frame window each ring keeps filled ahead of the voice.
@@ -52,11 +53,9 @@ pub const RING_SECONDS: f64 = 2.0;
 const SEGMENT_FRAMES: usize = 8192;
 /// Segment tag: generation, first source frame, frame count (4 + 8 + 4).
 const SEGMENT_HEADER_BYTES: usize = 16;
-/// Stale segments discarded per audio-thread call. One call can therefore
-/// always clear the two-second ring of any session rate up to 96 kHz.
-const MAX_DISCARD_SEGMENTS_PER_CALL: usize = 32;
-/// Ring bytes reclaimed per audio-thread call at most, beyond stale discards.
-const MAX_COMMIT_BYTES_PER_CALL: usize = SEGMENT_FRAMES * 8 * 2;
+/// Shared across every sample, seek cleanup and publication in a render block.
+const MAX_STALE_SEGMENTS_PER_BLOCK: usize = 32;
+const MAX_RECLAIM_BYTES_PER_BLOCK: usize = (SEGMENT_HEADER_BYTES + SEGMENT_FRAMES * 8) * 2;
 /// Frames kept available at or below the published position so the
 /// interpolation bracket never needs data that was already reclaimed.
 const BRACKET_BEHIND: i64 = 1;
@@ -66,11 +65,6 @@ const BRACKET_AHEAD: i64 = 2;
 pub const FADE_MIN_FRAMES: u32 = 64;
 /// Adjacent-sample step bound across a fade: -40 dBFS.
 pub const FADE_STEP_LIMIT: f32 = 0.01;
-/// Longest fade the step bound can require for sample peaks up to 5.12.
-pub const FADE_MAX_FRAMES: u32 = 512;
-/// Interpolation window held in the voice: the bracket plus slack so a 1x
-/// forward pass pulls roughly one window per span instead of per frame.
-const WINDOW_FRAMES: usize = 16;
 /// Idle reader sleep when every ring is filled.
 const IDLE_SLEEP: Duration = Duration::from_millis(2);
 
@@ -90,9 +84,9 @@ impl Direction {
 /// Result of one plain-path render block.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct FillReport {
-    /// Frames taken from valid ring data (fade frames included).
+    /// Frames backed by valid PCM (prepared windows, ring and recovery fades).
     pub valid: usize,
-    /// Frames of silence: intentional boundaries and starvation.
+    /// Frames without source PCM, including intentional silence and fade-out tails.
     pub silent: usize,
     /// A starvation episode began in this block.
     pub episode: bool,
@@ -108,9 +102,8 @@ pub enum FrameStatus {
     Valid(StereoFrame),
     /// The position is outside the source: intentional silence.
     OutOfRange,
-    /// The position is inside the source but its frames are not currently
-    /// buffered; the caller treats this like a starvation gap.
-    Unavailable,
+    /// The source frame is missing. Render the returned fade-out or silence.
+    Unavailable(StereoFrame),
 }
 
 /// Result of one seam sample.
@@ -127,8 +120,8 @@ struct VoiceShared {
     /// Retention and fill boundary in source frames; advanced by the audio
     /// thread. Forward: the lowest frame still needed. Reverse: the highest.
     position: AtomicI64,
-    /// Bumped by the voice on seek, loop wrap or reassignment.
-    generation: AtomicU32,
+    /// Even values publish a generation. Odd values mark a seek in progress.
+    sequence: AtomicU64,
     direction: AtomicU32,
     active: AtomicBool,
 }
@@ -137,10 +130,37 @@ impl VoiceShared {
     fn new(position: i64, direction: Direction) -> Arc<Self> {
         Arc::new(Self {
             position: AtomicI64::new(position),
-            generation: AtomicU32::new(0),
+            sequence: AtomicU64::new(0),
             direction: AtomicU32::new(direction.discriminant()),
             active: AtomicBool::new(true),
         })
+    }
+
+    fn publish_seek(&self, generation: u32, position: i64, direction: Direction) {
+        let sequence = u64::from(generation) * 2;
+        // A single audio-thread writer publishes the whole seek. Sequential
+        // consistency keeps the position and direction between the two markers
+        // in the reader's view too. Ordinary position updates use the same order.
+        self.sequence
+            .store(sequence.wrapping_sub(1), Ordering::SeqCst);
+        self.position.store(position, Ordering::SeqCst);
+        self.direction
+            .store(direction.discriminant(), Ordering::SeqCst);
+        self.sequence.store(sequence, Ordering::SeqCst);
+    }
+
+    fn request(&self) -> Option<(u32, i64, bool)> {
+        let sequence = self.sequence.load(Ordering::SeqCst);
+        if sequence & 1 != 0 {
+            return None;
+        }
+        let position = self.position.load(Ordering::SeqCst);
+        let reverse = self.direction.load(Ordering::SeqCst) != 0;
+        (sequence == self.sequence.load(Ordering::SeqCst)).then_some((
+            (sequence / 2) as u32,
+            position,
+            reverse,
+        ))
     }
 }
 
@@ -206,13 +226,17 @@ impl VoiceProducer {
     }
 }
 
-/// The ring segment currently held at the front of a consumer. The segment's
-/// header bytes are consumed on adoption, so the ring front is always the
-/// payload of `start`.
 #[derive(Clone, Copy, Debug)]
-struct HeadSegment {
+struct Segment {
+    generation: u32,
     start: i64,
-    remaining: u32,
+    remaining: usize,
+}
+
+impl Segment {
+    fn bytes(self) -> usize {
+        self.remaining * 8
+    }
 }
 
 /// Copy `out.len()` bytes starting at ring byte `offset`, handling the
@@ -239,560 +263,408 @@ fn ring_bytes(consumer: &mut Consumer<u8>, offset: usize, out: &mut [u8]) -> boo
     true
 }
 
-/// Audio-thread consumer for one voice.
+/// Audio-thread consumer for one voice. The control thread owns construction,
+/// window preparation, and drop, including eventual graph retirement.
 #[derive(Debug)]
 pub struct VoiceReader {
     consumer: Consumer<u8>,
     shared: Arc<VoiceShared>,
+    asset: Arc<StreamedAsset>,
+    windows: Vec<(i64, Arc<SampleWindow>)>,
     frames: u64,
     ring_bytes: usize,
     generation: u32,
     reversed: bool,
-    /// Next source frame the render wants to output.
     play_cursor: i64,
-    /// Source frame the next segment must start at (the ring's head start
-    /// when a segment is loaded, otherwise the start still awaited).
-    expected_next: i64,
-    head: Option<HeadSegment>,
+    head: Option<Segment>,
+    stale_segments: usize,
+    reclaim_bytes: usize,
+    // Preserve the last interpolation bracket when it spans two ring
+    // segments and reading the second segment reclaims the first.
+    bracket: [Option<(i64, StereoFrame)>; 4],
     starving: bool,
-    fade_in_remaining: u32,
-    fade_in_step: f32,
     episodes: u64,
-    window: Box<[StereoFrame; WINDOW_FRAMES]>,
-    window_base: i64,
-    window_len: usize,
+    output: Recovery,
+}
+
+#[derive(Debug, Default)]
+struct Recovery {
+    last: Option<StereoFrame>,
+    blend: Option<(StereoFrame, f64)>,
+}
+
+impl Recovery {
+    fn start(&mut self) {
+        self.blend = Some((self.last.unwrap_or(StereoFrame::ZERO), 0.0));
+    }
+
+    fn render(&mut self, frame: StereoFrame) -> StereoFrame {
+        let output = if let Some((origin, previous_gain)) = self.blend {
+            let left = f64::from(frame.left) - f64::from(origin.left);
+            let right = f64::from(frame.right) - f64::from(origin.right);
+            let distance = left.abs().max(right.abs());
+            // Only the gain change is a recovery step. Native PCM differences
+            // still contribute to the output, scaled by the preceding gain.
+            // Leave room for the final f32 rounding at normalized levels.
+            let limit = f64::from(FADE_STEP_LIMIT - f32::EPSILON);
+            let step = (1.0 / f64::from(FADE_MIN_FRAMES)).min(limit / distance);
+            let gain = (previous_gain + step).min(1.0);
+            self.blend = (gain < 1.0).then_some((origin, gain));
+            if gain == 1.0 {
+                frame
+            } else {
+                StereoFrame {
+                    left: (f64::from(origin.left) + left * gain) as f32,
+                    right: (f64::from(origin.right) + right * gain) as f32,
+                }
+            }
+        } else {
+            frame
+        };
+        self.last = Some(output);
+        output
+    }
 }
 
 impl VoiceReader {
-    /// Retire this voice; the reader thread reclaims it off the audio path.
+    /// Retire this voice. Drop the consumer later on the control thread.
     pub fn retire(&mut self) {
         self.shared.active.store(false, Ordering::Release);
     }
 
-    /// Total frames of the source asset.
     pub fn source_frames(&self) -> u64 {
         self.frames
     }
 
-    /// Bytes of this voice's ring allocation (storage audit, not PCM).
+    /// Bytes of this voice's mutable ring allocation.
     pub fn ring_capacity_bytes(&self) -> usize {
         self.ring_bytes
     }
 
-    /// Starvation episodes counted for this voice so far.
     pub fn underrun_episodes(&self) -> u64 {
         self.episodes
     }
 
-    /// Current seek generation of this voice. The reader tags segments with
-    /// it and the consumer rejects every other generation.
     pub fn generation(&self) -> u32 {
         self.generation
     }
 
-    /// Currently published retention/fill boundary. The reader thread keeps
-    /// the ring filled from this position in the voice's playback direction.
     pub fn published_boundary(&self) -> i64 {
-        self.shared.position.load(Ordering::Acquire)
+        self.shared.position.load(Ordering::SeqCst)
     }
 
-    /// Frames currently buffered for this voice (tags excluded). Peeks the
-    /// ring without consuming; only the front segment's header has been
-    /// consumed, later ones are counted through their headers.
+    /// Count ring frames in the current generation. Diagnostic only, since
+    /// this scans queued headers. Prepared PCM is accounted separately.
     pub fn buffered_frames(&mut self) -> u64 {
-        let mut total = 0u64;
-        let mut offset = 0usize;
+        let mut total = 0;
+        let mut offset = 0;
         if let Some(segment) = self.head {
-            total += segment.remaining as u64;
-            offset = segment.remaining as usize * 8;
-        }
-        let mut header = [0u8; SEGMENT_HEADER_BYTES];
-        while ring_bytes(&mut self.consumer, offset, &mut header) {
-            let count = u32::from_le_bytes(
-                header[12..16]
-                    .try_into()
-                    .expect("four-byte segment frame count"),
-            );
-            total += count as u64;
-            offset += SEGMENT_HEADER_BYTES + count as usize * 8;
-        }
-        total
-    }
-
-    /// Seek to `position` in the source. Bumps the generation so buffered
-    /// data and in-flight reads from the old position are rejected by tag.
-    /// The ring refills from the new position; until data arrives the voice
-    /// renders starvation behaviour. Audio-thread safe: it only stores and
-    /// reclaims the current segment's remaining frames (at most one segment).
-    pub fn seek(&mut self, position: u64, direction: Direction) {
-        // Reclaim the partially consumed front segment so the ring starts
-        // at a segment boundary again; its data is stale by generation.
-        if let Some(segment) = self.head.take() {
-            let bytes = segment.remaining as usize * 8;
-            if let Ok(chunk) = self.consumer.read_chunk(bytes) {
-                chunk.commit_all();
+            if segment.generation == self.generation {
+                total += segment.remaining;
             }
+            offset = segment.bytes();
         }
-        let generation = self.shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        self.generation = generation;
-        self.reversed = direction == Direction::Reverse;
-        self.shared
-            .direction
-            .store(direction.discriminant(), Ordering::Release);
-        self.play_cursor = position as i64;
-        let boundary = self.retention_boundary();
-        self.shared.position.store(boundary, Ordering::Release);
-        self.expected_next = boundary;
-        self.head = None;
-        self.starving = false;
-        self.fade_in_remaining = 0;
-        self.window_len = 0;
+        while let Some(segment) = self.peek_header(offset) {
+            if segment.generation == self.generation {
+                total += segment.remaining;
+            }
+            offset += SEGMENT_HEADER_BYTES + segment.bytes();
+        }
+        total as u64
     }
 
-    /// Retention and fill boundary for the current cursor and direction.
+    /// Prepare a shared offset or loop window on the control thread, before
+    /// handing the voice to the callback. Its full PCM is available to seeks
+    /// in either direction, with the requested direction determining which
+    /// side of the starting position the window covers.
+    pub fn prepare_position(&mut self, position: u64, direction: Direction) -> io::Result<()> {
+        if position >= self.frames {
+            return Ok(());
+        }
+        let low = position.saturating_sub(BRACKET_BEHIND as u64);
+        let high = (position + BRACKET_AHEAD as u64).min(self.frames - 1);
+        let base = match direction {
+            Direction::Forward => low,
+            Direction::Reverse => (high + 1).saturating_sub(self.asset.head().len() as u64),
+        };
+        let index = self
+            .windows
+            .partition_point(|(start, _)| *start < base as i64);
+        if self
+            .windows
+            .get(index)
+            .is_some_and(|(start, _)| *start == base as i64)
+        {
+            return Ok(());
+        }
+        if let Some(window) = self.asset.prepare_window(base)? {
+            self.windows.insert(index, (base as i64, window));
+        }
+        Ok(())
+    }
+
+    /// Seek or wrap to a new source position. Queued and in-flight PCM from
+    /// earlier generations is discarded within the next block's shared budget.
+    pub fn seek(&mut self, position: u64, direction: Direction) {
+        self.generation = self.generation.wrapping_add(1);
+        self.reversed = direction == Direction::Reverse;
+        self.play_cursor = position.min(self.frames) as i64;
+        self.shared
+            .publish_seek(self.generation, self.retention_boundary(), direction);
+        self.bracket = [None; 4];
+        self.starving = false;
+        if self.output.last.is_some() {
+            self.output.start();
+        }
+    }
+
     fn retention_boundary(&self) -> i64 {
         if self.reversed {
-            (self.play_cursor + BRACKET_AHEAD).min(self.frames.saturating_sub(1) as i64)
+            (self.play_cursor + BRACKET_AHEAD).min(self.frames as i64 - 1)
         } else {
             (self.play_cursor - BRACKET_BEHIND).max(0)
         }
     }
 
-    /// Render the next plain block (integer positions, one source frame per
-    /// output frame) from the ring into `out`. Reverse walks the source
-    /// backwards; both directions stay bit-identical to the cached PCM when
-    /// valid data remains available and no seek or underrun occurs.
+    /// Render one block at integer positions. The callback must keep the
+    /// entire consumer alive until the control thread can reclaim it.
     pub fn fill(&mut self, out: &mut [StereoFrame]) -> FillReport {
+        self.reset_budget();
+        let prior_episodes = self.episodes;
         let mut report = FillReport::default();
-        let mut run_start = 0usize;
-        let mut last_valid = StereoFrame::ZERO;
-        for index in 0..out.len() {
-            let wanted = self.play_cursor;
-            if wanted < 0 || wanted as u64 >= self.frames {
-                report.eof |= wanted as u64 >= self.frames;
-                out[index] = StereoFrame::ZERO;
+        for output in out {
+            let index = self.play_cursor;
+            let source = self.in_source(index);
+            let frame = source.then(|| self.sample(index)).flatten();
+            *output = if source {
+                report.valid += usize::from(frame.is_some());
+                report.silent += usize::from(frame.is_none());
+                self.render_frame(frame)
+            } else {
+                report.eof = true;
                 report.silent += 1;
-                self.advance_cursor();
-                continue;
-            }
-            match self.pull_frame(wanted) {
-                Some(frame) => {
-                    if self.starving {
-                        self.starving = false;
-                        let length = fade_length(frame);
-                        // The first recovered frame already carries 1/length
-                        // of its own amplitude, so the step from silence is
-                        // bounded and the first valid frame is audible.
-                        self.fade_in_remaining = length - 1;
-                        self.fade_in_step = 1.0 / length as f32;
-                        run_start = index;
-                    }
-                    let frame = if self.fade_in_remaining > 0 {
-                        let gain = 1.0 - self.fade_in_remaining as f32 * self.fade_in_step;
-                        self.fade_in_remaining -= 1;
-                        StereoFrame {
-                            left: frame.left * gain,
-                            right: frame.right * gain,
-                        }
-                    } else {
-                        frame
-                    };
-                    out[index] = frame;
-                    last_valid = frame;
-                    report.valid += 1;
-                    self.advance_cursor();
-                }
-                None => {
-                    if !self.starving {
-                        self.starving = true;
-                        self.episodes += 1;
-                        report.episode = true;
-                        // Fade this block's own valid run into silence so no
-                        // step larger than the bound crosses the boundary.
-                        // Frames already returned by earlier blocks cannot
-                        // be revised; the two-second read-ahead makes that
-                        // residual boundary step a rare degraded mode that
-                        // is documented with the stage.
-                        let reachable = index - run_start;
-                        let length = fade_length(last_valid);
-                        let ramp = (length as usize).min(reachable);
-                        if ramp > 0 {
-                            for step in 0..ramp {
-                                let target = index - ramp + step;
-                                let gain = 1.0 - (step + 1) as f32 / (ramp + 1) as f32;
-                                out[target].left *= gain;
-                                out[target].right *= gain;
-                            }
-                        }
-                    }
-                    out[index] = StereoFrame::ZERO;
-                    report.silent += 1;
-                    self.advance_cursor();
-                }
-            }
+                self.intentional_silence();
+                StereoFrame::ZERO
+            };
+            self.play_cursor = self
+                .play_cursor
+                .saturating_add(if self.reversed { -1 } else { 1 });
         }
         self.publish();
+        report.episode = self.episodes != prior_episodes;
         report
     }
 
-    /// Publish the retention boundary for the cursor's new position and
-    /// reclaim ring data the render has finished with.
+    /// Begin an interpolated render block and publish its initial position.
+    /// Call once per block. Positions within a block must advance in the
+    /// current direction. Use `seek` for discontinuous repositioning.
     pub fn advance_to(&mut self, play_pos: f64) {
-        let floor = if play_pos.is_finite() && play_pos >= 0.0 {
-            play_pos.floor() as i64
-        } else {
-            0
-        };
-        if self.reversed {
-            self.play_cursor = floor.max(self.play_cursor);
-            let boundary = (floor + BRACKET_AHEAD).min(self.frames.saturating_sub(1) as i64);
-            self.shared.position.store(boundary, Ordering::Release);
-            self.commit_played(boundary);
-            self.align_expected(boundary);
-        } else {
-            self.play_cursor = floor;
-            let boundary = (floor - BRACKET_BEHIND).max(0);
-            self.shared.position.store(boundary, Ordering::Release);
-            self.commit_below(boundary);
-            self.align_expected(boundary);
-        }
+        self.reset_budget();
+        self.play_cursor = play_pos.floor().clamp(-1.0, self.frames as f64) as i64;
+        self.publish();
     }
 
-    /// When the ring has fully drained, the next segment must carry the
-    /// published boundary (the reader always restarts a generation from
-    /// there), so the awaited start follows the boundary instead of the
-    /// position the drained data happened to end at.
-    fn align_expected(&mut self, boundary: i64) {
-        if self.head.is_none() && self.consumer.slots() < SEGMENT_HEADER_BYTES {
-            self.expected_next = boundary;
-        }
-    }
-
-    /// Read one interpolated source frame at the current render position.
-    /// Call `advance_to` for the block first. Integer positions take a direct
-    /// copy; fractional positions use the same four-point Hermite formula
-    /// and boundary behaviour as `graph.rs::read_clip_frame`.
+    /// Render one source position within the block started by `advance_to`.
+    /// Integer positions use a direct read. Fractional brackets use zero
+    /// outside the source and the shared playback Hermite interpolation.
     pub fn frame_at(&mut self, play_pos: f64) -> FrameStatus {
         if !play_pos.is_finite() || play_pos < 0.0 || play_pos as u64 >= self.frames {
+            self.intentional_silence();
             return FrameStatus::OutOfRange;
         }
         let floor = play_pos.floor();
-        let fraction = (play_pos - floor) as f32;
-        let floor_index = floor as i64;
-        let low = (floor_index - BRACKET_BEHIND).max(0);
-        let bracket_high = (floor_index + BRACKET_AHEAD).min(self.frames as i64 - 1);
-        let covered = self.window_len > 0
-            && low >= self.window_base
-            && bracket_high < self.window_base + self.window_len as i64;
-        if !covered && !self.pull_window(low) {
-            if !self.starving {
-                self.starving = true;
-                self.episodes += 1;
-            }
-            self.window_len = 0;
-            return FrameStatus::Unavailable;
-        }
-        if self.starving {
-            self.starving = false;
-        }
-        let offset = (low - self.window_base) as usize;
-        let at = |index: i64| -> StereoFrame {
-            let within = index - low;
-            if within < 0 || index as u64 >= self.frames || (within as usize) >= self.window_len {
-                StereoFrame::ZERO
-            } else {
-                self.window[offset + within as usize]
-            }
-        };
-        if fraction == 0.0 {
-            return FrameStatus::Valid(at(floor_index));
-        }
-        let (a, b, c, d) = (
-            at(floor_index - 1),
-            at(floor_index),
-            at(floor_index + 1),
-            at(floor_index + 2),
-        );
-        FrameStatus::Valid(StereoFrame {
-            left: hermite(a.left, b.left, c.left, d.left, fraction),
-            right: hermite(a.right, b.right, c.right, d.right, fraction),
-        })
-    }
-
-    fn advance_cursor(&mut self) {
-        self.play_cursor = if self.reversed {
-            self.play_cursor.saturating_sub(1)
+        let index = floor as i64;
+        self.play_cursor = index;
+        let t = (play_pos - floor) as f32;
+        let frame = if t == 0.0 {
+            self.bracket_sample(index)
         } else {
-            self.play_cursor.saturating_add(1)
+            self.interpolate(index, t)
+        };
+        let output = self.render_frame(frame);
+        if frame.is_some() {
+            FrameStatus::Valid(output)
+        } else {
+            FrameStatus::Unavailable(output)
+        }
+    }
+
+    fn interpolate(&mut self, index: i64, t: f32) -> Option<StereoFrame> {
+        let mut samples = [StereoFrame::ZERO; 4];
+        for step in 0..4 {
+            let offset = if self.reversed { 3 - step } else { step };
+            samples[offset] = self.bracket_sample(index - 1 + offset as i64)?;
+        }
+        let [a, b, c, d] = samples;
+        Some(hermite_frame(a, b, c, d, t))
+    }
+
+    fn bracket_sample(&mut self, index: i64) -> Option<StereoFrame> {
+        if !self.in_source(index) {
+            return Some(StereoFrame::ZERO);
+        }
+        let slot = (index as usize) % self.bracket.len();
+        if let Some((at, frame)) = self.bracket[slot]
+            && at == index
+        {
+            return Some(frame);
+        }
+        let frame = self.sample(index)?;
+        self.bracket[slot] = Some((index, frame));
+        Some(frame)
+    }
+
+    fn in_source(&self, index: i64) -> bool {
+        index >= 0 && (index as u64) < self.frames
+    }
+
+    fn render_frame(&mut self, frame: Option<StereoFrame>) -> StereoFrame {
+        let missing = frame.is_none();
+        if missing != self.starving {
+            self.output.start();
+            self.episodes += u64::from(missing);
+            self.starving = missing;
+        }
+        self.output.render(frame.unwrap_or(StereoFrame::ZERO))
+    }
+
+    fn intentional_silence(&mut self) {
+        self.starving = false;
+        self.output = Recovery {
+            last: Some(StereoFrame::ZERO),
+            blend: None,
         };
     }
 
-    /// Publish the boundary for the cursor's current position and reclaim
-    /// finished data.
+    fn reset_budget(&mut self) {
+        self.stale_segments = MAX_STALE_SEGMENTS_PER_BLOCK;
+        self.reclaim_bytes = MAX_RECLAIM_BYTES_PER_BLOCK;
+    }
+
     fn publish(&mut self) {
         let boundary = self.retention_boundary();
-        self.shared.position.store(boundary, Ordering::Release);
-        if self.reversed {
-            self.commit_played(boundary);
-        } else {
-            self.commit_below(boundary);
-        }
-        self.align_expected(boundary);
+        self.shared.position.store(boundary, Ordering::SeqCst);
+        self.reclaim_before(boundary, true);
     }
 
-    /// Discard stale segments, then adopt the front segment (consuming its
-    /// header) if it carries the awaited start.
-    fn sync_head(&mut self) -> bool {
-        let mut discards = 0;
-        loop {
-            if self.head.is_some() {
-                return true;
-            }
-            let Some((generation, start, frames)) = self.peek_header() else {
-                return false;
-            };
-            if generation != self.generation || start != self.expected_next || frames == 0 {
-                if discards >= MAX_DISCARD_SEGMENTS_PER_CALL {
-                    return false;
-                }
-                let bytes = SEGMENT_HEADER_BYTES + frames as usize * 8;
-                let Ok(chunk) = self.consumer.read_chunk(bytes) else {
-                    return false;
-                };
-                chunk.commit_all();
-                discards += 1;
-                continue;
-            }
-            let Ok(chunk) = self.consumer.read_chunk(SEGMENT_HEADER_BYTES) else {
-                return false;
-            };
-            chunk.commit_all();
-            self.head = Some(HeadSegment {
-                start,
-                remaining: frames,
-            });
-            self.expected_next = if self.reversed {
-                start - frames as i64
-            } else {
-                start + frames as i64
-            };
-            return true;
+    fn sample(&mut self, index: i64) -> Option<StereoFrame> {
+        let window_index = self.windows.partition_point(|(start, _)| *start <= index);
+        if let Some((start, window)) = window_index
+            .checked_sub(1)
+            .and_then(|index| self.windows.get(index))
+            && let Some(frame) = window.get((index - start) as usize)
+        {
+            return Some(*frame);
         }
-    }
-
-    /// Copy the segment header at the front without consuming it.
-    fn peek_header(&mut self) -> Option<(u32, i64, u32)> {
-        let mut header = [0u8; SEGMENT_HEADER_BYTES];
-        if !ring_bytes(&mut self.consumer, 0, &mut header) {
+        let segment = self.reclaim_before(index, false)?;
+        let offset = self.distance(segment.start, index);
+        if offset < 0 || offset >= segment.remaining as i64 {
             return None;
         }
-        Some((
-            u32::from_le_bytes(header[0..4].try_into().expect("four-byte generation")),
-            i64::from_le_bytes(header[4..12].try_into().expect("eight-byte start")),
-            u32::from_le_bytes(header[12..16].try_into().expect("four-byte count")),
-        ))
+        let mut bytes = [0; 8];
+        ring_bytes(&mut self.consumer, offset as usize * 8, &mut bytes)
+            .then(|| decode_frame(&bytes))
     }
 
-    /// Fetch the frame at source index `wanted`, or `None` when the buffered
-    /// run does not cover it. A segment that lies fully behind the cursor is
-    /// reclaimed while crossing it; at most a few segments are crossed per
-    /// call so cleanup stays bounded in the render block.
-    fn pull_frame(&mut self, wanted: i64) -> Option<StereoFrame> {
-        for _ in 0..4 {
-            if !self.sync_head() {
-                return None;
+    fn distance(&self, from: i64, to: i64) -> i64 {
+        if self.reversed { from - to } else { to - from }
+    }
+
+    /// Retire stale and already played ring data in traversal order. Gaps
+    /// are legal: while the consumer advances, the reader may skip expired
+    /// frames and restart from the latest published boundary.
+    fn reclaim_before(&mut self, index: i64, partial: bool) -> Option<Segment> {
+        loop {
+            let segment = self.sync_head()?;
+            let obsolete = self.distance(segment.start, index);
+            if obsolete <= 0 || (!partial && obsolete < segment.remaining as i64) {
+                return Some(segment);
             }
-            let segment = self.head.expect("sync_head loaded the front");
-            let offset = if self.reversed {
-                segment.start - wanted
-            } else {
-                wanted - segment.start
-            };
-            if offset < 0 {
-                // The buffered run starts above the want: a real gap.
-                return None;
+            let take = (obsolete as usize)
+                .min(segment.remaining)
+                .min(self.reclaim_bytes / 8);
+            if take == 0 || !self.commit(take * 8) {
+                return Some(segment);
             }
-            if offset < segment.remaining as i64 {
-                let byte_offset = offset as usize * 8;
-                let mut bytes = [0u8; 8];
-                if !ring_bytes(&mut self.consumer, byte_offset, &mut bytes) {
+            let direction = if self.reversed { -1 } else { 1 };
+            self.head = (take < segment.remaining).then_some(Segment {
+                start: segment.start + direction * take as i64,
+                remaining: segment.remaining - take,
+                ..segment
+            });
+        }
+    }
+
+    fn sync_head(&mut self) -> Option<Segment> {
+        loop {
+            if let Some(segment) = self.head {
+                if segment.generation == self.generation {
+                    return Some(segment);
+                }
+                if !self.discard_stale(segment.bytes()) {
                     return None;
                 }
-                return Some(decode_frame(&bytes));
-            }
-            // The want lies beyond this segment, which is now fully behind
-            // the cursor: reclaim its payload and try the next segment.
-            let bytes = segment.remaining as usize * 8;
-            if bytes > MAX_COMMIT_BYTES_PER_CALL {
-                return None;
-            }
-            let Ok(chunk) = self.consumer.read_chunk(bytes) else {
-                return None;
-            };
-            chunk.commit_all();
-            self.head = None;
-        }
-        None
-    }
-
-    /// Reclaim ring data below `boundary`. Forward voices finish with lower
-    /// frames first, so those sit at the ring's front. Bounded per call.
-    fn commit_below(&mut self, boundary: i64) {
-        let mut budget = MAX_COMMIT_BYTES_PER_CALL;
-        loop {
-            if !self.sync_head() {
-                return;
-            }
-            let segment = self.head.expect("sync_head loaded the front");
-            if segment.start >= boundary {
-                return;
-            }
-            let frames = (boundary - segment.start).min(segment.remaining as i64);
-            let bytes = frames as usize * 8;
-            if bytes > budget {
-                return;
-            }
-            let Ok(chunk) = self.consumer.read_chunk(bytes) else {
-                return;
-            };
-            chunk.commit_all();
-            budget -= bytes;
-            self.head = Some(HeadSegment {
-                start: segment.start + frames,
-                remaining: segment.remaining - frames as u32,
-            });
-            if self.head.expect("kept").remaining == 0 {
                 self.head = None;
+            } else {
+                let segment = self.peek_header(0)?;
+                if segment.generation != self.generation {
+                    if !self.discard_stale(SEGMENT_HEADER_BYTES + segment.bytes()) {
+                        return None;
+                    }
+                    continue;
+                }
+                if !self.commit(SEGMENT_HEADER_BYTES) {
+                    return None;
+                }
+                self.head = Some(segment);
             }
         }
     }
 
-    /// Reclaim ring data above `boundary`. Reverse voices finish with higher
-    /// frames first, so those sit at the ring's front. Bounded per call.
-    fn commit_played(&mut self, boundary: i64) {
-        let mut budget = MAX_COMMIT_BYTES_PER_CALL;
-        loop {
-            if !self.sync_head() {
-                return;
-            }
-            let segment = self.head.expect("sync_head loaded the front");
-            if segment.start <= boundary {
-                return;
-            }
-            let frames = (segment.start - boundary).min(segment.remaining as i64);
-            let bytes = frames as usize * 8;
-            if bytes > budget {
-                return;
-            }
-            let Ok(chunk) = self.consumer.read_chunk(bytes) else {
-                return;
-            };
-            chunk.commit_all();
-            budget -= bytes;
-            self.head = Some(HeadSegment {
-                start: segment.start - frames,
-                remaining: segment.remaining - frames as u32,
-            });
-            if self.head.expect("kept").remaining == 0 {
-                self.head = None;
-            }
+    fn discard_stale(&mut self, bytes: usize) -> bool {
+        if self.stale_segments == 0 || !self.commit(bytes) {
+            return false;
         }
+        self.stale_segments -= 1;
+        true
     }
 
-    /// Pull an interpolation window starting at `low`. The window keeps its
-    /// own copy, so segments the window fully absorbs are reclaimed from
-    /// the front. Anything outside the retained or available range reports
-    /// failure so the caller sees a gap.
-    fn pull_window(&mut self, low: i64) -> bool {
-        let available_end = if self.reversed {
-            (self.play_cursor + BRACKET_AHEAD).min(self.frames as i64 - 1)
-        } else {
-            self.frames as i64 - 1
+    fn commit(&mut self, bytes: usize) -> bool {
+        if bytes > self.reclaim_bytes {
+            return false;
+        }
+        let Ok(chunk) = self.consumer.read_chunk(bytes) else {
+            return false;
         };
-        let needed = WINDOW_FRAMES
-            .min((available_end - low + 1).max(0) as usize)
-            .max(1);
-        let mut filled = 0usize;
-        while filled < needed {
-            if !self.sync_head() {
-                break;
-            }
-            let segment = self.head.expect("sync_head loaded the front");
-            let wanted = low + filled as i64;
-            let offset = if self.reversed {
-                segment.start - wanted
-            } else {
-                wanted - segment.start
-            };
-            if offset < 0 {
-                break;
-            }
-            if offset >= segment.remaining as i64 {
-                // The window's want is past this segment: reclaim it and
-                // continue with the next one.
-                let bytes = segment.remaining as usize * 8;
-                if bytes > MAX_COMMIT_BYTES_PER_CALL {
-                    break;
-                }
-                let Ok(chunk) = self.consumer.read_chunk(bytes) else {
-                    break;
-                };
-                chunk.commit_all();
-                self.head = None;
-                continue;
-            }
-            let take = (needed - filled).min((segment.remaining as i64 - offset) as usize);
-            let byte_offset = offset as usize * 8;
-            for slot in 0..take {
-                let mut bytes = [0u8; 8];
-                if !ring_bytes(&mut self.consumer, byte_offset + slot * 8, &mut bytes) {
-                    break;
-                }
-                self.window[filled + slot] = decode_frame(&bytes);
-            }
-            if self.reversed {
-                // Reverse segments carry descending frames; the window is
-                // ascending by source index.
-                self.window[filled..filled + take].reverse();
-            }
-            filled += take;
-            let consumed = offset as usize + take;
-            let Ok(chunk) = self.consumer.read_chunk(consumed * 8) else {
-                break;
-            };
-            chunk.commit_all();
-            if consumed >= segment.remaining as usize {
-                self.head = None;
-            } else {
-                self.head = Some(HeadSegment {
-                    start: if self.reversed {
-                        segment.start - consumed as i64
-                    } else {
-                        segment.start + consumed as i64
-                    },
-                    remaining: segment.remaining - consumed as u32,
-                });
-            }
+        chunk.commit_all();
+        self.reclaim_bytes -= bytes;
+        true
+    }
+
+    fn peek_header(&mut self, offset: usize) -> Option<Segment> {
+        let mut header = [0; SEGMENT_HEADER_BYTES];
+        if !ring_bytes(&mut self.consumer, offset, &mut header) {
+            return None;
         }
-        self.window_base = low;
-        self.window_len = filled;
-        filled >= needed
+        Some(Segment {
+            generation: u32::from_le_bytes(header[0..4].try_into().expect("generation")),
+            start: i64::from_le_bytes(header[4..12].try_into().expect("segment start")),
+            remaining: u32::from_le_bytes(header[12..16].try_into().expect("frame count")) as usize,
+        })
     }
 }
 
-/// Four-point Hermite interpolation, identical to `drum_rack::hermite`.
-fn hermite(xm1: f32, x0: f32, x1: f32, x2: f32, t: f32) -> f32 {
-    let c1 = 0.5 * (x1 - xm1);
-    let c2 = xm1 - 2.5 * x0 + 2.0 * x1 - 0.5 * x2;
-    let c3 = 0.5 * (x2 - xm1) + 1.5 * (x0 - x1);
-    ((c3 * t + c2) * t + c1) * t + x0
-}
-
-/// Fade length for a boundary frame: at least [`FADE_MIN_FRAMES`], extended
-/// so the adjacent-sample step of the linear ramp meets the -40 dBFS bound.
-fn fade_length(frame: StereoFrame) -> u32 {
-    let peak = frame.left.abs().max(frame.right.abs()).clamp(0.0, 5.12);
-    (FADE_MIN_FRAMES.max((peak / FADE_STEP_LIMIT).ceil() as u32)).min(FADE_MAX_FRAMES)
+fn hermite_frame(
+    a: StereoFrame,
+    b: StereoFrame,
+    c: StereoFrame,
+    d: StereoFrame,
+    t: f32,
+) -> StereoFrame {
+    StereoFrame {
+        left: hermite(a.left, b.left, c.left, d.left, t),
+        right: hermite(a.right, b.right, c.right, d.right, t),
+    }
 }
 
 /// One reader-thread voice entry.
@@ -801,10 +673,75 @@ struct VoiceSlot {
     producer: VoiceProducer,
     reader: super::BlockingReader,
     frames: u64,
-    fill_gen: u32,
-    fill_pos: i64,
-    next_fill: i64,
+    fill: FillCursor,
+}
+
+#[derive(Debug)]
+struct FillCursor {
+    generation: u32,
+    next: i64,
     failed: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ReadPlan {
+    generation: u32,
+    reverse: bool,
+    start: u64,
+    take: usize,
+    coverage: i64,
+}
+
+impl FillCursor {
+    fn plan(
+        &mut self,
+        (generation, position, reverse): (u32, i64, bool),
+        frames: i64,
+        horizon: i64,
+        free_bytes: usize,
+    ) -> Option<ReadPlan> {
+        if generation != self.generation {
+            self.generation = generation;
+            self.next = position;
+            self.failed = false;
+        }
+        if self.failed {
+            return None;
+        }
+        // Catch up if playback advanced beyond all the PCM this voice
+        // produced. The consumer permits gaps within a generation.
+        self.next = if reverse {
+            self.next.min(position)
+        } else {
+            self.next.max(position)
+        };
+        let (remaining, coverage) = if reverse {
+            let floor = (position - horizon + 1).max(0);
+            (self.next - floor + 1, position - self.next)
+        } else {
+            let ceiling = (position + horizon).min(frames);
+            (ceiling - self.next, self.next - position)
+        };
+        if remaining <= 0 {
+            return None;
+        }
+        let take = remaining.min(SEGMENT_FRAMES as i64) as usize;
+        if free_bytes < SEGMENT_HEADER_BYTES + take * 8 {
+            return None;
+        }
+        let start = if reverse {
+            self.next - take as i64 + 1
+        } else {
+            self.next
+        };
+        Some(ReadPlan {
+            generation,
+            reverse,
+            start: start as u64,
+            take,
+            coverage,
+        })
+    }
 }
 
 struct TransportInner {
@@ -874,17 +811,26 @@ impl MediaTransport {
         self.inner.fill_frames
     }
 
-    /// Create a voice for a streamed asset, starting at `start`. The ring and
-    /// interpolation history are allocated here on the calling thread; the
-    /// reader thread takes the producer side and opens its own blocking
-    /// reader, so the audio path never opens, closes, allocates or joins.
+    /// Create a voice for a streamed asset on the control thread. The voice
+    /// keeps the immutable head and a direction-aware window for its offset.
+    /// The worker takes the producer and blocking reader; the callback only
+    /// reads the prepared PCM and ring.
     pub fn create_voice(
         &self,
         asset: &Arc<StreamedAsset>,
         start: u64,
         direction: Direction,
     ) -> io::Result<(VoiceControl, VoiceReader)> {
-        let (control, voice, producer) = self.voice_parts(asset, start, direction)?;
+        let (control, mut voice, producer) = self.voice_parts(asset, start, direction);
+        voice.windows.push((0, Arc::clone(asset.head())));
+        let head_frames = asset.head().len() as u64;
+        let needs_offset = match direction {
+            Direction::Forward => start.saturating_sub(BRACKET_BEHIND as u64) > 0,
+            Direction::Reverse => start.saturating_add(BRACKET_AHEAD as u64) >= head_frames,
+        };
+        if needs_offset {
+            voice.prepare_position(start, direction)?;
+        }
         let frames = voice.frames;
         let shared = Arc::clone(&voice.shared);
         let boundary = voice.retention_boundary();
@@ -893,18 +839,19 @@ impl MediaTransport {
             producer,
             reader: asset.blocking_reader()?,
             frames,
-            fill_gen: 0,
-            fill_pos: boundary,
-            next_fill: boundary,
-            failed: false,
+            fill: FillCursor {
+                generation: 0,
+                next: boundary,
+                failed: false,
+            },
         };
         self.inner.voices.lock().map_err(poison)?.push(slot);
         Ok((control, voice))
     }
 
-    /// Create a voice that no reader thread services. Tests and offline
-    /// tooling fill it through the returned producer; the audio-thread
-    /// consumer behaves identically. Never call from the audio thread.
+    /// Create a deterministic ring-only voice. Its caller supplies PCM and
+    /// may attach any prepared window via `VoiceReader::prepare_position`.
+    /// Never call from the audio thread.
     pub fn create_idle_voice(
         &self,
         asset: &Arc<StreamedAsset>,
@@ -912,7 +859,6 @@ impl MediaTransport {
         direction: Direction,
     ) -> (VoiceControl, VoiceReader, VoiceProducer) {
         self.voice_parts(asset, start, direction)
-            .expect("idle voices allocate their ring without I/O")
     }
 
     fn voice_parts(
@@ -920,34 +866,32 @@ impl MediaTransport {
         asset: &Arc<StreamedAsset>,
         start: u64,
         direction: Direction,
-    ) -> io::Result<(VoiceControl, VoiceReader, VoiceProducer)> {
+    ) -> (VoiceControl, VoiceReader, VoiceProducer) {
         let frames = asset.source_frame_count();
         let (producer, consumer) = RingBuffer::<u8>::new(self.inner.ring_bytes);
-        let cursor = start.min(frames.saturating_sub(1)) as i64;
+        let cursor = start.min(frames) as i64;
         let shared = VoiceShared::new(0, direction);
         // Correct the initial boundary for the actual cursor.
         let voice = VoiceReader {
             consumer,
             shared: Arc::clone(&shared),
+            asset: Arc::clone(asset),
+            windows: Vec::new(),
             frames,
             ring_bytes: self.inner.ring_bytes,
             generation: 0,
             reversed: direction == Direction::Reverse,
             play_cursor: cursor,
-            expected_next: 0,
             head: None,
+            stale_segments: 0,
+            reclaim_bytes: 0,
+            bracket: [None; 4],
             starving: false,
-            fade_in_remaining: 0,
-            fade_in_step: 0.0,
             episodes: 0,
-            window: Box::new([StereoFrame::ZERO; WINDOW_FRAMES]),
-            window_base: 0,
-            window_len: 0,
+            output: Recovery::default(),
         };
         let boundary = voice.retention_boundary();
-        let mut voice = voice;
-        voice.shared.position.store(boundary, Ordering::Release);
-        voice.expected_next = boundary;
+        voice.shared.position.store(boundary, Ordering::SeqCst);
         let control = VoiceControl {
             shared: Arc::clone(&voice.shared),
         };
@@ -955,7 +899,7 @@ impl MediaTransport {
             producer,
             scratch: Vec::with_capacity(SEGMENT_HEADER_BYTES + SEGMENT_FRAMES * 8),
         };
-        Ok((control, voice, producer))
+        (control, voice, producer)
     }
 
     /// Stop the reader thread and join it. Control-thread only.
@@ -986,153 +930,93 @@ fn poison<T>(_: std::sync::PoisonError<T>) -> io::Error {
 /// blocking reader, and backs off when no ring needs data or a voice stops
 /// making progress.
 fn reader_loop(inner: Arc<TransportInner>) {
-    let mut scratch: Vec<StereoFrame> = Vec::with_capacity(SEGMENT_FRAMES);
-    let mut rotation = 0usize;
+    let mut scratch = vec![StereoFrame::ZERO; SEGMENT_FRAMES];
+    let mut rotation = 0;
     while !inner.shutdown.load(Ordering::Acquire) {
-        let mut worked = false;
-        {
-            let mut voices = match inner.voices.lock() {
-                Ok(voices) => voices,
-                Err(_) => return,
-            };
-            voices.retain(|slot| slot.shared.active.load(Ordering::Acquire));
-            if voices.is_empty() {
-                drop(voices);
-                thread::sleep(IDLE_SLEEP);
-                continue;
+        let worked = match inner.voices.lock() {
+            Ok(mut voices) => {
+                voices.retain(|slot| slot.shared.active.load(Ordering::Acquire));
+                service_voice(
+                    &mut voices,
+                    inner.fill_frames as i64,
+                    &mut rotation,
+                    &mut scratch,
+                )
             }
-            let count = voices.len();
-            let mut best: Option<usize> = None;
-            let mut best_coverage = u64::MAX;
-            for offset in 0..count {
-                let index = (rotation + offset) % count;
-                let slot = &mut voices[index];
-                if slot.failed {
-                    continue;
-                }
-                let Some((generation, position, reverse)) = coherent(slot) else {
-                    continue;
-                };
-                if generation != slot.fill_gen {
-                    slot.fill_gen = generation;
-                    slot.fill_pos = position;
-                    slot.next_fill = position;
-                    slot.failed = false;
-                } else {
-                    // Normal block-to-block advance moves the published
-                    // boundary toward the filled region and must not reset
-                    // it. Only a backward jump, or the cursor outrunning the
-                    // fill, restarts the fill level at the boundary.
-                    let jumped = if reverse {
-                        position > slot.fill_pos || position < slot.next_fill
-                    } else {
-                        position > slot.next_fill || position < slot.fill_pos
-                    };
-                    if jumped {
-                        slot.next_fill = position;
-                        slot.failed = false;
-                    }
-                }
-                slot.fill_pos = position;
-                let coverage = if reverse {
-                    slot.next_fill.saturating_sub(position).max(0) as u64
-                } else {
-                    position.saturating_sub(slot.next_fill).max(0) as u64
-                };
-                if coverage < best_coverage {
-                    best_coverage = coverage;
-                    best = Some(index);
-                }
-            }
-            let Some(index) = best else {
-                drop(voices);
-                thread::sleep(IDLE_SLEEP);
-                continue;
-            };
-            let slot = &mut voices[index];
-            let Some((generation, position, reverse)) = coherent(slot) else {
-                drop(voices);
-                thread::sleep(IDLE_SLEEP);
-                continue;
-            };
-            let take = if reverse {
-                let floor = (position - inner.fill_frames as i64).max(0);
-                if slot.next_fill <= floor {
-                    drop(voices);
-                    thread::sleep(IDLE_SLEEP);
-                    continue;
-                }
-                (SEGMENT_FRAMES as i64)
-                    .min(slot.next_fill - floor + 1)
-                    .min(slot.next_fill + 1) as usize
-            } else {
-                let ceiling = (position + inner.fill_frames as i64).min(slot.frames as i64);
-                if slot.next_fill >= ceiling {
-                    drop(voices);
-                    thread::sleep(IDLE_SLEEP);
-                    continue;
-                }
-                (SEGMENT_FRAMES as i64).min(ceiling - slot.next_fill) as usize
-            };
-            scratch.clear();
-            scratch.resize(take, StereoFrame::ZERO);
-            let read_start = if reverse {
-                (slot.next_fill - take as i64 + 1).max(0) as u64
-            } else {
-                slot.next_fill.max(0) as u64
-            };
-            match slot.reader.read_at(read_start, &mut scratch) {
-                Ok(count) if count > 0 => {
-                    if reverse {
-                        // The ring's front must hold the frames the voice
-                        // finishes first, so reverse playback receives the
-                        // segment already descending.
-                        scratch[..count].reverse();
-                    }
-                    let start = if reverse {
-                        read_start as i64 + count as i64 - 1
-                    } else {
-                        read_start as i64
-                    };
-                    if slot
-                        .producer
-                        .push_segment(generation, start, &scratch[..count])
-                    {
-                        slot.next_fill = if reverse {
-                            // The next descending segment's top frame.
-                            start - count as i64
-                        } else {
-                            start + count as i64
-                        };
-                        worked = true;
-                    }
-                }
-                Ok(_) => {}
-                Err(_) => {
-                    // The asset failed its version or checksum validation.
-                    // Back this voice off until it seeks (a new generation)
-                    // or retires.
-                    slot.failed = true;
-                }
-            }
-            rotation = rotation.wrapping_add(1);
-        }
+            Err(_) => return,
+        };
         if !worked {
             thread::sleep(IDLE_SLEEP);
         }
     }
 }
 
-/// Read a voice's published state coherently: the generation must not move
-/// between the reads, otherwise the reader retries on a later round.
-fn coherent(slot: &VoiceSlot) -> Option<(u32, i64, bool)> {
-    let generation = slot.shared.generation.load(Ordering::Acquire);
-    let position = slot.shared.position.load(Ordering::Acquire);
-    let direction = slot.shared.direction.load(Ordering::Acquire) == 1;
-    if generation != slot.shared.generation.load(Ordering::Acquire) {
-        return None;
+fn service_voice(
+    voices: &mut [VoiceSlot],
+    horizon: i64,
+    rotation: &mut usize,
+    scratch: &mut [StereoFrame],
+) -> bool {
+    let count = voices.len();
+    let mut best: Option<(usize, ReadPlan)> = None;
+    for offset in 0..count {
+        let index = (*rotation + offset) % count;
+        let slot = &mut voices[index];
+        let Some(request) = slot.shared.request() else {
+            continue;
+        };
+        let Some(plan) = slot.fill.plan(
+            request,
+            slot.frames as i64,
+            horizon,
+            slot.producer.producer.slots(),
+        ) else {
+            continue;
+        };
+        if best.is_none_or(|(_, current)| plan.coverage < current.coverage) {
+            best = Some((index, plan));
+        }
     }
-    Some((generation, position, direction))
+    let Some((index, plan)) = best else {
+        return false;
+    };
+    *rotation = (index + 1) % count;
+    let slot = &mut voices[index];
+    let scratch = &mut scratch[..plan.take];
+    let count = match slot.reader.read_at(plan.start, scratch) {
+        Ok(count) if count == plan.take => count,
+        _ => {
+            slot.fill.failed = true;
+            return true;
+        }
+    };
+    // A seek could start during the read or just after this check. Reject
+    // observed invalidation here and rely on the consumer's tag in the
+    // latter case. Position can advance without changing the generation.
+    if !slot
+        .shared
+        .request()
+        .is_some_and(|(generation, _, reverse)| {
+            generation == plan.generation && reverse == plan.reverse
+        })
+    {
+        return true;
+    }
+    let start = if plan.reverse {
+        scratch.reverse();
+        plan.start as i64 + count as i64 - 1
+    } else {
+        plan.start as i64
+    };
+    if slot.producer.push_segment(plan.generation, start, scratch) {
+        slot.fill.next = start
+            + if plan.reverse {
+                -(count as i64)
+            } else {
+                count as i64
+            };
+    }
+    true
 }
 
 /// Immutable RAM sampling of a loop seam: frames just before a loop start
@@ -1189,33 +1073,25 @@ impl SeamReader {
         let floor = position.floor();
         let fraction = (position - floor) as f32;
         let index = floor as i64;
-        let low = (index - BRACKET_BEHIND).max(0);
-        if low < self.base || index + BRACKET_AHEAD >= self.base + self.covered {
-            return (StereoFrame::ZERO, SeamStatus::Unavailable);
-        }
-        let offset = (low - self.base) as usize;
-        let at = |frame: i64| -> StereoFrame {
-            let within = frame - low;
-            if within < 0
-                || frame as u64 >= self.frames
-                || (within as usize) >= self.covered as usize
-            {
-                StereoFrame::ZERO
+        let at = |frame: i64| {
+            if frame < 0 || frame as u64 >= self.frames {
+                Some(StereoFrame::ZERO)
             } else {
-                self.window[offset + within as usize]
+                let offset = usize::try_from(frame - self.base).ok()?;
+                self.window.get(offset).copied()
             }
         };
-        if fraction == 0.0 {
-            return (at(index), SeamStatus::Valid);
-        }
-        let (a, b, c, d) = (at(index - 1), at(index), at(index + 1), at(index + 2));
-        (
-            StereoFrame {
-                left: hermite(a.left, b.left, c.left, d.left, fraction),
-                right: hermite(a.right, b.right, c.right, d.right, fraction),
-            },
-            SeamStatus::Valid,
-        )
+        let sampled = if fraction == 0.0 {
+            at(index)
+        } else {
+            at(index - 1)
+                .zip(at(index))
+                .zip(at(index + 1).zip(at(index + 2)))
+                .map(|((a, b), (c, d))| hermite_frame(a, b, c, d, fraction))
+        };
+        sampled.map_or((StereoFrame::ZERO, SeamStatus::Unavailable), |frame| {
+            (frame, SeamStatus::Valid)
+        })
     }
 
     /// First source frame covered by the prepared window.
@@ -1226,5 +1102,61 @@ impl SeamReader {
     /// Frames covered by the prepared window.
     pub fn covered_frames(&self) -> u64 {
         self.covered.max(0) as u64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seek_snapshot_rejects_partially_published_direction_change() {
+        let shared = VoiceShared::new(102, Direction::Forward);
+        assert_eq!(shared.request(), Some((0, 102, false)));
+        // Forward at 103 and reverse at 100 use the same boundary. A
+        // position check alone cannot distinguish the two requests.
+        shared.sequence.store(1, Ordering::SeqCst);
+        assert_eq!(shared.request(), None);
+        shared.position.store(102, Ordering::SeqCst);
+        assert_eq!(shared.request(), None);
+        shared.direction.store(1, Ordering::SeqCst);
+        assert_eq!(shared.request(), None);
+        shared.sequence.store(2, Ordering::SeqCst);
+        assert_eq!(shared.request(), Some((1, 102, true)));
+        shared.publish_seek(2, 1_000, Direction::Forward);
+        assert_eq!(shared.request(), Some((2, 1_000, false)));
+    }
+
+    #[test]
+    fn reader_plans_skip_ineligible_voices_and_rearm_failed_reads_on_seek() {
+        let mut fill = FillCursor {
+            generation: 0,
+            next: 0,
+            failed: false,
+        };
+        let free = SEGMENT_HEADER_BYTES + SEGMENT_FRAMES * 8;
+        let first = fill.plan((0, 0, false), 64_000, 16_000, free).unwrap();
+        assert_eq!(
+            (first.start, first.take, first.coverage),
+            (0, SEGMENT_FRAMES, 0)
+        );
+        fill.next = first.take as i64;
+        assert!(fill.plan((0, 0, false), 64_000, 16_000, 0).is_none());
+        let next = fill.plan((0, 0, false), 64_000, 16_000, free).unwrap();
+        assert_eq!(
+            (next.start, next.coverage),
+            (SEGMENT_FRAMES as u64, SEGMENT_FRAMES as i64)
+        );
+        fill.next = 16_000;
+        assert!(fill.plan((0, 0, false), 16_000, 20_000, free).is_none());
+        fill.failed = true;
+        assert!(fill.plan((0, 1_000, false), 64_000, 16_000, free).is_none());
+        let reverse = fill.plan((1, 7_000, true), 64_000, 16_000, free).unwrap();
+        assert_eq!(
+            (reverse.start, reverse.take, reverse.coverage),
+            (0, 7_001, 0)
+        );
+        fill.next = -1;
+        assert!(fill.plan((1, 6_000, true), 64_000, 16_000, free).is_none());
     }
 }

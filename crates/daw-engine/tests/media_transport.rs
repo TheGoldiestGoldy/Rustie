@@ -260,13 +260,13 @@ impl PacedProducer<'_> {
     /// Push segments while the voice's ring has room within the window.
     fn advance(&mut self, boundary: i64) {
         let horizon = if self.reversed {
-            boundary.saturating_sub(self.window as i64).max(0)
+            (boundary - self.window as i64 + 1).max(0)
         } else {
             boundary.saturating_add(self.window as i64)
         };
         loop {
             let take = if self.reversed {
-                if self.next <= horizon {
+                if self.next < horizon {
                     break;
                 }
                 1_024usize.min((self.next - horizon + 1) as usize)
@@ -291,7 +291,10 @@ impl PacedProducer<'_> {
             } else {
                 self.source[start as usize..start as usize + take].to_vec()
             };
-            if !self.producer.push_segment(self.generation, start, &slice) {
+            if !self
+                .producer
+                .push_segment(self.generation, self.next, &slice)
+            {
                 break;
             }
             self.next = if self.reversed {
@@ -314,11 +317,18 @@ fn manual_producer_full_pass_matches_reference_bit_for_bit() {
     let asset = streamed_asset(&fixture.cache(), &source);
     let transport = MediaTransport::new(RATE);
     let (control, mut voice, producer) = transport.create_idle_voice(&asset, 0, Direction::Forward);
+    voice.prepare_position(0, Direction::Forward).unwrap();
     voice.seek(0, Direction::Forward);
     let expected = asset_pcm(&asset);
     let mut paced = PacedProducer::new(&expected, producer, 0, false, transport.fill_frames());
     paced.generation = voice.generation();
+    paced.next = asset.head().len() as i64;
     paced.advance(voice.published_boundary());
+    assert_eq!(
+        voice.buffered_frames(),
+        0,
+        "the opening block must use the RAM head"
+    );
     let mut assembled = Vec::new();
     let mut blocks = 0;
     let block = 256usize;
@@ -335,7 +345,7 @@ fn manual_producer_full_pass_matches_reference_bit_for_bit() {
         blocks += 1;
         assert!(blocks < 400, "pass did not terminate");
     }
-    // First chunk parity: the opening block equals the cached PCM exactly.
+    // Compare the prepared opening, the head-to-ring handoff, and all refills.
     assert_pcm_eq(&assembled[..block], &expected[..block]);
     assert_pcm_eq(&assembled, &expected);
     assert_eq!(voice.source_frames(), expected.len() as u64);
@@ -421,7 +431,7 @@ fn starvation_counts_one_episode_per_gap_and_recovers_within_step_bound() {
     assert_eq!(voice.underrun_episodes(), 1);
     let step = largest_step(&captured);
     assert!(
-        step <= 0.01 + 1e-6,
+        step <= 0.01,
         "largest recovery step {step} exceeds the -40 dBFS bound"
     );
     transport.shutdown();
@@ -447,7 +457,7 @@ fn seek_into_unfilled_range_fades_in_within_step_bound() {
     // Seek into a range with no data, render a long silence, then supply.
     voice.seek(1_500, Direction::Forward);
     let generation = voice.generation();
-    let mut captured = Vec::new();
+    let mut captured = vec![warmup[63]];
     for _ in 0..2 {
         let mut out = vec![StereoFrame::ZERO; 256];
         let report = voice.fill(&mut out);
@@ -467,15 +477,19 @@ fn seek_into_unfilled_range_fades_in_within_step_bound() {
     assert_eq!(voice.underrun_episodes(), 1);
     let step = largest_step(&captured);
     assert!(
-        step <= 0.01 + 1e-6,
+        step <= 0.01,
         "largest recovery step {step} exceeds the -40 dBFS bound"
     );
-    // Time to the first valid sample after the seek: two silent blocks.
-    let first_audible = captured
-        .iter()
-        .position(|frame| frame.left != 0.0)
-        .expect("recovery frame exists");
-    assert_eq!(first_audible, 512);
+    // The old PCM fades out after the seek. After the scripted 512-frame
+    // refill delay, the first available new frame already contributes.
+    assert!(captured[1].left > 0.0);
+    assert!(
+        captured[129..=512]
+            .iter()
+            .all(|frame| *frame == StereoFrame::ZERO)
+    );
+    assert_ne!(captured[513], StereoFrame::ZERO);
+    eprintln!("seek gap: 512 scripted frames; recovery step {step:.8} FS");
     transport.shutdown();
 }
 
@@ -541,53 +555,29 @@ fn reverse_pass_matches_reversed_reference_bit_for_bit() {
 #[test]
 fn interpolated_reads_match_reference_and_survive_varispeed() {
     let fixture = Fixture::new();
-    let source: Vec<StereoFrame> = (0..4_000)
-        .map(|index| StereoFrame {
-            left: index as f32 * 0.017,
-            right: -(index as f32 * 0.013),
-        })
-        .collect();
-    let asset = streamed_asset(&fixture.cache(), &source);
+    let asset = streamed_asset(&fixture.cache(), &source_of(4_000, signal));
     let transport = MediaTransport::new(RATE);
-    let (_control, mut voice, mut producer) =
-        transport.create_idle_voice(&asset, 0, Direction::Forward);
-    voice.seek(0, Direction::Forward);
     let expected = asset_pcm(&asset);
-    // Supply the whole source in segments; it fits the two-second ring.
-    let generation = voice.generation();
-    let mut next = 0i64;
-    while next < expected.len() as i64 {
-        let take = 1_024usize.min((expected.len() as i64 - next) as usize);
-        let slice: Vec<StereoFrame> = expected[next as usize..next as usize + take].to_vec();
-        assert!(producer.push_segment(generation, next, &slice));
-        next += take as i64;
-    }
-    let rates = [1.0f64, 0.05, 0.7, 4.0];
-    for rate in rates {
-        // A fresh voice per rate: positions advance monotonically within a
-        // voice, so every sweep starts over like a new clip render.
-        let (_sweep_control, mut voice, producer) =
-            transport.create_idle_voice(&asset, 2_000, Direction::Forward);
-        voice.seek(2_000, Direction::Forward);
-        let mut producer = producer;
-        let mut next = 1_999i64;
-        while next < expected.len() as i64 {
-            let take = 1_024usize.min((expected.len() as i64 - next) as usize);
-            let slice: Vec<StereoFrame> = expected[next as usize..next as usize + take].to_vec();
-            assert!(producer.push_segment(voice.generation(), next, &slice));
-            next += take as i64;
-        }
-        let mut position = 2_000.0f64;
-        let mut checked = 0;
-        while position + rate * 4.0 < expected.len() as f64 - 8.0 && checked < 4_096 {
-            voice.advance_to(position);
-            if let FrameStatus::Valid(frame) = voice.frame_at(position) {
-                assert_eq!(frame, reference_read(&expected, position), "rate {rate}");
-                checked += 1;
+    for direction in [Direction::Forward, Direction::Reverse] {
+        let reverse = direction == Direction::Reverse;
+        let start = if reverse { 3_900 } else { 100 };
+        for rate in [1.0, 0.05, 0.7, 4.0] {
+            let (_control, mut voice, producer) =
+                transport.create_idle_voice(&asset, start, direction);
+            let mut paced = PacedProducer::new(&expected, producer, start, reverse, 16_000);
+            paced.advance(voice.published_boundary());
+            for index in 0..768 {
+                let position = start as f64 + f64::from(index) * if reverse { -rate } else { rate };
+                if index % 64 == 0 {
+                    voice.advance_to(position);
+                }
+                assert_eq!(
+                    voice.frame_at(position),
+                    FrameStatus::Valid(reference_read(&expected, position)),
+                    "{direction:?} rate {rate} at {position}"
+                );
             }
-            position += rate * 3.0;
         }
-        assert!(checked > 0, "rate {rate} produced no valid frames");
     }
     // Boundary and direct-path checks on a fresh voice with ascending
     // positions, including the first frame bracket that reads zero
@@ -825,7 +815,7 @@ fn reader_thread_reverse_fill_matches_reversed_reference() {
 #[test]
 fn reader_thread_survives_cache_corruption_with_underruns() {
     let fixture = Fixture::new();
-    let source = source_of(16_000, signal);
+    let source = source_of(32_000, signal);
     let asset = streamed_asset(&fixture.cache(), &source);
     let transport = MediaTransport::new(RATE);
     let (_control, mut voice) = transport
@@ -839,7 +829,7 @@ fn reader_thread_survives_cache_corruption_with_underruns() {
     // verification, back off and leave the voice to count underruns.
     let pcm = cache_file(&fixture.cache(), "f32");
     let mut file = fs::OpenOptions::new().write(true).open(&pcm).unwrap();
-    file.seek(std::io::SeekFrom::Start(15_000 * 8)).unwrap();
+    file.seek(std::io::SeekFrom::Start(20_000 * 8)).unwrap();
     file.write_all(&[0xAA]).unwrap();
     drop(file);
 
@@ -856,12 +846,12 @@ fn reader_thread_survives_cache_corruption_with_underruns() {
     }
     // A seek bumps the generation and retries; corruption still fails, so
     // the voice starves instead of returning wrong data.
-    voice.seek(8_000, Direction::Forward);
+    voice.seek(20_000, Direction::Forward);
     let before = voice.underrun_episodes();
     let mut starved = vec![StereoFrame::ZERO; 256];
     let report = voice.fill(&mut starved);
     assert!(
-        report.silent >= 250,
+        report.silent == 256,
         "no data may arrive from a corrupt cache"
     );
     assert!(voice.underrun_episodes() > before);
@@ -898,4 +888,234 @@ fn retired_voices_are_reclaimed_and_survivors_continue() {
     assert_eq!(voice_second.fill(&mut out).valid, 256);
     assert_pcm_eq(&out, &asset_pcm(&asset)[1_000..1_256]);
     transport.shutdown();
+}
+
+#[test]
+fn reverse_interpolation_crosses_segment_boundaries_without_losing_overlap() {
+    let fixture = Fixture::new();
+    let asset = streamed_asset(&fixture.cache(), &source_of(4_000, signal));
+    let pcm = asset_pcm(&asset);
+    let transport = MediaTransport::new(RATE);
+    let (_control, mut voice, mut producer) =
+        transport.create_idle_voice(&asset, 2_000, Direction::Reverse);
+    for top in (1_803..=2_002).rev().step_by(5) {
+        let span: Vec<_> = (top - 4..=top).rev().map(|index| pcm[index]).collect();
+        assert!(producer.push_segment(voice.generation(), top as i64, &span));
+    }
+    voice.advance_to(2_000.0);
+    for step in 0..250 {
+        let position = 2_000.0 - f64::from(step) * 0.7;
+        assert_eq!(
+            voice.frame_at(position),
+            FrameStatus::Valid(reference_read(&pcm, position)),
+            "reverse position {position}"
+        );
+    }
+}
+
+#[test]
+fn starvation_step_bound_includes_the_previous_render_block() {
+    let fixture = Fixture::new();
+    let asset = streamed_asset(&fixture.cache(), &source_of(1_000, constant));
+    let pcm = asset_pcm(&asset);
+    let transport = MediaTransport::new(RATE);
+    let (_control, mut voice, mut producer) =
+        transport.create_idle_voice(&asset, 0, Direction::Forward);
+    assert!(producer.push_segment(voice.generation(), 0, &pcm[..64]));
+    let mut previous = [StereoFrame::ZERO; 64];
+    assert_eq!(voice.fill(&mut previous).valid, 64);
+    let mut gap = [StereoFrame::ZERO; 128];
+    assert!(voice.fill(&mut gap).episode);
+    let mut captured = vec![previous[63]];
+    captured.extend(gap);
+    let step = largest_step(&captured);
+    assert!(step <= 0.01, "cross-block recovery step {step}");
+}
+
+#[test]
+fn full_or_eof_voice_does_not_prevent_later_voice_from_filling() {
+    for length in [12_000, 32_000] {
+        let fixture = Fixture::new();
+        let asset = streamed_asset(&fixture.cache(), &source_of(length, signal));
+        let transport = MediaTransport::new(RATE);
+        let target = (length as u64).min(transport.fill_frames());
+        let (_first_control, mut first) = transport
+            .create_voice(&asset, 0, Direction::Forward)
+            .unwrap();
+        wait_for_buffered(&mut first, target);
+        let (_second_control, mut second) = transport
+            .create_voice(&asset, 0, Direction::Forward)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while second.buffered_frames() < target && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            second.buffered_frames(),
+            target,
+            "first voice stalled the reader"
+        );
+    }
+}
+
+#[test]
+fn stale_cleanup_budget_is_shared_by_the_whole_block() {
+    let fixture = Fixture::new();
+    let asset = streamed_asset(&fixture.cache(), &source_of(1_000, constant));
+    let pcm = asset_pcm(&asset);
+    let transport = MediaTransport::new(RATE);
+    let (_control, mut voice, mut producer) =
+        transport.create_idle_voice(&asset, 0, Direction::Forward);
+    for frame in 0..80 {
+        assert!(producer.push_segment(voice.generation(), frame, &pcm[..1]));
+    }
+    voice.seek(0, Direction::Forward);
+    assert!(producer.push_segment(voice.generation(), 0, &pcm[..256]));
+    let mut block = [StereoFrame::ZERO; 16];
+    assert_eq!(voice.fill(&mut block).valid, 0);
+    assert_eq!(voice.fill(&mut block).valid, 0);
+    assert_eq!(voice.fill(&mut block).valid, 16);
+}
+
+#[test]
+fn prepared_window_to_ring_parity_with_mixed_interpolation_brackets() {
+    let fixture = Fixture::new();
+    let asset = streamed_asset(&fixture.cache(), &source_of(40_000, signal));
+    let pcm = asset_pcm(&asset);
+    let transport = MediaTransport::new(RATE);
+    let span = asset.head().len();
+
+    for direction in [Direction::Forward, Direction::Reverse] {
+        let reverse = direction == Direction::Reverse;
+        let start = if reverse { 30_000 } else { span as u64 - 9 };
+        let (_control, mut voice, mut producer) =
+            transport.create_idle_voice(&asset, 0, Direction::Forward);
+        let offset = if reverse { start } else { 0 };
+        voice.prepare_position(offset, direction).unwrap();
+        voice.seek(start, direction);
+        let generation = voice.generation();
+        let boundary = if reverse {
+            start as usize + 3 - span
+        } else {
+            span
+        };
+        // File frames overlap neither prepared window. Brackets must pick
+        // the right source for each sample, including the first mixed one.
+        if reverse {
+            let tail: Vec<_> = (boundary - 512..boundary)
+                .rev()
+                .map(|index| pcm[index])
+                .collect();
+            assert!(producer.push_segment(generation, boundary as i64 - 1, &tail));
+        } else {
+            assert!(producer.push_segment(
+                generation,
+                boundary as i64,
+                &pcm[boundary..boundary + 512]
+            ));
+        }
+        let count = if reverse { span + 100 } else { 80 };
+        for index in 0..count {
+            let position = start as f64 + index as f64 * if reverse { -0.999 } else { 0.7 };
+            if index % 64 == 0 {
+                voice.advance_to(position);
+            }
+            assert_eq!(
+                voice.frame_at(position),
+                FrameStatus::Valid(reference_read(&pcm, position))
+            );
+        }
+        assert_eq!(voice.underrun_episodes(), 0);
+    }
+}
+
+#[test]
+fn repeated_direction_seeks_with_full_ring_and_late_reads_use_prepared_pcm() {
+    let fixture = Fixture::new();
+    let asset = streamed_asset(&fixture.cache(), &source_of(45_000, signal));
+    let pcm = asset_pcm(&asset);
+    let transport = MediaTransport::new(RATE);
+    let (_control, mut voice, mut producer) =
+        transport.create_idle_voice(&asset, 0, Direction::Forward);
+    let wrong = vec![
+        StereoFrame {
+            left: 5.0,
+            right: -5.0
+        };
+        8_192
+    ];
+    let first_generation = voice.generation();
+    assert!(producer.push_segment(first_generation, 0, &wrong));
+    assert!(producer.push_segment(first_generation, 8_192, &wrong));
+    assert!(!producer.push_segment(first_generation, 16_384, &wrong));
+    voice.prepare_position(30_000, Direction::Reverse).unwrap();
+    voice.seek(20_000, Direction::Forward);
+    let superseded = voice.generation();
+    voice.seek(30_000, Direction::Reverse);
+    let mut block = [StereoFrame::ZERO; 128];
+    // Two old full segments are reclaimed within the shared block budget.
+    assert_no_alloc(|| {
+        assert_eq!(voice.fill(&mut block).valid, 128);
+        for (index, frame) in block.iter().enumerate() {
+            assert_eq!(*frame, pcm[30_000 - index]);
+        }
+    });
+    let cursor = 29_872i64;
+    assert!(producer.push_segment(superseded, cursor + 2, &wrong));
+    assert_eq!(voice.fill(&mut block).valid, 128);
+    for (index, frame) in block.iter().enumerate() {
+        assert_eq!(*frame, pcm[cursor as usize - index]);
+    }
+    assert_eq!(voice.underrun_episodes(), 0);
+}
+
+#[test]
+fn varispeed_short_gap_and_sign_changing_seek_are_continuous_across_blocks() {
+    let fixture = Fixture::new();
+    let source = source_of(2_000, |index| {
+        if index < 1_000 {
+            constant(index)
+        } else {
+            StereoFrame {
+                left: -1.0,
+                right: 1.0,
+            }
+        }
+    });
+    let asset = streamed_asset(&fixture.cache(), &source);
+    let pcm = asset_pcm(&asset);
+    let transport = MediaTransport::new(RATE);
+    let (_control, mut voice, mut producer) =
+        transport.create_idle_voice(&asset, 200, Direction::Forward);
+    assert!(producer.push_segment(0, 199, &pcm[199..225]));
+    voice.advance_to(200.0);
+    let FrameStatus::Valid(warm) = voice.frame_at(220.5) else {
+        panic!("warm PCM missing")
+    };
+    let mut captured = vec![warm];
+    voice.advance_to(230.5);
+    for index in 0..3 {
+        let FrameStatus::Unavailable(tail) = voice.frame_at(230.5 + f64::from(index) * 0.5) else {
+            panic!("expected disk gap")
+        };
+        captured.push(tail);
+    }
+    assert_eq!(voice.underrun_episodes(), 1);
+    voice.seek(1_500, Direction::Reverse);
+    let reverse: Vec<_> = (1_300..=1_502).rev().map(|index| pcm[index]).collect();
+    assert!(producer.push_segment(voice.generation(), 1_502, &reverse));
+    for index in 0..240 {
+        let position = 1_500.0 - f64::from(index) * 0.5;
+        if index % 32 == 0 {
+            voice.advance_to(position);
+        }
+        let FrameStatus::Valid(frame) = voice.frame_at(position) else {
+            panic!("seek PCM missing")
+        };
+        captured.push(frame);
+    }
+    assert_eq!(captured.last(), Some(&pcm[1_400]));
+    let step = largest_step(&captured);
+    assert!(step <= 0.01, "varispeed recovery step {step}");
+    eprintln!("varispeed cross-block gap and reverse seek: recovery step {step:.8} FS");
 }
