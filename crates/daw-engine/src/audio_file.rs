@@ -190,9 +190,23 @@ pub(crate) fn decode_open_file_to_chunks(
     if input_rate == 0 {
         return Err(AudioLoadError::InvalidSampleRate);
     }
+    let mut params = std::borrow::Cow::Borrowed(&track.codec_params);
+    let flac = params.codec == symphonia::core::codecs::CODEC_TYPE_FLAC;
+    if flac {
+        // Let the FLAC decoder supply only STREAMINFO's optional sample
+        // count, even if its enclosing container provides a duration estimate.
+        params.to_mut().n_frames = None;
+    }
     let mut decoder = get_codecs()
-        .make(&track.codec_params, &DecoderOptions::default())
+        .make(&params, &DecoderOptions::default())
         .map_err(|error| AudioLoadError::Decode(error.to_string()))?;
+    // Symphonia's RIFF/AIFF and uncompressed CAF readers derive n_frames
+    // from complete fixed-size blocks. Other demuxers may use container ticks.
+    let expected_input = if flac || params.frames_per_block.is_some() {
+        decoder.codec_params().n_frames
+    } else {
+        None
+    };
     let mut resampler = if input_rate == project_sample_rate {
         None
     } else {
@@ -310,6 +324,13 @@ pub(crate) fn decode_open_file_to_chunks(
             // Same-rate packets are bounded by the decoder packet size.
             consume(&frames)?;
         }
+    }
+    if let Some(expected) = expected_input
+        && input_frames != expected
+    {
+        return Err(AudioLoadError::Decode(format!(
+            "source declared {expected} frames but decoded {input_frames}"
+        )));
     }
     if input_frames == 0 {
         return Err(AudioLoadError::Empty);

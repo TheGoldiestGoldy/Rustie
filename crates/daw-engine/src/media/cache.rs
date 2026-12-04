@@ -21,7 +21,7 @@ use super::{AssetId, PeakFile, ResidentAsset, peaks};
 const HEAD_SECONDS: u64 = 2;
 const RESIDENT_SECONDS: u32 = 30;
 pub(super) const IO_BYTES: usize = 64 * 1024;
-const MANIFEST_MAGIC: &[u8; 4] = b"RMC2";
+const MANIFEST_MAGIC: &[u8; 4] = b"RMC3";
 const MANIFEST_BYTES: usize = 112;
 
 #[derive(Debug)]
@@ -61,24 +61,28 @@ pub struct StreamedAsset {
     frames: u64,
     pcm: Arc<CheckedPcm>,
     publication: CacheVersions,
-    prepared: Arc<PreparedWindows>,
+    head: Arc<SampleWindow>,
     peaks: PeakFile,
 }
 
 #[derive(Debug)]
 struct PreparedWindows {
-    head: Arc<SampleWindow>,
     windows: Mutex<HashMap<u64, Weak<SampleWindow>>>,
 }
 
 /// A prepared immutable span of stereo PCM. The buffer drops with the last
 /// strong handle even when a sharing table still retains a weak entry.
 #[derive(Debug)]
-pub struct SampleWindow(Box<[StereoFrame]>);
+pub struct SampleWindow {
+    frames: Box<[StereoFrame]>,
+    // Each live window keeps its per-asset index discoverable across reloads.
+    // The index holds only weak references back to the windows.
+    prepared: Arc<PreparedWindows>,
+}
 
 impl SampleWindow {
     pub fn frames(&self) -> &[StereoFrame] {
-        &self.0
+        &self.frames
     }
 }
 
@@ -98,36 +102,21 @@ impl StreamedAsset {
         peaks: PeakFile,
         publication: CacheVersions,
     ) -> io::Result<Self> {
-        static PREPARED: OnceLock<Mutex<HashMap<AssetId, Weak<PreparedWindows>>>> = OnceLock::new();
         let pcm = Arc::new(pcm);
-        let mut prepared = PREPARED
-            .get_or_init(Mutex::default)
-            .lock()
-            .map_err(|_| io::Error::other("poisoned shared media windows"))?;
-        let windows = if let Some(windows) = prepared.get(&id).and_then(Weak::upgrade) {
-            windows
-        } else {
-            let head = read_window(&pcm, frames, 0, id.sample_rate)?;
-            let windows = Arc::new(PreparedWindows {
-                head,
-                windows: Mutex::default(),
-            });
-            prepared.retain(|_, entry| entry.strong_count() > 0);
-            prepared.insert(id, Arc::downgrade(&windows));
-            windows
-        };
+        let prepared = PreparedWindows::for_asset(id)?;
+        let head = prepared.window(&pcm, frames, 0, id.sample_rate)?;
         Ok(Self {
             id,
             frames,
             pcm,
             publication,
-            prepared: windows,
+            head,
             peaks,
         })
     }
 
     pub fn head(&self) -> &Arc<SampleWindow> {
-        &self.prepared.head
+        &self.head
     }
 
     pub fn peaks(&self) -> &PeakFile {
@@ -141,37 +130,27 @@ impl StreamedAsset {
             return Ok(None);
         }
         self.pcm.verify_version()?;
-        if start == 0 {
-            return Ok(Some(Arc::clone(self.head())));
-        }
-        let mut windows = self
+        self.head
             .prepared
-            .windows
-            .lock()
-            .map_err(|_| io::Error::other("poisoned media windows"))?;
-        if let Some(window) = windows.get(&start).and_then(Weak::upgrade) {
-            return Ok(Some(window));
-        }
-        windows.retain(|_, window| window.strong_count() > 0);
-        let window = read_window(&self.pcm, self.frames, start, self.id.sample_rate)?;
-        windows.insert(start, Arc::downgrade(&window));
-        Ok(Some(window))
+            .window(&self.pcm, self.frames, start, self.id.sample_rate)
+            .map(Some)
     }
 
     fn retained_pcm_bytes(&self) -> io::Result<usize> {
         let windows = self
+            .head
             .prepared
             .windows
             .lock()
             .map_err(|_| io::Error::other("poisoned media windows"))?;
-        windows.values().filter_map(Weak::upgrade).try_fold(
-            std::mem::size_of_val(self.head().frames()),
-            |total, window| {
+        windows
+            .values()
+            .filter_map(Weak::upgrade)
+            .try_fold(0usize, |total, window| {
                 total
                     .checked_add(std::mem::size_of_val(window.frames()))
                     .ok_or_else(|| io::Error::other("media window size overflow"))
-            },
-        )
+            })
     }
 
     /// Open an independent blocking reader for offline/control use. The file
@@ -182,20 +161,53 @@ impl StreamedAsset {
     }
 }
 
-fn read_window(
-    pcm: &Arc<CheckedPcm>,
-    frames: u64,
-    start: u64,
-    sample_rate: NonZeroU32,
-) -> io::Result<Arc<SampleWindow>> {
-    let count = frames
-        .saturating_sub(start)
-        .min(HEAD_SECONDS * u64::from(sample_rate.get()));
-    let count =
-        usize::try_from(count).map_err(|_| invalid_cache("media window exceeds address space"))?;
-    let mut window = vec![StereoFrame::ZERO; count];
-    BlockingReader::new(Arc::clone(pcm)).read_at(start, &mut window)?;
-    Ok(Arc::new(SampleWindow(window.into_boxed_slice())))
+impl PreparedWindows {
+    fn for_asset(id: AssetId) -> io::Result<Arc<Self>> {
+        static PREPARED: OnceLock<Mutex<HashMap<AssetId, Weak<PreparedWindows>>>> = OnceLock::new();
+        let mut prepared = PREPARED
+            .get_or_init(Mutex::default)
+            .lock()
+            .map_err(|_| io::Error::other("poisoned shared media windows"))?;
+        if let Some(index) = prepared.get(&id).and_then(Weak::upgrade) {
+            return Ok(index);
+        }
+        prepared.retain(|_, entry| entry.strong_count() > 0);
+        let index = Arc::new(Self {
+            windows: Mutex::default(),
+        });
+        prepared.insert(id, Arc::downgrade(&index));
+        Ok(index)
+    }
+
+    fn window(
+        self: &Arc<Self>,
+        pcm: &Arc<CheckedPcm>,
+        frames: u64,
+        start: u64,
+        sample_rate: NonZeroU32,
+    ) -> io::Result<Arc<SampleWindow>> {
+        let mut windows = self
+            .windows
+            .lock()
+            .map_err(|_| io::Error::other("poisoned media windows"))?;
+        if let Some(window) = windows.get(&start).and_then(Weak::upgrade) {
+            return Ok(window);
+        }
+        windows.retain(|_, window| window.strong_count() > 0);
+        let count = frames
+            .saturating_sub(start)
+            .min(HEAD_SECONDS * u64::from(sample_rate.get()));
+        let count = usize::try_from(count)
+            .map_err(|_| invalid_cache("media window exceeds address space"))?;
+        let mut frames = vec![StereoFrame::ZERO; count];
+        BlockingReader::new(Arc::clone(pcm)).read_at(start, &mut frames)?;
+        let window = Arc::new(SampleWindow {
+            frames: frames.into_boxed_slice(),
+            prepared: Arc::clone(self),
+        });
+        windows.insert(start, Arc::downgrade(&window));
+        Ok(window)
+    }
 }
 
 pub(super) fn read_pcm(
@@ -305,7 +317,7 @@ impl MediaLoader {
                 unreachable!("legacy decoder only returns resident samples");
             };
             source.verify(path)?;
-            AudioAsset::Resident(share_resident(source.id, frames)?)
+            AudioAsset::Resident(ResidentAsset::from_decoded(source.id, frames))
         };
         let asset = Arc::new(asset);
         self.assets.retain(|_, asset| asset.strong_count() > 0);
@@ -367,30 +379,15 @@ impl MediaLoader {
         )?;
         source.verify(path)?;
         let Some(pending) = pending else {
-            return Ok(AudioAsset::Resident(share_resident(
+            return Ok(AudioAsset::Resident(ResidentAsset::from_decoded(
                 source.id,
                 candidate.into(),
-            )?));
+            )));
         };
         Ok(AudioAsset::Streamed(Arc::new(
             pending.finish(frames, source, path, &files)?,
         )))
     }
-}
-
-fn share_resident(id: AssetId, frames: Arc<[StereoFrame]>) -> io::Result<Arc<ResidentAsset>> {
-    static RESIDENT: OnceLock<Mutex<HashMap<AssetId, Weak<ResidentAsset>>>> = OnceLock::new();
-    let mut assets = RESIDENT
-        .get_or_init(Mutex::default)
-        .lock()
-        .map_err(|_| io::Error::other("poisoned shared resident media"))?;
-    if let Some(existing) = assets.get(&id).and_then(Weak::upgrade) {
-        return Ok(existing);
-    }
-    let asset = Arc::new(ResidentAsset { id, frames });
-    assets.retain(|_, entry| entry.strong_count() > 0);
-    assets.insert(id, Arc::downgrade(&asset));
-    Ok(asset)
 }
 
 struct SourceFile {

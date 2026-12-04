@@ -33,8 +33,14 @@ UI / control thread
   rate. A per-key file lock serializes validation and immutable-file replacement.
   The manifest is published last and binds the PCM block checksums and peak
   digest. Warm loads check the files without invoking the decoder.
+  The RMC3 manifest requires a decode on first use of an older cache.
+  Before publication the chunked decoder checks the input frame count for
+  fixed-block sources such as WAV and for FLAC with a count in STREAMINFO.
+  Sources with unknown duration can end at EOF.
 - Streamed handles across loaders share a two-second head and live offset
-  windows. They offer checksummed blocking PCM reads and on-disk waveform
+  windows. A clip holding a window can release its stream and reuse the same
+  allocation on reload. Resident accounting keeps the registered allocation
+  available for reuse until removal. Streamed handles offer checksummed blocking PCM reads and on-disk waveform
   peaks at 256 frames per bucket with fourfold mip levels. These APIs run off
   the audio callback.
   Arrangement, Session, waveform drawing, recording and export still use the

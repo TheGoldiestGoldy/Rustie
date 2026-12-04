@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 
 use daw_engine::audio_file::AudioLoadError;
-use daw_engine::media::{AudioAsset, MediaLoader, Peak, StreamedAsset};
+use daw_engine::media::{AudioAsset, MediaLoader, Peak, ResidentMemory, StreamedAsset};
 use daw_engine::{Source, StereoFrame, decode_to_source};
 
 struct Fixture(PathBuf);
@@ -96,10 +96,19 @@ fn cached_pcm_matches_legacy_in_both_rate_directions_and_at_original_rate() {
         (44_100, 48_000, 2),
         (48_000, 44_100, 2),
     ] {
-        for frames in [1, 4096, 4097, 12_345] {
+        // Rubato rounds nominal 4096-frame blocks to a whole rate-ratio unit.
+        use rubato::Resampler;
+        let block = rubato::FftFixedInOut::<f32>::new(input as usize, output as usize, 4096, 2)
+            .unwrap()
+            .input_frames_next();
+        for frames in [1, 4096, 4097, 12_345]
+            .into_iter()
+            .chain((input != output).then_some(block))
+        {
             wave(&source, input, channels, frames);
             let expected = legacy(&source, output);
             let asset = loader.load(&source, output).unwrap();
+            assert_eq!(asset.frame_count(), expected.len() as u64);
             let mut reader = stream(&asset).blocking_reader().unwrap();
             let mut actual = vec![StereoFrame::ZERO; expected.len()];
             assert_eq!(reader.read_at(0, &mut actual).unwrap(), actual.len());
@@ -150,6 +159,147 @@ fn short_assets_and_disabled_streaming_use_resident_frames() {
     };
     assert_pcm_eq(&asset.frames, &legacy(&source, 8_000));
     assert!(!disabled_root.exists());
+}
+
+#[test]
+fn repair_registered_resident_frames_survive_wrapper_drop() {
+    let fixture = Fixture::new();
+    let source = fixture.0.join("registered.wav");
+    wave(&source, 8_000, 2, 1_003);
+    let load = || {
+        MediaLoader::new(fixture.cache(), true)
+            .load(&source, 8_000)
+            .unwrap()
+    };
+    let mut memory = ResidentMemory::new();
+    let original = {
+        let asset = load();
+        let AudioAsset::Resident(resident) = asset.as_ref() else {
+            unreachable!()
+        };
+        memory.register(resident).unwrap();
+        Arc::downgrade(&resident.frames)
+    };
+    let asset = load();
+    let AudioAsset::Resident(resident) = asset.as_ref() else {
+        unreachable!()
+    };
+    memory.register(resident).unwrap();
+    assert!(Arc::ptr_eq(&original.upgrade().unwrap(), &resident.frames));
+    assert_eq!(memory.bytes(), 1_003 * 8);
+    assert!(memory.remove(&resident.id));
+    drop(asset);
+    assert!(original.upgrade().is_none());
+}
+
+#[test]
+fn repair_live_windows_survive_stream_drop() {
+    let fixture = Fixture::new();
+    let source = fixture.0.join("held-window.wav");
+    wave(&source, 8_000, 2, 22_003);
+    let load = || {
+        MediaLoader::new(fixture.cache(), true)
+            .with_resident_threshold(0)
+            .load(&source, 8_000)
+            .unwrap()
+    };
+    let first = load();
+    let old_head = Arc::downgrade(stream(&first).head());
+    let tail = stream(&first).prepare_window(20_000).unwrap().unwrap();
+    drop(first);
+    assert!(old_head.upgrade().is_none());
+    let second = load();
+    assert_eq!(second.retained_pcm_bytes().unwrap(), (16_000 + 2_003) * 8);
+    assert!(Arc::ptr_eq(
+        &tail,
+        &stream(&second).prepare_window(20_000).unwrap().unwrap()
+    ));
+    let head = Arc::clone(stream(&second).head());
+    let weak_tail = Arc::downgrade(&tail);
+    drop((tail, second));
+    assert!(weak_tail.upgrade().is_none());
+    let third = load();
+    assert!(Arc::ptr_eq(&head, stream(&third).head()));
+    assert_eq!(third.retained_pcm_bytes().unwrap(), 16_000 * 8);
+}
+
+#[test]
+fn repair_truncated_wave_after_complete_packets_never_publishes() {
+    let fixture = Fixture::new();
+    let source = fixture.0.join("short-data.wav");
+    wave(&source, 8_000, 1, 24_000);
+    let file = OpenOptions::new().write(true).open(&source).unwrap();
+    file.set_len(file.metadata().unwrap().len() - 3_000)
+        .unwrap();
+    // Complete packets still cross the one-second threshold in the legacy decoder.
+    let prefix = legacy(&source, 8_000);
+    assert!((8_000..24_000).contains(&prefix.len()));
+    let fallback = MediaLoader::new(fixture.cache(), false)
+        .load(&source, 8_000)
+        .unwrap();
+    let AudioAsset::Resident(resident) = fallback.as_ref() else {
+        unreachable!()
+    };
+    assert_pcm_eq(&resident.frames, &prefix);
+    for _ in 0..2 {
+        let mut loader = MediaLoader::new(fixture.cache(), true).with_resident_threshold(1);
+        assert!(loader.load(&source, 8_000).is_err());
+        assert_eq!(loader.decoder_calls(), 1);
+        assert!(fs::read_dir(fixture.cache()).unwrap().all(|e| {
+            e.unwrap()
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "lock")
+        }));
+    }
+}
+
+#[test]
+fn repair_pre_length_check_manifest_requires_a_new_decode() {
+    let fixture = Fixture::new();
+    let source = fixture.0.join("older-format.wav");
+    wave(&source, 8_000, 2, 1_007);
+    let load = || {
+        let mut loader = MediaLoader::new(fixture.cache(), true).with_resident_threshold(0);
+        let asset = loader.load(&source, 8_000).unwrap();
+        assert_pcm_eq(stream(&asset).head(), &legacy(&source, 8_000));
+        loader.decoder_calls()
+    };
+    assert_eq!(load(), 1);
+    OpenOptions::new()
+        .write(true)
+        .open(cache_file(&fixture.cache(), "meta"))
+        .unwrap()
+        .write_all(b"RMC2")
+        .unwrap();
+    assert_eq!(load(), 1);
+    assert_eq!(load(), 0);
+}
+
+#[test]
+fn repair_flac_uses_declared_sample_count_when_available() {
+    let fixture = Fixture::new();
+    let source = fixture.0.join("unknown.flac");
+    // STREAMINFO for 8 kHz mono 16-bit audio. Zero total samples means unknown.
+    let mut bytes = b"fLaC".to_vec();
+    bytes.extend_from_slice(&[0x80, 0, 0, 34, 0x10, 0, 0x10, 0, 0, 0, 0, 0, 0, 0]);
+    bytes.extend_from_slice(&[0x01, 0xf4, 0x00, 0xf0, 0, 0, 0, 0]);
+    bytes.extend_from_slice(&[0; 16]); // optional MD5
+    // A single constant subframe with 4096 samples of digital silence.
+    bytes.extend_from_slice(&[0xff, 0xf8, 0xc4, 8, 0, 4, 0, 0, 0, 0xf8, 0x54]);
+    fs::write(&source, &bytes).unwrap();
+    let mut loader = MediaLoader::new(fixture.cache(), true).with_resident_threshold(0);
+    let asset = loader.load(&source, 8_000).unwrap();
+    assert_eq!(asset.frame_count(), 4096);
+    assert_pcm_eq(stream(&asset).head(), &legacy(&source, 8_000));
+    // Declare twice the physical sample count in STREAMINFO.
+    bytes[22..26].copy_from_slice(&8192_u32.to_be_bytes());
+    fs::write(&source, bytes).unwrap();
+    let err = loader.load(&source, 8_000).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("declared 8192 frames but decoded 4096")
+    );
 }
 
 #[test]

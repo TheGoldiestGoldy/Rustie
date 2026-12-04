@@ -1,5 +1,102 @@
 # Cube 24B media cache
 
+## Resume handoff — source length and retained PCM, 4 December 2026
+
+**Checkpoint blocked on Git metadata.** The repair is in the working tree of
+`cube/24B`, based on clean `649e83c03e123a01a614100c91948085ba4d5327`.
+The original 24A base is `684762ff0695ea05d9962f42b18935b8c2a5616a`.
+
+### 1. Implementation
+
+- `crates/daw-engine/src/audio_file.rs` checks the total **decoded input**
+  against the fixed-block demuxer's frame count or FLAC STREAMINFO's optional
+  sample count before completing a chunked load. Symphonia also uses EOF to
+  signal a normal end. Duration estimates from other demuxers cannot establish
+  truncation. Disabled streaming continues to call the original decoder.
+- `crates/daw-engine/src/media/cache.rs` advances the manifest to RMC3.
+  A valid RMC2 payload still requires a new decode. Each live `SampleWindow`
+  owns its per-asset lookup table, which holds weak links back to the windows.
+  An offset can outlive the stream while its unused head is freed.
+- `crates/daw-engine/src/media/mod.rs` makes resident registration retain the
+  shared handle for the caller's exact frame allocation. Decoded PCM can reuse a
+  registration only when the identity and sample bits match. The weak index
+  points to the small owner object so it cannot pin an idle PCM slice.
+- `crates/daw-engine/tests/media_cache.rs` adds five regressions and extends
+  cache-reader parity to Rubato's actual input block in both conversion directions.
+
+### 2. Observable behavior
+
+A mono fixture declared 24,000 frames at 8 kHz and was shortened after complete
+packets had crossed the one-second threshold. Two fresh enabled loads failed
+and left only the per-key lock. Disabled streaming returned the legacy PCM
+prefix bit for bit. A FLAC fixture with no total delivered all 4,096 frames.
+Declaring 8,192 in the same fixture produced a frame-count error.
+
+Registering a reloaded resident reused its original allocation. A retained
+2,003-frame offset window was still counted and reused after dropping the
+stream. A separately retained head was also reused. Cache-reader tests compare
+both channels and the output length against the resident decoder at the
+4,116-frame 44.1→48 kHz and 4,160-frame 48→44.1 kHz input boundaries.
+
+### 3. Verification
+
+The exact commands, outputs and exit codes for this repair are in
+`target/cube-24b-validation/declared-length-and-sharing/`. The source manifest
+covers the six Rust source/test files in the original stage diff and Cargo.lock.
+Commands use Rust 1.97.0, the worktree target and one Cargo job. Workspace tests
+ran under Xvfb with llvmpipe and the Mesa EGL vendor file.
+
+| Check | Result on the edited source |
+| --- | --- |
+| New regressions | Four failures and one pass before repair (101). All five passed after repair (0). |
+| Media unit tests | 7 passed, 1 ignored |
+| Media cache integration | 17 passed, 1 ignored |
+| Explicit 96 kHz decoder beyond the resident cap | 1 passed |
+| Workspace | 728 → 733 passed, 0 failed, 19 ignored |
+| Formatting and strict workspace Clippy | Both passed |
+| Explicit 20-minute cache and release realtime allocation tests | 1 and 37 passed respectively |
+| Source manifest and whitespace | All 7 hashes matched. Base-to-HEAD and base-to-working-tree diffs passed. |
+
+The 57,600,000-frame release fixture retained 1,536,000 PCM bytes including
+a 768,000-byte head and a 768,000-byte midpoint window. The classification
+buffer reached 18,874,368 bytes of capacity. The peak file used 4,800,044
+bytes on disk. Codec, resampler, I/O workspace and allocator overhead are
+outside the retained PCM count.
+
+### 4. Limits
+
+Resident reuse across wrapper drops is covered for frames registered in
+`ResidentMemory`. Callers that detach a bare frame slice must keep the asset
+or its registration to retain that sharing guarantee. Unknown-duration input
+has no sample total to check at EOF. These are control-thread loader tests.
+Application playback, paced 32-track streaming, Play/seek timing and hardware
+listening remain later gates. The repair changes no UI.
+
+### 5. Next priority
+
+Checkpoint this candidate in the existing worktree. Independent review needs
+the resulting commit and the matching source manifest.
+
+### 6. Git and files
+
+`git add` exited 128 because the read-only worktree metadata prevented creation
+of `/home/johnny/Projects/Rustie/.git/worktrees/cube-24B/index.lock`. The
+four Rust paths above, `CHANGELOG.md`, `docs/AUDIO_ENGINE.md`,
+`docs/KNOWN_LIMITATIONS.md` and this report are modified. No untracked product
+files, commit, push, merge, or installation. PR #67 was open at the starting
+revision. The prior failures, review findings and measurement records follow.
+
+### 7. Next-agent handoff
+
+The coordinator recorded 24B attempt `24B-2ab5940241f84174b3b14c7196bddf54`
+running and review24B queued at startup. The supervisor can run
+`sha256sum -c target/cube-24b-validation/declared-length-and-sharing/source-sha256.txt`,
+verify the owned diff, commit it from a writable Git context and bind the
+resulting SHA to the retained checks. This owned report carries the resume
+entry for the external brief. Session and weekly usage and resets are unknown.
+
+## Previous same-loader repair
+
 ## 1. Implementation
 
 The 24B loader builds bounded, session-rate PCM and waveform peaks on disk.
