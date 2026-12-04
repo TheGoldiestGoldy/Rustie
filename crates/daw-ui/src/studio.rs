@@ -209,12 +209,21 @@ pub struct Studio {
     /// Audio graphs compiled so far (live-edit tests and measurements).
     graph_compiles: u64,
     live_plugin_errors: HashMap<u64, String>,
-    live_plugin_runtimes: HashMap<u64, Vec<LivePluginRuntime>>,
-    /// UI-side handles to live worker instances, used only for native-state
-    /// capture at project save. The audio callback never touches this map.
-    /// Per track: one control per live insert, by position in `live_inserts`.
-    /// The control and the position of its runtime in `live_plugin_runtimes`.
-    live_clap_controls: HashMap<(u64, usize), (LivePluginControl, usize)>,
+    /// Running live worker registries by adoption key. An edit whose insert
+    /// identity is unchanged re-registers the same entry, and the engine
+    /// moves the running effect into the new graph at the live swap, so the
+    /// worker process and bridge survive the edit.
+    live_plugin_runtimes: HashMap<u64, LivePluginRuntime>,
+    /// Which adoption key serves a track's insert slot, for state capture
+    /// and parameter access. The audio callback never touches these maps.
+    live_clap_controls: HashMap<(u64, usize), u64>,
+    /// Adoption keys whose live swap was sent but not yet confirmed. Once
+    /// the swap lands, an entry whose bridge died respawns on the next
+    /// rebuild instead of leaving the insert dry.
+    pending_live_adoptions: Vec<u64>,
+    /// Adoption keys planned by the compile in flight; committed to
+    /// `pending_live_adoptions` only when the live swap is accepted.
+    planned_live_adoptions: Vec<u64>,
     hover_help: HoverHelp,
     top_bar_left_end: f32,
     top_bar_scope_rect: Rect,
@@ -681,6 +690,8 @@ impl Studio {
             live_plugin_errors: HashMap::new(),
             live_plugin_runtimes: HashMap::new(),
             live_clap_controls: HashMap::new(),
+            pending_live_adoptions: Vec::new(),
+            planned_live_adoptions: Vec::new(),
             hover_help: HoverHelp::default(),
             top_bar_left_end: 0.0,
             top_bar_scope_rect: Rect::NOTHING,
@@ -1209,28 +1220,36 @@ impl Studio {
             .ok_or("Audio clip ID out of range".into())
     }
 
-    fn compiled_graph(&mut self) -> Result<daw_engine::AudioGraph, String> {
-        self.compiled_graph_with_plugins(PluginGraphMode::Realtime)
-    }
-
     #[cfg_attr(not(test), allow(dead_code))]
     fn compiled_graph_with_live(
         &mut self,
         enable_live: bool,
     ) -> Result<daw_engine::AudioGraph, String> {
-        self.compiled_graph_with_plugins(if enable_live {
-            PluginGraphMode::Realtime
-        } else {
-            PluginGraphMode::Disabled
-        })
+        self.compiled_graph_with_plugins(
+            if enable_live {
+                PluginGraphMode::Realtime
+            } else {
+                PluginGraphMode::Disabled
+            },
+            false,
+        )
     }
 
+    fn compiled_graph(&mut self) -> Result<daw_engine::AudioGraph, String> {
+        self.compiled_graph_with_plugins(PluginGraphMode::Realtime, false)
+    }
+
+    /// `allow_adoption` plans worker adoption for unchanged inserts; it must
+    /// only be set when the compiled graph will be swapped in live, because
+    /// adoption moves the running effect at the swap itself.
     fn compiled_graph_with_plugins(
         &mut self,
         plugin_mode: PluginGraphMode,
+        allow_adoption: bool,
     ) -> Result<daw_engine::AudioGraph, String> {
         let enable_live = plugin_mode == PluginGraphMode::Realtime;
         let enable_plugins = plugin_mode != PluginGraphMode::Disabled;
+        let adopt = allow_adoption && enable_live;
         // Offline nodes for a track share a graph-private parameter bank.
         // They must never publish into the live UI/audio handles.
         let mut offline_lnf1_handles = HashMap::new();
@@ -1250,14 +1269,25 @@ impl Studio {
             self.prune_effect_params();
             self.prune_instrument_handles();
         }
+        self.planned_live_adoptions.clear();
+        // Parameters moved since the last capture live only in the running
+        // workers; keep them in the project before those are replaced.
         if enable_plugins {
-            // Parameters moved since the last capture live only in the running
-            // workers; keep them in the project before those are replaced.
             self.capture_moved_plugin_states();
-            // Graph rebuild replaces every worker; old control handles would
-            // address dead children and must not be reused for state capture.
+        }
+        // Ownership of the running workers moves into this compile: an
+        // unchanged insert re-registers its worker (adoption), the rest
+        // retire with the graphs they belong to. Offline exports always
+        // spawn their own isolated set.
+        let mut previous_runtimes = HashMap::new();
+        if enable_plugins {
             self.live_plugin_errors.clear();
-            self.live_plugin_runtimes.clear();
+            if plugin_mode == PluginGraphMode::Realtime {
+                previous_runtimes = std::mem::take(&mut self.live_plugin_runtimes);
+                self.live_plugin_runtimes = HashMap::new();
+            } else {
+                self.live_plugin_runtimes.clear();
+            }
             self.live_clap_controls.clear();
         }
         if enable_live {
@@ -1360,7 +1390,16 @@ impl Studio {
                     let prepared = if plugin_mode == PluginGraphMode::Offline {
                         prepare_offline_plugin(insert, self.sample_rate, false)
                     } else {
-                        prepare_live_clap(insert, self.sample_rate)
+                        Self::prepare_live_insert(
+                            &mut previous_runtimes,
+                            insert,
+                            group.id,
+                            index,
+                            node_id,
+                            false,
+                            self.sample_rate,
+                            adopt,
+                        )
                     };
                     match prepared {
                         Ok((effect, control, runtime)) => {
@@ -1371,7 +1410,6 @@ impl Studio {
                                 &mut self.live_clap_controls,
                                 group.id,
                                 index,
-                                control,
                                 runtime,
                                 true,
                             );
@@ -1470,7 +1508,16 @@ impl Studio {
                             let prepared = if plugin_mode == PluginGraphMode::Offline {
                                 prepare_offline_plugin(insert, self.sample_rate, true)
                             } else {
-                                prepare_live_instrument(insert, self.sample_rate)
+                                Self::prepare_live_insert(
+                                    &mut previous_runtimes,
+                                    insert,
+                                    track.id,
+                                    0,
+                                    id,
+                                    true,
+                                    self.sample_rate,
+                                    adopt,
+                                )
                             };
                             match prepared {
                                 Ok((instrument, control, runtime)) => {
@@ -1487,7 +1534,6 @@ impl Studio {
                                         &mut self.live_clap_controls,
                                         track.id,
                                         0,
-                                        control,
                                         runtime,
                                         primary,
                                     );
@@ -1515,7 +1561,16 @@ impl Studio {
                                 let prepared = if plugin_mode == PluginGraphMode::Offline {
                                     prepare_offline_plugin(insert, self.sample_rate, false)
                                 } else {
-                                    prepare_live_clap(insert, self.sample_rate)
+                                    Self::prepare_live_insert(
+                                        &mut previous_runtimes,
+                                        insert,
+                                        track.id,
+                                        index,
+                                        id,
+                                        false,
+                                        self.sample_rate,
+                                        adopt,
+                                    )
                                 };
                                 match prepared {
                                     Ok((effect, control, runtime)) => {
@@ -1526,7 +1581,6 @@ impl Studio {
                                             &mut self.live_clap_controls,
                                             track.id,
                                             index,
-                                            control,
                                             runtime,
                                             primary,
                                         );
@@ -1632,7 +1686,16 @@ impl Studio {
                             let prepared = if plugin_mode == PluginGraphMode::Offline {
                                 prepare_offline_plugin(insert, self.sample_rate, false)
                             } else {
-                                prepare_live_clap(insert, self.sample_rate)
+                                Self::prepare_live_insert(
+                                    &mut previous_runtimes,
+                                    insert,
+                                    track.id,
+                                    index,
+                                    node_id,
+                                    false,
+                                    self.sample_rate,
+                                    adopt,
+                                )
                             };
                             match prepared {
                                 Ok((effect, control, runtime)) => {
@@ -1643,7 +1706,6 @@ impl Studio {
                                         &mut self.live_clap_controls,
                                         track.id,
                                         index,
-                                        control,
                                         runtime,
                                         true,
                                     );
@@ -2352,21 +2414,85 @@ impl Studio {
     /// Ask each running isolated worker for its opaque native state and store
     /// a validated, size-limited blob in the project. Failure keeps the last
     /// known-good state (or none) and never removes clips or devices.
+    /// A swap carrying planned worker adoptions has landed. An adopted
+    /// worker's bridge stays alive; a bridge that just died means the engine
+    /// could not adopt it (the old graph was already gone, for example after
+    /// a failed swap) — schedule one rebuild so the insert respawns instead
+    /// of staying dry until the next edit.
+    fn verify_live_adoptions(&mut self) {
+        let pending = std::mem::take(&mut self.pending_live_adoptions);
+        let mut lost: Vec<(u64, u64)> = Vec::new();
+        for key in pending {
+            match self.live_plugin_runtimes.get(&key) {
+                Some(runtime) if !runtime.bridge.is_finished() => {}
+                Some(runtime) => lost.push((key, runtime.track)),
+                None => {}
+            }
+        }
+        if lost.is_empty() {
+            return;
+        }
+        for (key, track) in &lost {
+            self.live_plugin_runtimes.remove(key);
+            self.live_plugin_errors
+                .entry(*track)
+                .or_insert_with(|| "Lost the running plug-in worker during the edit".into());
+        }
+        self.fx_rebuild_pending = true;
+    }
+
+    /// Track one running live worker by its adoption key and record which
+    /// key serves the insert slot for state capture (`keep_control`).
     fn register_live_insert(
-        runtimes: &mut HashMap<u64, Vec<LivePluginRuntime>>,
-        controls: &mut HashMap<(u64, usize), (LivePluginControl, usize)>,
+        runtimes: &mut HashMap<u64, LivePluginRuntime>,
+        controls: &mut HashMap<(u64, usize), u64>,
         track: u64,
         index: usize,
-        control: LivePluginControl,
-        runtime: LivePluginRuntime,
+        mut runtime: LivePluginRuntime,
         keep_control: bool,
     ) {
-        let list = runtimes.entry(track).or_default();
-        let slot = list.len();
-        list.push(runtime);
+        runtime.track = track;
+        runtime.slot = index;
+        let key = runtime.adoption_key;
+        runtimes.insert(key, runtime);
         if keep_control {
-            controls.insert((track, index), (control, slot));
+            controls.insert((track, index), key);
         }
+    }
+
+    /// Prepare the realtime effect for one insert, adopting the still-running
+    /// worker of an unchanged insert instead of respawning it. `previous`
+    /// holds the last compile's runtimes; an adopted entry moves out of it
+    /// and the caller re-registers it. With `adopt`, the returned effect is a
+    /// placeholder stamped with the adoption key; the live swap moves the
+    /// running effect into the new graph. Control thread only.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_live_insert(
+        previous: &mut HashMap<u64, LivePluginRuntime>,
+        insert: &ClapLiveInsert,
+        track: u64,
+        index: usize,
+        node_id: u32,
+        instrument: bool,
+        rate: u32,
+        adopt: bool,
+    ) -> Result<(LivePluginEffect, LivePluginControl, LivePluginRuntime), String> {
+        let key = live_adoption_key(insert, track, index, node_id, rate);
+        if adopt
+            && let Some(runtime) = previous.remove(&key)
+            && !runtime.bridge.is_finished()
+        {
+            let control = runtime.control.clone();
+            return Ok((live_adoption_placeholder(key), control, runtime));
+        }
+        let (mut effect, control, mut runtime) = if instrument {
+            prepare_live_instrument(insert, rate)
+        } else {
+            prepare_live_clap(insert, rate)
+        }?;
+        effect.set_runtime_key(key);
+        runtime.adoption_key = key;
+        Ok((effect, control, runtime))
     }
 
     fn capture_live_plugin_states(&mut self, track_filter: Option<u64>) {
@@ -2384,14 +2510,10 @@ impl Studio {
                 if !insert.enabled {
                     continue;
                 }
-                let Some((control, slot)) = self.live_clap_controls.get(&(track.id, index)) else {
+                let Some(key) = self.live_clap_controls.get(&(track.id, index)) else {
                     continue;
                 };
-                let Some(runtime) = self
-                    .live_plugin_runtimes
-                    .get(&track.id)
-                    .and_then(|runtimes| runtimes.get(*slot))
-                else {
+                let Some(runtime) = self.live_plugin_runtimes.get(key) else {
                     continue;
                 };
                 if runtime.bridge.is_finished() {
@@ -2401,6 +2523,7 @@ impl Studio {
                     ));
                     continue;
                 }
+                let control = &runtime.control;
                 let format = if insert.bundle.extension().is_some_and(|ext| ext == "vst3") {
                     daw_core::plugin_state::FORMAT_VST3
                 } else {
@@ -2567,6 +2690,8 @@ impl Studio {
         self.live_plugin_errors.clear();
         self.live_plugin_runtimes.clear();
         self.live_clap_controls.clear();
+        self.pending_live_adoptions.clear();
+        self.planned_live_adoptions.clear();
         self.media = media;
         self.media_other_rate = None;
         self.session_active.clear();
@@ -3077,6 +3202,7 @@ impl eframe::App for Studio {
 
         if self.playing {
             let mut stalled = false;
+            let mut verify_adoptions = false;
             if let Some(driver) = &self.driver {
                 let telemetry = driver.telemetry();
                 let callbacks = telemetry.callbacks.load(Ordering::Relaxed);
@@ -3098,6 +3224,7 @@ impl eframe::App for Studio {
                     let frame = telemetry.live_swap_frame.load(Ordering::Relaxed);
                     self.play_project_start = frame;
                     self.display_loop = self.playback_loop_frames();
+                    verify_adoptions = true;
                 }
                 if self.playback_view != View::Arrangement || seek_rendered {
                     self.pending_arrangement_seek = None;
@@ -3124,6 +3251,9 @@ impl eframe::App for Studio {
                         );
                     }
                 }
+            }
+            if verify_adoptions {
+                self.verify_live_adoptions();
             }
             if stalled && self.recorder.is_some() {
                 // The playback clock is part of the take alignment contract.
