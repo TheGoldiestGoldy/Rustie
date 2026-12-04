@@ -104,7 +104,7 @@ impl DuplexProcessor {
 // deliberately not registered with the application's device selector.
 mod native {
     use super::*;
-    use pipewire::{core::CoreRc, properties::properties, spa, sys};
+    use pipewire::{context::ContextRc, main_loop::MainLoopRc, properties::properties, spa, sys};
     use std::{
         cell::UnsafeCell,
         ffi::c_void,
@@ -118,6 +118,8 @@ mod native {
         rate: u32,
         quantum: AtomicU64,
         bad_rate: AtomicU64,
+        state: AtomicU64,
+        startup_error: AtomicU64,
     }
 
     /// Preallocated processing used by the PipeWire callback.
@@ -383,7 +385,7 @@ mod native {
     static EVENTS: sys::pw_filter_events = sys::pw_filter_events {
         version: sys::PW_VERSION_FILTER_EVENTS,
         destroy: None,
-        state_changed: None,
+        state_changed: Some(state_changed),
         io_changed: None,
         param_changed: None,
         add_buffer: None,
@@ -393,28 +395,66 @@ mod native {
         command: None,
     };
 
+    unsafe extern "C" fn state_changed(
+        data: *mut c_void,
+        _old: sys::pw_filter_state,
+        state: sys::pw_filter_state,
+        error: *const std::ffi::c_char,
+    ) {
+        if data.is_null() {
+            return;
+        }
+        // SAFETY: registered userdata remains live through filter destruction.
+        let data = unsafe { &*data.cast::<CallbackData>() };
+        data.state.store(state as u64, Ordering::Release);
+        if state == sys::pw_filter_state_PW_FILTER_STATE_ERROR || !error.is_null() {
+            data.startup_error.store(1, Ordering::Release);
+        }
+    }
+
     struct RawFilter(*mut sys::pw_filter);
     impl Drop for RawFilter {
         fn drop(&mut self) {
-            // SAFETY: this wrapper owns the live filter. All userdata and the
-            // listener remain alive until its destructor has returned.
+            // SAFETY: local construction guard owns an untransferred filter.
             unsafe { sys::pw_filter_destroy(self.0) }
+        }
+    }
+    impl RawFilter {
+        fn into_raw(self) -> *mut sys::pw_filter {
+            let this = std::mem::ManuallyDrop::new(self);
+            this.0
         }
     }
 
     /// Experimental filter, kept on the PipeWire control-loop thread.
     /// Callers must iterate the owning loop and impose their own deadlines.
     pub struct NativeDuplex {
-        filter: RawFilter,
-        data: Box<CallbackData>,
-        _listener: Box<spa::sys::spa_hook>,
-        _core: CoreRc,
+        filter: *mut sys::pw_filter,
+        data: *mut CallbackData,
+        listener: *mut spa::sys::spa_hook,
+        _core: pipewire::core::CoreRc,
+        _context: ContextRc,
+        _loop: MainLoopRc,
+    }
+
+    impl Drop for NativeDuplex {
+        fn drop(&mut self) {
+            // SAFETY: the raw allocations are kept at their registered addresses
+            // until destroy has quiesced callbacks and detached the listener.
+            unsafe {
+                sys::pw_filter_destroy(self.filter);
+                drop(Box::from_raw(self.data));
+                drop(Box::from_raw(self.listener));
+            }
+        }
     }
 
     impl NativeDuplex {
-        /// The supplied core must be connected to the explicitly selected remote.
+        /// Creates and owns a core connected to an explicit remote on this main loop.
+        /// Thread-loop cores are not accepted because their operations require locking.
         pub fn open(
-            core: CoreRc,
+            event_loop: MainLoopRc,
+            remote: &str,
             graph: AudioGraph,
             frames: u32,
             fixed: bool,
@@ -431,7 +471,13 @@ mod native {
                 rate,
                 quantum: AtomicU64::new(0),
                 bad_rate: AtomicU64::new(0),
+                state: AtomicU64::new(sys::pw_filter_state_PW_FILTER_STATE_UNCONNECTED as u64),
+                startup_error: AtomicU64::new(0),
             });
+            let context = ContextRc::new(&event_loop, None).map_err(|e| e.to_string())?;
+            let core = context
+                .connect_rc(Some(properties! { "remote.name" => remote }))
+                .map_err(|e| format!("PipeWire remote connection failed: {e}"))?;
             let latency = format!("{frames}/{rate}");
             let mut props = properties! { "node.name" => "Rusty", "media.role" => "Production", "node.latency" => latency.as_str(), "node.always-process" => "true" };
             if fixed {
@@ -476,27 +522,25 @@ mod native {
                 data.ports[index] = port;
             }
             // SAFETY: the C hook is plain storage initialized by add_listener.
-            let mut listener: Box<spa::sys::spa_hook> = Box::new(unsafe { std::mem::zeroed() });
+            let listener: Box<spa::sys::spa_hook> = Box::new(unsafe { std::mem::zeroed() });
+            let data = Box::into_raw(data);
+            let listener = Box::into_raw(listener);
             // SAFETY: the boxed hook and userdata have stable addresses and
             // outlive the filter, as does the static event table.
-            unsafe {
-                sys::pw_filter_add_listener(
-                    filter.0,
-                    &mut *listener,
-                    &EVENTS,
-                    ptr::from_mut(&mut *data).cast(),
-                )
-            };
+            unsafe { sys::pw_filter_add_listener(filter.0, listener, &EVENTS, data.cast()) };
+            let filter = filter.into_raw();
             let native = Self {
                 filter,
                 data,
-                _listener: listener,
+                listener,
                 _core: core,
+                _context: context,
+                _loop: event_loop,
             };
             // SAFETY: filter, ports and callback userdata are fully initialized.
             let result = unsafe {
                 sys::pw_filter_connect(
-                    native.filter.0,
+                    native.filter,
                     sys::pw_filter_flags_PW_FILTER_FLAG_RT_PROCESS,
                     ptr::null_mut(),
                     0,
@@ -509,21 +553,25 @@ mod native {
         }
         /// Last callback quantum, or zero while waiting.
         pub fn quantum(&self) -> u64 {
-            self.data.quantum.load(Ordering::Relaxed)
+            unsafe { (*self.data).quantum.load(Ordering::Relaxed) }
         }
         /// A mismatched graph clock was observed and output was silenced.
         pub fn incompatible_rate(&self) -> bool {
-            self.data.bad_rate.load(Ordering::Relaxed) != 0
+            unsafe { (*self.data).bad_rate.load(Ordering::Relaxed) != 0 }
+        }
+        /// True when PipeWire reports an asynchronous filter startup error.
+        pub fn startup_error(&self) -> bool {
+            unsafe { (*self.data).startup_error.load(Ordering::Acquire) != 0 }
         }
         /// Current PipeWire filter state, queried on the owning control thread.
         pub fn state(&self) -> i32 {
             // SAFETY: the live filter is queried only on its owning loop thread.
-            unsafe { sys::pw_filter_get_state(self.filter.0, ptr::null_mut()) }
+            unsafe { sys::pw_filter_get_state(self.filter, ptr::null_mut()) }
         }
         /// PipeWire node ID, or its invalid sentinel while pending.
         pub fn node_id(&self) -> u32 {
             // SAFETY: the filter is live on its owning loop thread.
-            unsafe { sys::pw_filter_get_node_id(self.filter.0) }
+            unsafe { sys::pw_filter_get_node_id(self.filter) }
         }
     }
 }

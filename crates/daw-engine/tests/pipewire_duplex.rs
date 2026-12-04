@@ -20,14 +20,11 @@ impl Drop for Daemon {
 
 fn open_once(remote: &str) -> Result<(u64, Duration), String> {
     let event_loop = MainLoopRc::new(None).map_err(|e| e.to_string())?;
-    let context = ContextRc::new(&event_loop, None).map_err(|e| e.to_string())?;
-    let core = context
-        .connect_rc(Some(properties! { "remote.name" => remote }))
-        .map_err(|e| e.to_string())?;
     let mut builder = GraphBuilder::new(48_000);
     builder.add_node(NodeSpec::master(1));
     let graph = builder.build().map_err(|e| format!("{e:?}"))?;
-    let (filter, _controller, _capture, timing) = NativeDuplex::open(core, graph, 128, false)?;
+    let (filter, _controller, _capture, timing) =
+        NativeDuplex::open(event_loop.clone(), remote, graph, 128, true)?;
     let stop = event_loop.clone();
     let timer = event_loop.loop_().add_timer(move |_| stop.quit());
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -40,7 +37,16 @@ fn open_once(remote: &str) -> Result<(u64, Duration), String> {
         if filter.incompatible_rate() {
             return Err("incompatible graph rate".into());
         }
+        if filter.startup_error() {
+            return Err("PipeWire filter entered an asynchronous startup error".into());
+        }
         if let Some(first) = timing.elapsed() {
+            if filter.quantum() != 128 {
+                return Err(format!(
+                    "fixed quantum negotiated as {} frames",
+                    filter.quantum()
+                ));
+            }
             return Ok((filter.quantum(), first));
         }
     }
@@ -98,8 +104,14 @@ context.objects = [ { factory = spa-node-factory args = { factory.name = support
             ))
             .add_node(NodeSpec::master(2));
         builder.route(1, 2, 1.0);
-        let (filter, mut controller, capture, _) =
-            NativeDuplex::open(core, builder.build().unwrap(), 128, false).unwrap();
+        let (filter, mut controller, capture, timing) = NativeDuplex::open(
+            event_loop.clone(),
+            remote,
+            builder.build().unwrap(),
+            128,
+            true,
+        )
+        .unwrap();
         controller.immediate(EngineCommand::Play).unwrap();
         let stop = event_loop.clone();
         let timer = event_loop.loop_().add_timer(move |_| stop.quit());
@@ -118,6 +130,23 @@ context.objects = [ { factory = spa-node-factory args = { factory.name = support
             filter.node_id(),
             u32::MAX,
             "filter node registration deadline"
+        );
+        assert_eq!(filter.quantum(), 128, "fixed quantum negotiation");
+        let dump = Command::new("pw-dump")
+            .arg("-r")
+            .arg(remote)
+            .arg("-N")
+            .output()
+            .expect("pw-dump available for private graph verification");
+        assert!(dump.status.success());
+        let dump = String::from_utf8_lossy(&dump.stdout);
+        assert!(
+            dump.contains("\"media.role\": \"Production\""),
+            "Production role absent from node dump"
+        );
+        assert!(
+            dump.contains("\"node.latency\": \"128/48000\""),
+            "requested latency absent from node dump"
         );
         for (from, to) in [
             ("Rusty-test-source:one", "Rusty:in_1"),
@@ -150,22 +179,36 @@ context.objects = [ { factory = spa-node-factory args = { factory.name = support
         }
         let deadline = Instant::now() + Duration::from_secs(2);
         while (capture.next_index() < 128
-            || sink
-                .data
-                .good_blocks
-                .load(std::sync::atomic::Ordering::Relaxed)
-                < 3)
+            || unsafe {
+                (*sink.data)
+                    .good_blocks
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            } < 3)
             && Instant::now() < deadline
         {
             tick();
         }
         let mut cursor = 0;
+        println!(
+            "debug: quantum={} incompatible={} state={} timing={:?} index={} source/sink_blocks={}",
+            filter.quantum(),
+            filter.incompatible_rate(),
+            filter.state(),
+            timing.elapsed(),
+            capture.next_index(),
+            unsafe {
+                (*sink.data)
+                    .good_blocks
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            }
+        );
         let frame = capture.take(&mut cursor);
         assert_eq!((frame.left, frame.right), (0.125, -0.375));
-        let blocks = sink
-            .data
-            .good_blocks
-            .load(std::sync::atomic::Ordering::Relaxed);
+        let blocks = unsafe {
+            (*sink.data)
+                .good_blocks
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
         assert!(blocks >= 3, "only {blocks} nonzero stereo output blocks");
         assert!(!filter.incompatible_rate());
         println!("private duplex: distinct stereo captured; {blocks} nonzero stereo output blocks");
@@ -221,15 +264,57 @@ unsafe extern "C" fn signal_process(
             matched = false;
             continue;
         }
-        // SAFETY: the port belongs to the live filter, and this is its callback.
-        let samples =
-            unsafe { pipewire::sys::pw_filter_get_dsp_buffer(port, frames as u32).cast::<f32>() };
-        if samples.is_null() {
+        // SAFETY: this callback owns the port buffer until it queues it below.
+        let buffer = unsafe { pipewire::sys::pw_filter_dequeue_buffer(port) };
+        if buffer.is_null() {
             matched = false;
             continue;
         }
+        let samples = unsafe {
+            let Some(buffer_ref) = (*buffer).buffer.as_ref() else {
+                pipewire::sys::pw_filter_queue_buffer(port, buffer);
+                matched = false;
+                continue;
+            };
+            if buffer_ref.n_datas != 1 {
+                pipewire::sys::pw_filter_queue_buffer(port, buffer);
+                matched = false;
+                continue;
+            }
+            let Some(plane) = buffer_ref.datas.as_ref().copied() else {
+                pipewire::sys::pw_filter_queue_buffer(port, buffer);
+                matched = false;
+                continue;
+            };
+            let Some(chunk) = plane.chunk.as_mut() else {
+                pipewire::sys::pw_filter_queue_buffer(port, buffer);
+                matched = false;
+                continue;
+            };
+            let bytes = (frames * 4) as u32;
+            if plane.data.is_null()
+                || !plane.data.is_aligned()
+                || (!data.source && chunk.stride != 4)
+                || (!data.source && chunk.size < bytes)
+                || bytes > plane.maxsize
+            {
+                pipewire::sys::pw_filter_queue_buffer(port, buffer);
+                matched = false;
+                continue;
+            }
+            if data.source {
+                *chunk = pipewire::spa::sys::spa_chunk {
+                    offset: 0,
+                    size: bytes,
+                    stride: 4,
+                    flags: 0,
+                };
+            }
+            plane.data.cast::<f32>()
+        };
         for i in 0..frames as usize {
-            // SAFETY: the returned DSP buffer has the requested sample count.
+            // SAFETY: the plane is aligned and its validated mapped chunk covers
+            // the full requested span; the buffer is still dequeued.
             unsafe {
                 if data.source {
                     samples.add(i).write(level);
@@ -238,6 +323,8 @@ unsafe extern "C" fn signal_process(
                 }
             }
         }
+        // SAFETY: returns the buffer after its final sample access.
+        unsafe { pipewire::sys::pw_filter_queue_buffer(port, buffer) };
     }
     if matched {
         data.good_blocks.fetch_add(1, Ordering::Relaxed);
@@ -259,14 +346,19 @@ static SIGNAL_EVENTS: pipewire::sys::pw_filter_events = pipewire::sys::pw_filter
 
 struct SignalFilter {
     raw: *mut pipewire::sys::pw_filter,
-    data: Box<SignalData>,
-    _hook: Box<pipewire::spa::sys::spa_hook>,
+    data: *mut SignalData,
+    hook: *mut pipewire::spa::sys::spa_hook,
     _core: pipewire::core::CoreRc,
 }
 impl Drop for SignalFilter {
     fn drop(&mut self) {
-        // SAFETY: this wrapper owns the filter and retains its hook and data.
-        unsafe { pipewire::sys::pw_filter_destroy(self.raw) }
+        // SAFETY: destruction quiesces callbacks before registered raw storage
+        // is reclaimed at the exact addresses used during listener registration.
+        unsafe {
+            pipewire::sys::pw_filter_destroy(self.raw);
+            drop(Box::from_raw(self.data));
+            drop(Box::from_raw(self.hook));
+        }
     }
 }
 impl SignalFilter {
@@ -288,26 +380,21 @@ impl SignalFilter {
             )
         };
         assert!(!raw.is_null());
-        let mut data = Box::new(SignalData {
+        let data = Box::new(SignalData {
             source,
             ports: Default::default(),
             good_blocks: Default::default(),
         });
         // SAFETY: the C listener registration initializes this plain hook storage.
-        let mut hook: Box<pipewire::spa::sys::spa_hook> = Box::new(unsafe { std::mem::zeroed() });
+        let hook: Box<pipewire::spa::sys::spa_hook> = Box::new(unsafe { std::mem::zeroed() });
+        let data = Box::into_raw(data);
+        let hook = Box::into_raw(hook);
         // SAFETY: hook, userdata and static event table outlive the filter.
-        unsafe {
-            sys::pw_filter_add_listener(
-                raw,
-                &mut *hook,
-                &SIGNAL_EVENTS,
-                ptr::from_mut(&mut *data).cast(),
-            )
-        };
+        unsafe { sys::pw_filter_add_listener(raw, hook, &SIGNAL_EVENTS, data.cast()) };
         let filter = Self {
             raw,
             data,
-            _hook: hook,
+            hook,
             _core: core.clone(),
         };
         for (i, name) in ["one", "two"].into_iter().enumerate() {
@@ -330,7 +417,7 @@ impl SignalFilter {
                 )
             };
             assert!(!port.is_null());
-            filter.data.ports[i].store(port, Ordering::Relaxed);
+            unsafe { (*filter.data).ports[i].store(port, Ordering::Relaxed) };
         }
         // SAFETY: filter and ports have been initialized before activation.
         assert_eq!(
