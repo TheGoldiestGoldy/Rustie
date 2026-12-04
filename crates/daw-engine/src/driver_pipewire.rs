@@ -108,8 +108,10 @@ mod native {
     use std::{
         cell::UnsafeCell,
         ffi::c_void,
+        os::unix::net::UnixStream,
+        path::Path,
         ptr,
-        sync::atomic::{AtomicU64, Ordering},
+        sync::atomic::{AtomicBool, AtomicU64, Ordering},
     };
 
     struct CallbackData {
@@ -118,7 +120,7 @@ mod native {
         rate: u32,
         quantum: AtomicU64,
         bad_rate: AtomicU64,
-        state: AtomicU64,
+        callback_observed: AtomicBool,
         startup_error: AtomicU64,
     }
 
@@ -259,26 +261,34 @@ mod native {
             Self::samples(plane, chunk.offset % plane.maxsize, bytes)
         }
 
-        fn output(&self, bytes: u32) -> *mut f32 {
-            let Some(plane) = self.plane() else {
-                return ptr::null_mut();
-            };
+        fn output(&self, bytes: u32) -> Option<ptr::NonNull<f32>> {
+            let plane = self.plane()?;
+            let samples = ptr::NonNull::new(Self::samples(plane, 0, bytes))?;
             // SAFETY: output metadata is writable while its buffer is dequeued.
-            let Some(chunk) = (unsafe { plane.chunk.as_mut() }) else {
-                return ptr::null_mut();
-            };
-            let samples = Self::samples(plane, 0, bytes);
+            let chunk = unsafe { plane.chunk.as_mut()? };
             *chunk = spa::sys::spa_chunk {
                 offset: 0,
-                size: if samples.is_null() { 0 } else { bytes },
+                size: bytes,
                 stride: size_of::<f32>() as i32,
-                flags: if samples.is_null() {
-                    spa::sys::SPA_CHUNK_FLAG_EMPTY as i32
-                } else {
-                    0
-                },
+                flags: 0,
             };
-            samples
+            Some(samples)
+        }
+
+        /// A malformed output must not become HAVE_DATA. PipeWire releases its
+        /// storage when it removes the port buffers, even if it is still dequeued.
+        unsafe fn dequeue_output(
+            port: *mut c_void,
+            bytes: u32,
+        ) -> Option<(Self, ptr::NonNull<f32>)> {
+            // SAFETY: the caller supplies the live output port on its RT thread.
+            let buffer = unsafe { Self::dequeue(port)? };
+            if let Some(samples) = buffer.output(bytes) {
+                Some((buffer, samples))
+            } else {
+                std::mem::forget(buffer);
+                None
+            }
         }
 
         fn samples(plane: spa::sys::spa_data, offset: u32, bytes: u32) -> *mut f32 {
@@ -342,40 +352,54 @@ mod native {
         // SAFETY: PipeWire provides a valid clock snapshot for this callback.
         let clock = unsafe { &(*position).clock };
         let now = crate::health::monotonic_ns();
-        rt.processor
-            .timing
-            .on_callback(&mut rt.processor.first_callback, now);
-        state.quantum.store(clock.duration, Ordering::Relaxed);
-        let buffers = state.ports.map(|port| {
-            // SAFETY: all ports belong to the live filter on its RT thread.
-            unsafe { PortBuffer::dequeue(port) }
-        });
-        let size = usize::try_from(clock.duration)
-            .ok()
-            .filter(|size| *size <= MAX_DUPLEX_FRAMES)
-            .unwrap_or(0);
-        let bytes = (size * size_of::<f32>()) as u32;
-        let [left_in, right_in, left_out, right_out] = buffers.each_ref();
-        let samples = [
-            left_in
-                .as_ref()
-                .map_or(ptr::null_mut(), |buf| buf.input(bytes)),
-            right_in
-                .as_ref()
-                .map_or(ptr::null_mut(), |buf| buf.input(bytes)),
-            left_out
-                .as_ref()
-                .map_or(ptr::null_mut(), |buf| buf.output(bytes)),
-            right_out
-                .as_ref()
-                .map_or(ptr::null_mut(), |buf| buf.output(bytes)),
-        ];
         let rate_ok = u64::from(clock.rate.num) * u64::from(state.rate)
             == u64::from(clock.rate.denom)
             && clock.rate.num != 0;
+        state.quantum.store(clock.duration, Ordering::Relaxed);
         if !rate_ok {
             state.bad_rate.store(1, Ordering::Relaxed);
         }
+        let first = rt.processor.first_callback;
+        rt.processor
+            .timing
+            .on_callback(&mut rt.processor.first_callback, now);
+        if first {
+            state.callback_observed.store(true, Ordering::Release);
+        }
+        let [left_in, right_in, left_out, right_out] = state.ports;
+        let input = [left_in, right_in].map(|port| {
+            // SAFETY: all ports belong to the live filter on its RT thread.
+            unsafe { PortBuffer::dequeue(port) }
+        });
+        let Some(size) = usize::try_from(clock.duration)
+            .ok()
+            .filter(|size| (1..=MAX_DUPLEX_FRAMES).contains(size))
+        else {
+            // Recycle capture, leaving output in PipeWire's dequeue pool.
+            // Submitting an empty chunk could expose stale samples to DSP consumers.
+            return;
+        };
+        let bytes = (size * size_of::<f32>()) as u32;
+        let output = [left_out, right_out].map(|port| {
+            // SAFETY: these are live output ports on the filter's RT thread.
+            unsafe { PortBuffer::dequeue_output(port, bytes) }
+        });
+        let input_samples = input.each_ref().map(|buffer| {
+            buffer
+                .as_ref()
+                .map_or(ptr::null_mut(), |buf| buf.input(bytes))
+        });
+        let output_samples = output.each_ref().map(|buffer| {
+            buffer
+                .as_ref()
+                .map_or(ptr::null_mut(), |(_, samples)| samples.as_ptr())
+        });
+        let samples = [
+            input_samples[0],
+            input_samples[1],
+            output_samples[0],
+            output_samples[1],
+        ];
         // SAFETY: each non-null pointer has the checked capacity and alignment,
         // and its buffer stays dequeued until after the copy. The RT state is
         // exclusively owned by this callback.
@@ -406,7 +430,6 @@ mod native {
         }
         // SAFETY: registered userdata remains live through filter destruction.
         let data = unsafe { &*data.cast::<CallbackData>() };
-        data.state.store(state as u64, Ordering::Release);
         if state == sys::pw_filter_state_PW_FILTER_STATE_ERROR || !error.is_null() {
             data.startup_error.store(1, Ordering::Release);
         }
@@ -450,11 +473,11 @@ mod native {
     }
 
     impl NativeDuplex {
-        /// Creates and owns a core connected to an explicit remote on this main loop.
+        /// Creates and owns a core connected to the specified absolute Unix socket.
         /// Thread-loop cores are not accepted because their operations require locking.
         pub fn open(
             event_loop: MainLoopRc,
-            remote: &str,
+            remote: &Path,
             graph: AudioGraph,
             frames: u32,
             fixed: bool,
@@ -462,6 +485,9 @@ mod native {
             let rate = graph.sample_rate();
             if frames == 0 || frames as usize > MAX_DUPLEX_FRAMES || rate == 0 {
                 return Err("invalid requested rate or quantum".into());
+            }
+            if !remote.is_absolute() {
+                return Err("PipeWire remote socket must be an absolute path".into());
             }
             let (processor, controller, capture, timing) =
                 NativeBufferProcessor::new(graph, crate::health::monotonic_ns());
@@ -471,12 +497,14 @@ mod native {
                 rate,
                 quantum: AtomicU64::new(0),
                 bad_rate: AtomicU64::new(0),
-                state: AtomicU64::new(sys::pw_filter_state_PW_FILTER_STATE_UNCONNECTED as u64),
+                callback_observed: AtomicBool::new(false),
                 startup_error: AtomicU64::new(0),
             });
+            let socket = UnixStream::connect(remote)
+                .map_err(|e| format!("PipeWire remote connection failed: {e}"))?;
             let context = ContextRc::new(&event_loop, None).map_err(|e| e.to_string())?;
             let core = context
-                .connect_rc(Some(properties! { "remote.name" => remote }))
+                .connect_fd_rc(socket.into(), None)
                 .map_err(|e| format!("PipeWire remote connection failed: {e}"))?;
             let latency = format!("{frames}/{rate}");
             let mut props = properties! { "node.name" => "Rusty", "media.role" => "Production", "node.latency" => latency.as_str(), "node.always-process" => "true" };
@@ -554,6 +582,11 @@ mod native {
         /// Last callback quantum, or zero while waiting.
         pub fn quantum(&self) -> u64 {
             unsafe { (*self.data).quantum.load(Ordering::Relaxed) }
+        }
+        /// Synchronizes first-callback timing and clock status for startup polling.
+        pub fn callback_observed(&self) -> bool {
+            // SAFETY: the filter retains its callback data until destruction.
+            unsafe { (*self.data).callback_observed.load(Ordering::Acquire) }
         }
         /// A mismatched graph clock was observed and output was silenced.
         pub fn incompatible_rate(&self) -> bool {

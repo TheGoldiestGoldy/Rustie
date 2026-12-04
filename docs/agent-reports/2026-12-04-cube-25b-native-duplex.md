@@ -4,6 +4,20 @@
 > **Workspace:** `/home/johnny/Projects/Rustie-wt/cube-25B`
 > **Agent:** Codex; provider allowance counters unavailable.
 
+## Review repairs from `d21b2f7` — 2026-12-04 Lisbon
+
+Open the named absolute Unix socket directly and pass the connected descriptor to PipeWire. The native engine and private signal fixtures are independent of the inherited `PIPEWIRE_REMOTE`. The fixture launches itself with a nonexistent remote and explicitly points its graph inspection and link helpers at the intended socket. Both helpers have a deadline and are reaped on timeout.
+
+The RT trampoline publishes a first-callback readiness flag only after storing clock status and the original timestamp. Callers wait for that flag before accepting timing or checking rate compatibility. Unsupported quanta return capture buffers and leave the output queue empty. A malformed mapped output is withheld from PipeWire instead of publishing unused bytes as data. The private sink verified that no nonzero output reached it during 4,096-frame callbacks. The private fixture also rejected a mismatched adaptive clock and passed its connected-startup-rejection, routing and lifecycle assertions.
+
+The focused and full validation logs, commands and exit codes are in `target/25b-isolation-repair/`. The build uses a dedicated Cargo target. An earlier exploratory run using a target shared between checkout paths reused the old binary and is excluded from evidence for this revision. A separate fresh run showed that PipeWire can deliver synthesized silence to the linked sink, so the final assertion checks for nonzero output at the sink.
+
+## Native feature dependencies and build requirements
+
+`native-pipewire` is optional and uses the MIT-licensed `pipewire`, `pipewire-sys`, `libspa` and `libspa-sys` 0.10.1 bindings. The 28 added crates.io versions use MIT, Apache-2.0, Apache-2.0 with the LLVM exception, BSD-3-Clause, or an applicable MIT or Unlicense choice. The resolved versions match the previously assessed lockfile SHA-256 `c3d8988e8c49ab2b7fb51a38b1ca5705e5f88bcd3b27d491f86e58f8fb36a7ed`. The 4 December OSV check for those versions returned no advisory IDs. The shipped feature-off notices are checked separately.
+
+The feature-on Linux build requires PipeWire and SPA development headers and `pkg-config` files (`libpipewire-0.3` and `libspa-0.2`), plus libclang for bindgen. The private fixture also uses the `pipewire`, `pw-dump` and `pw-link` executables. Local builds used PipeWire 1.6.12, Rust 1.97.0 and libclang 23.1.5.
+
 ## Fixture follow-up from `4c3fd74` — 2026-12-04 23:32 Lisbon
 
 The private source and sink now check alignment as `f32`, use the actual input chunk offset, and reject empty, corrupt, or out-of-range input spans. The healthy fixture observes 256 frames in adaptive mode and 128 frames in fixed mode on the same daemon. It reads the Rusty node by ID and verifies its Production role, requested latency, lock-quantum and force-quantum properties. Engine and application source stay outside this follow-up.

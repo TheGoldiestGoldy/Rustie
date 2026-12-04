@@ -5,6 +5,8 @@
 use daw_engine::{EngineCommand, GraphBuilder, NodeSpec, Source, driver_pipewire::NativeDuplex};
 use pipewire::{context::ContextRc, main_loop::MainLoopRc, properties::properties, spa, sys};
 use std::{
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
@@ -18,9 +20,14 @@ impl Drop for Daemon {
     }
 }
 
-fn open_once(remote: &str, frames: u32, fixed: bool) -> Result<(u64, Duration), String> {
+fn open_once(
+    remote: &Path,
+    rate: u32,
+    frames: u32,
+    fixed: bool,
+) -> Result<(u64, Duration), String> {
     let event_loop = MainLoopRc::new(None).map_err(|e| e.to_string())?;
-    let mut builder = GraphBuilder::new(48_000);
+    let mut builder = GraphBuilder::new(rate);
     builder.add_node(NodeSpec::master(1));
     let graph = builder.build().map_err(|e| format!("{e:?}"))?;
     let (filter, _controller, _capture, timing) =
@@ -34,13 +41,14 @@ fn open_once(remote: &str, frames: u32, fixed: bool) -> Result<(u64, Duration), 
             .into_result()
             .map_err(|e| e.to_string())?;
         event_loop.run();
-        if filter.incompatible_rate() {
-            return Err("incompatible graph rate".into());
-        }
         if filter.startup_error() {
             return Err("PipeWire filter entered an asynchronous startup error".into());
         }
-        if let Some(first) = timing.elapsed() {
+        if filter.callback_observed() {
+            if filter.incompatible_rate() {
+                return Err("incompatible graph rate".into());
+            }
+            let first = timing.elapsed().ok_or("missing callback timestamp")?;
             if fixed && filter.quantum() != u64::from(frames) {
                 return Err(format!(
                     "fixed quantum negotiated as {} frames",
@@ -53,19 +61,21 @@ fn open_once(remote: &str, frames: u32, fixed: bool) -> Result<(u64, Duration), 
     Err("no callback before deadline".into())
 }
 
-fn private_daemon(label: &str, client_node_module: &str) -> (Daemon, std::path::PathBuf) {
+fn private_daemon(label: &str, client_node_module: &str, clock: &str) -> (Daemon, PathBuf) {
     let path = std::env::temp_dir().join(format!("rusty-25b-{}-{label}", std::process::id()));
     std::fs::create_dir(&path).unwrap();
     let config = path.join("pipewire.conf");
     let config_text = r#"
-context.properties = { core.daemon = true core.name = rusty-private-pipewire support.dbus = false default.clock.rate = 48000 default.clock.quantum = 256 }
+context.properties = { core.daemon = true core.name = rusty-private-pipewire support.dbus = false default.clock.rate = 48000 CLOCK_PROPERTIES }
 context.spa-libs = { support.* = support/libspa-support }
 context.modules = [ { name = libpipewire-module-protocol-native } { name = libpipewire-module-access } { name = libpipewire-module-spa-node-factory } CLIENT_NODE { name = libpipewire-module-link-factory } ]
 context.objects = [ { factory = spa-node-factory args = { factory.name = support.node.driver node.name = Dummy-Driver node.group = pipewire.dummy priority.driver = 200000 } } ]
 "#;
     std::fs::write(
         &config,
-        config_text.replace("CLIENT_NODE", client_node_module),
+        config_text
+            .replace("CLIENT_NODE", client_node_module)
+            .replace("CLOCK_PROPERTIES", clock),
     )
     .unwrap();
     let child = Command::new("pipewire")
@@ -89,7 +99,7 @@ context.objects = [ { factory = spa-node-factory args = { factory.name = support
 
 fn check_rejected_startup() {
     // The core accepts clients, but cannot create the exported client node.
-    let (_daemon, socket) = private_daemon("reject", "");
+    let (_daemon, socket) = private_daemon("reject", "", "default.clock.quantum = 256");
     let fd_count = || std::fs::read_dir("/proc/self/fd").unwrap().count();
     let before = fd_count();
     for _ in 0..3 {
@@ -98,7 +108,7 @@ fn check_rejected_startup() {
         builder.add_node(NodeSpec::master(1));
         let (filter, _controller, _capture, timing) = NativeDuplex::open(
             event_loop.clone(),
-            socket.to_str().unwrap(),
+            &socket,
             builder.build().unwrap(),
             128,
             true,
@@ -115,6 +125,7 @@ fn check_rejected_startup() {
             event_loop.run();
         }
         assert!(filter.startup_error(), "no asynchronous filter rejection");
+        assert!(!filter.callback_observed());
         assert_eq!(filter.quantum(), 0);
         drop(filter);
         assert!(timing.elapsed().is_none());
@@ -124,23 +135,127 @@ fn check_rejected_startup() {
     println!("connected startup rejection: 3 opens, zero callbacks, FDs {before} -> {after}");
 }
 
+fn wait_for_child(mut child: Child, label: &str, timeout: Duration, mut tick: impl FnMut()) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success(), "{label} exited with {status}");
+            return;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{label} deadline");
+        }
+        tick();
+    }
+}
+
+fn check_oversized_quantum() {
+    let (_daemon, remote) = private_daemon(
+        "oversized",
+        "{ name = libpipewire-module-client-node }",
+        "default.clock.quantum = 4096 default.clock.min-quantum = 4096 default.clock.max-quantum = 4096 default.clock.quantum-limit = 8192",
+    );
+    let event_loop = MainLoopRc::new(None).unwrap();
+    let context = ContextRc::new(&event_loop, None).unwrap();
+    let fd = UnixStream::connect(&remote).unwrap().into();
+    let core = context.connect_fd_rc(fd, None).unwrap();
+    let sink = SignalFilter::new(&core, false);
+    let mut builder = GraphBuilder::new(48_000);
+    builder.add_node(NodeSpec::master(1));
+    let (filter, _controller, _capture, _timing) = NativeDuplex::open(
+        event_loop.clone(),
+        &remote,
+        builder.build().unwrap(),
+        256,
+        false,
+    )
+    .unwrap();
+    let stop = event_loop.clone();
+    let timer = event_loop.loop_().add_timer(move |_| stop.quit());
+    let tick = || {
+        timer
+            .update_timer(Some(Duration::from_millis(5)), None)
+            .into_result()
+            .unwrap();
+        event_loop.run();
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while (!filter.callback_observed() || filter.node_id() == u32::MAX) && Instant::now() < deadline
+    {
+        tick();
+    }
+    assert_eq!(filter.quantum(), 4096, "oversized quantum negotiation");
+    let link = Command::new("pw-link")
+        .args(["Rusty:out_FL", "Rusty-test-sink:one"])
+        .env("PIPEWIRE_REMOTE", &remote)
+        .spawn()
+        .unwrap();
+    wait_for_child(link, "oversized fixture link", Duration::from_secs(2), tick);
+    // SAFETY: the retained filter owns this userdata and only the atomics are read here.
+    let sink_data = unsafe { &*sink.data };
+    use std::sync::atomic::Ordering::Relaxed;
+    let before = sink_data.oversized_callbacks.load(Relaxed);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while sink_data.oversized_callbacks.load(Relaxed) < before + 3 && Instant::now() < deadline {
+        tick();
+    }
+    assert!(sink_data.oversized_callbacks.load(Relaxed) >= before + 3);
+    assert_eq!(sink_data.oversized_nonzero.load(Relaxed), 0);
+    println!("oversized fixture: 4096-frame callbacks, no nonzero output reached the sink");
+}
+
 #[test]
 #[ignore = "starts private PipeWire daemons"]
 fn private_filter_lifecycle() {
+    const CHILD: &str = "RUSTY_PRIVATE_PIPEWIRE_FIXTURE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let absent = std::env::temp_dir().join(format!("rusty-no-remote-{}", std::process::id()));
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "private_filter_lifecycle",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("PIPEWIRE_REMOTE", &absent)
+            .spawn()
+            .unwrap();
+        assert!(
+            child.wait().unwrap().success(),
+            "private isolation fixture failed"
+        );
+        return;
+    }
     pipewire::init();
-    let (_daemon, socket) = private_daemon("duplex", "{ name = libpipewire-module-client-node }");
+    let (_daemon, socket) = private_daemon(
+        "duplex",
+        "{ name = libpipewire-module-client-node }",
+        "default.clock.quantum = 256",
+    );
     let path = socket.parent().unwrap();
-    let remote = socket.to_str().unwrap();
-    assert!(open_once(path.join("missing").to_str().unwrap(), 128, true).is_err());
-    let warmup = open_once(remote, 256, false).expect("adaptive warm-up filter");
+    let inherited = PathBuf::from(std::env::var_os("PIPEWIRE_REMOTE").unwrap());
+    assert!(!inherited.exists());
+    let remote = socket.as_path();
+    assert!(open_once(&path.join("missing"), 48_000, 128, true).is_err());
+    let warmup = open_once(remote, 48_000, 256, false).expect("adaptive warm-up filter");
     assert_eq!(warmup.0, 256, "adaptive quantum on the private daemon");
+    assert_eq!(
+        open_once(remote, 44_100, 256, false).unwrap_err(),
+        "incompatible graph rate"
+    );
+    println!(
+        "private graph opened with an inherited nonexistent PIPEWIRE_REMOTE override and rejected a mismatched clock"
+    );
     check_rejected_startup();
+    check_oversized_quantum();
     {
         let event_loop = MainLoopRc::new(None).unwrap();
         let context = ContextRc::new(&event_loop, None).unwrap();
-        let core = context
-            .connect_rc(Some(properties! { "remote.name" => remote }))
-            .unwrap();
+        let fd = UnixStream::connect(remote).unwrap().into();
+        let core = context.connect_fd_rc(fd, None).unwrap();
         let source = SignalFilter::new(&core, true);
         let sink = SignalFilter::new(&core, false);
         let mut builder = GraphBuilder::new(48_000);
@@ -173,7 +288,7 @@ fn private_filter_lifecycle() {
             event_loop.run();
         };
         let deadline = Instant::now() + Duration::from_secs(2);
-        while (filter.node_id() == u32::MAX || timing.elapsed().is_none())
+        while (filter.node_id() == u32::MAX || !filter.callback_observed())
             && !filter.startup_error()
             && Instant::now() < deadline
         {
@@ -188,16 +303,19 @@ fn private_filter_lifecycle() {
             !filter.startup_error(),
             "private duplex filter startup failed"
         );
-        assert!(timing.elapsed().is_some(), "first callback deadline");
+        assert!(filter.callback_observed(), "first callback deadline");
+        assert!(timing.elapsed().is_some(), "first callback timestamp");
         assert_eq!(filter.quantum(), 128, "fixed quantum negotiation");
+        let dump_path = path.join("graph.json");
         let dump = Command::new("pw-dump")
-            .arg("-r")
-            .arg(remote)
             .arg("-N")
-            .output()
+            .env("PIPEWIRE_REMOTE", remote)
+            .stdout(std::fs::File::create(&dump_path).unwrap())
+            .spawn()
             .expect("pw-dump available for private graph verification");
-        assert!(dump.status.success());
-        let dump: Vec<serde_json::Value> = serde_json::from_slice(&dump.stdout).unwrap();
+        wait_for_child(dump, "pw-dump", Duration::from_secs(2), tick);
+        let dump: Vec<serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(dump_path).unwrap()).unwrap();
         let node = dump
             .iter()
             .find(|node| node["id"].as_u64() == Some(u64::from(filter.node_id())))
@@ -213,27 +331,18 @@ fn private_filter_lifecycle() {
             ("Rusty:out_FL", "Rusty-test-sink:one"),
             ("Rusty:out_FR", "Rusty-test-sink:two"),
         ] {
-            let mut link = Command::new("pw-link")
+            let link = Command::new("pw-link")
                 .arg(from)
                 .arg(to)
                 .env("PIPEWIRE_REMOTE", remote)
                 .stdout(Stdio::null())
-                .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while link.try_wait().unwrap().is_none() && Instant::now() < deadline {
-                tick();
-            }
-            if link.try_wait().unwrap().is_none() {
-                let _ = link.kill();
-                panic!("link deadline: {from} -> {to}");
-            }
-            let output = link.wait_with_output().unwrap();
-            assert!(
-                output.status.success(),
-                "link {from} -> {to}: {}",
-                String::from_utf8_lossy(&output.stderr)
+            wait_for_child(
+                link,
+                &format!("link {from} -> {to}"),
+                Duration::from_secs(2),
+                tick,
             );
         }
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -279,7 +388,8 @@ fn private_filter_lifecycle() {
     let before = count();
     let mut measurements = Vec::new();
     for _ in 0..50 {
-        measurements.push(open_once(remote, 128, true).expect("filter callback before deadline"));
+        measurements
+            .push(open_once(remote, 48_000, 128, true).expect("filter callback before deadline"));
     }
     let after = count();
     measurements.sort_by_key(|x| x.1);
@@ -299,6 +409,8 @@ struct SignalData {
     source: bool,
     ports: [std::sync::atomic::AtomicPtr<std::ffi::c_void>; 2],
     good_blocks: std::sync::atomic::AtomicU64,
+    oversized_callbacks: std::sync::atomic::AtomicU64,
+    oversized_nonzero: std::sync::atomic::AtomicU64,
 }
 
 /// The caller must own the live, dequeued buffer until after the final sample access.
@@ -369,6 +481,27 @@ unsafe extern "C" fn signal_process(
     let data = unsafe { &*data.cast::<SignalData>() };
     // SAFETY: PipeWire supplies this clock snapshot for the current callback.
     let frames = unsafe { (*pos).clock.duration };
+    if frames == 4096 && !data.source {
+        for port in &data.ports {
+            let port = port.load(Ordering::Relaxed);
+            if !port.is_null() {
+                // SAFETY: the callback owns the live input port and returns any buffer immediately.
+                unsafe {
+                    let buffer = sys::pw_filter_dequeue_buffer(port);
+                    if !buffer.is_null() {
+                        if let Some(samples) =
+                            signal_samples(buffer, 4096 * size_of::<f32>() as u32, false)
+                            && (0..4096).any(|i| samples.add(i).read() != 0.0)
+                        {
+                            data.oversized_nonzero.fetch_add(1, Ordering::Relaxed);
+                        }
+                        sys::pw_filter_queue_buffer(port, buffer);
+                    }
+                }
+            }
+        }
+        data.oversized_callbacks.fetch_add(1, Ordering::Relaxed);
+    }
     if frames == 0 || frames > 2048 {
         return;
     }
@@ -462,6 +595,8 @@ impl SignalFilter {
             source,
             ports: Default::default(),
             good_blocks: Default::default(),
+            oversized_callbacks: Default::default(),
+            oversized_nonzero: Default::default(),
         });
         // SAFETY: the C listener registration initializes this plain hook storage.
         let hook: Box<pipewire::spa::sys::spa_hook> = Box::new(unsafe { std::mem::zeroed() });
