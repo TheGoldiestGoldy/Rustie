@@ -5,6 +5,19 @@
 - Bounce a track, group, or selected time range to a new Arrangement audio track. Freeze replays a hidden render while the original clips and devices remain available to Unfreeze. Flatten replaces the chain with its printed audio.
 - File → Export offers WAV, FLAC, MP3 and MIDI. Audio jobs can print the mix, selected channels or stems at a chosen rate, apply dither or normalization, and report true peak and integrated loudness from the written files.
 - Default stems cover direct tracks, groups and returns. They keep the same frame count, including with the optional shared tail. The export can be cancelled before publication.
+## 4 December 2026: Plug-in workers survive edits (launch 04, PR A)
+
+- **Plug-ins keep running through structural edits.** While the Arrangement
+  plays, adding a device, renaming a track or editing clips no longer respawns
+  an unchanged plug-in's isolated worker: the running effect and its bridge
+  move into the new graph at the live swap (`EffectRack::adopt_live_from`,
+  keyed by the insert's stable identity). A held synth note keeps sounding;
+  the child process keeps its PID. Changed bundles, classes or chain places
+  respawn as before.
+- Adoption is planned only for live swaps; stopped edits, Session playback and
+  recording keep the full restart path. If a planned adoption misses, the UI
+  rebuilds once so the insert respawns instead of staying dry.
+- No project-format change; no new dependencies.
 ## 4 December 2026: Stereo track-input recording (launch 08A)
 
 - Audio tracks can monitor and record another track at Pre FX, Post FX, or

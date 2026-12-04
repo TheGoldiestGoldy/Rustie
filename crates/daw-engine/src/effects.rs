@@ -433,6 +433,41 @@ impl EffectRack {
         }
         matched
     }
+
+    /// Move each running live plug-in bridge of `other` whose stamped
+    /// [`LivePluginEffect::runtime_key`] matches a unit here into this rack,
+    /// so the worker process and its bridge survive the graph swap. The
+    /// placeholder this rack built for the swap moves the other way and dies
+    /// with `other`. Audio thread at adoption: pointer swaps only, no
+    /// allocation or free. Returns how many bridges were adopted.
+    pub fn adopt_live_from(&mut self, other: &mut EffectRack) -> usize {
+        let mut matched = 0;
+        for unit in &mut self.units {
+            let EffectUnit::Live(effect) = &mut unit.unit else {
+                continue;
+            };
+            let key = effect.runtime_key();
+            if key == 0 {
+                continue;
+            }
+            let Some(source) =
+                other
+                    .units
+                    .iter_mut()
+                    .find_map(|candidate| match &mut candidate.unit {
+                        EffectUnit::Live(other_effect) if other_effect.runtime_key() == key => {
+                            Some(other_effect)
+                        }
+                        _ => None,
+                    })
+            else {
+                continue;
+            };
+            std::mem::swap(effect, source);
+            matched += 1;
+        }
+        matched
+    }
 }
 
 #[derive(Debug)]
