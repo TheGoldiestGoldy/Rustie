@@ -13,7 +13,7 @@ const INFINITE_PLUGIN_TAIL: u32 = i32::MAX as u32;
 
 struct PluginExportGraph {
     graph: daw_engine::AudioGraph,
-    runtimes: HashMap<u64, Vec<LivePluginRuntime>>,
+    runtimes: HashMap<u64, LivePluginRuntime>,
     latency_frames: u64,
     tail_frames: u64,
 }
@@ -78,30 +78,36 @@ fn plugin_export_span_with(
 
 fn plugin_export_span(
     project: &Project,
-    controls: &HashMap<(u64, usize), (LivePluginControl, usize)>,
+    runtimes: &HashMap<u64, LivePluginRuntime>,
 ) -> Result<(u64, u64), String> {
     plugin_export_span_with(project, |track, index| {
-        controls.get(&(track, index)).map(|(control, _)| {
-            (control.latency_samples(), control.tail_samples())
-        })
+        runtimes
+            .values()
+            .find(|runtime| runtime.track == track && runtime.slot == index)
+            .map(|runtime| {
+                (
+                    runtime.control.latency_samples(),
+                    runtime.control.tail_samples(),
+                )
+            })
     })
 }
 
-fn finish_offline_plugins(
-    runtimes: HashMap<u64, Vec<LivePluginRuntime>>,
-) -> Result<(), String> {
+fn finish_offline_plugins(runtimes: HashMap<u64, LivePluginRuntime>) -> Result<(), String> {
     let mut failures = Vec::new();
-    for (track, list) in runtimes {
-        for runtime in list {
-            let missed = runtime.missed_blocks.load(Ordering::Relaxed);
-            let class_id = runtime.class_id.clone();
-            if runtime.bridge.join().is_err() {
-                failures.push(format!("track {track}, {class_id}: worker thread panicked"));
-            } else if missed != 0 {
-                failures.push(format!(
-                    "track {track}, {class_id}: {missed} offline block(s) missed"
-                ));
-            }
+    for runtime in runtimes.into_values() {
+        let missed = runtime.missed_blocks.load(Ordering::Relaxed);
+        let class_id = runtime.class_id.clone();
+        if runtime.bridge.join().is_err() {
+            failures.push(format!(
+                "track {}, {class_id}: worker thread panicked",
+                runtime.track
+            ));
+        } else if missed != 0 {
+            failures.push(format!(
+                "track {}, {class_id}: {missed} offline block(s) missed",
+                runtime.track
+            ));
         }
     }
     if failures.is_empty() {
@@ -140,7 +146,7 @@ fn render_mix_to_wav_compensated(
     latency_frames: u64,
     path: &Path,
     sample_rate: u32,
-    runtimes: HashMap<u64, Vec<LivePluginRuntime>>,
+    runtimes: HashMap<u64, LivePluginRuntime>,
 ) -> Result<f32, String> {
     if output_frames == 0 {
         return Err("Nothing to export".into());
@@ -197,9 +203,9 @@ impl Studio {
         let playback_runtimes = std::mem::take(&mut self.live_plugin_runtimes);
         let playback_controls = std::mem::take(&mut self.live_clap_controls);
         let playback_errors = std::mem::take(&mut self.live_plugin_errors);
-        let compiled = self.compiled_graph_with_plugins(PluginGraphMode::Offline);
+        let compiled = self.compiled_graph_with_plugins(PluginGraphMode::Offline, false);
         let runtimes = std::mem::take(&mut self.live_plugin_runtimes);
-        let controls = std::mem::take(&mut self.live_clap_controls);
+        let _ = std::mem::take(&mut self.live_clap_controls);
         self.live_plugin_runtimes = playback_runtimes;
         self.live_clap_controls = playback_controls;
         self.live_plugin_errors = playback_errors;
@@ -214,7 +220,7 @@ impl Studio {
                 return Err(err);
             }
         };
-        let (latency_frames, tail_frames) = match plugin_export_span(&self.project, &controls) {
+        let (latency_frames, tail_frames) = match plugin_export_span(&self.project, &runtimes) {
             Ok(span) => span,
             Err(err) => {
                 drop(graph);
