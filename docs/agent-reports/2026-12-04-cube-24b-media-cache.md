@@ -1,5 +1,37 @@
 # Cube 24B media cache
 
+## Independent-review repair — 4 December 2026
+
+Review rejected original candidate `3b1a385`. Source commit
+`1061a357cb011d43802f035fd9e1c86003569859` resolves its three findings.
+
+- The chunked decoder checks the planned FFT dimensions before asking Rubato
+  to allocate. The legacy resident decoder follows its original path. A 1 Hz
+  source at a 48 kHz session rate fails the streamed conversion safely.
+- The versioned cache marker now binds a per-block SHA-256 checksum file.
+  The checked reader rejects same-length corruption and unexpected truncation.
+  Readers of an atomic cache replacement retain the original valid file.
+- Resident buffers, heads and offset windows share storage across loaders.
+  A weak sharing entry keeps only a small handle after the last window owner
+  drops the PCM buffer. The concurrent-load test covers one decode and shared
+  heads and offsets. The resident test covers sharing across loaders too.
+
+The final source logs, command records, exit files and hashes are in
+`target/cube-24b-validation/cache-review-final/`. Rust 1.97.0 formatting,
+whitespace and strict workspace Clippy passed. Focused media passed 7 with 1
+ignored. Cache integration passed 11 with 1 ignored. The explicit 20-minute
+case and 96 kHz case passed. The release realtime suite passed 37. Workspace
+tests passed 727 with 0 failures and 19 ignored under process-local Mesa EGL.
+An intervening development run compiled a test against the previous window
+API and exited 101. The fixed-source rerun above supersedes that log.
+
+The repaired cache retained 768,000 bytes for the head and 768,000 bytes for
+the midpoint window on both the 20-minute and one-hour tests. On the one-hour
+fixture, the cold build took 13.98 s and the warm load took 7.79 s with zero
+decoder invocations. These are isolated loader results. The 1.38 GB resident
+baseline, physical audio and later graph stages retain the scope described
+below. Fresh review and CI bind to the revised draft PR #67 candidate.
+
 ## Cache implementation and validation — 4 December 2026
 
 Source checkpoint `cbbb9f68622857a91411d11e42ede00fcefa60a3` on `cube/24B`
