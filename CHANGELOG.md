@@ -12,6 +12,26 @@
   `graph.rs::read_clip_frame`, and loop seams sample a prepared two-second
   window without disturbing a live voice cursor. No production playback path
   uses the transport yet; wiring is the next stage.
+## 4 December 2026: Stereo track-input recording (launch 08A)
+
+- Audio tracks can monitor and record another track at Pre FX, Post FX, or
+  Post Mixer, or capture the master mix. WAV takes use the graph's latency
+  compensation and retain their sample-aligned position when reopened.
+
+## 4 December 2026: Nested mixer groups (launch 08A)
+
+- Group buses can route into other groups. Arrangement fold arrows hide or
+  reveal descendants without changing playback. Group moves reject routing
+  cycles, and solo follows the selected channel through its parent buses.
+
+- Launch 07A: Arrangement lanes for FILTER resonance and BITCRUSHER wet, with graph-local ramps and manual fallback.
+
+## 3 December 2026: Stable native device IDs (launch 07A checkpoint)
+
+- Project format 5 adds persistent native instrument IDs and space for device, send and master automation lanes. Projects from format 4 and earlier retain their existing volume, pan and plug-in lanes.
+- Copying a channel gives its native devices new IDs and moves the copied lane links with them. Replacing a device of the same kind leaves the old lanes attached to their original ID.
+- Master volume, send levels and FILTER cutoff run in Arrangement playback and WAV export. On a track or master FILTER card, **Show cutoff automation** creates or reveals a lane at the current manual cutoff. Right-click a mixer send knob and select **Show send automation** to create a send lane. Other native effect and instrument parameters remain in development.
+- Saving an upgraded project retains tempo ramps and meter changes from brief 11 builds.
 
 ## 4 December 2026: Long-audio cache foundation (launch 24B)
 
