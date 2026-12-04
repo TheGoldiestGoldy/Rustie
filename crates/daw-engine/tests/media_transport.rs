@@ -873,24 +873,34 @@ fn cache_file(cache: &Path, extension: &str) -> PathBuf {
 #[test]
 fn retired_voices_are_reclaimed_and_survivors_continue() {
     let fixture = Fixture::new();
-    let source = source_of(20_000, signal);
+    let source = source_of(45_000, signal);
     let asset = streamed_asset(&fixture.cache(), &source);
     let transport = MediaTransport::new(RATE);
-    let (first, mut voice_first) = transport
+    let (first, _first_reader) = transport
         .create_voice(&asset, 0, Direction::Forward)
         .unwrap();
-    let (_second, mut voice_second) = transport
+    let (_second, mut survivor) = transport
         .create_voice(&asset, 1_000, Direction::Forward)
         .unwrap();
-    voice_first.seek(0, Direction::Forward);
-    voice_second.seek(1_000, Direction::Forward);
-    wait_for_buffered(&mut voice_second, 4_000);
+    assert_eq!(transport.registered_voice_count(), 2);
+    wait_for_buffered(&mut survivor, 16_000);
     first.retire();
-    std::thread::sleep(Duration::from_millis(20));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while transport.registered_voice_count() != 1 {
+        assert!(Instant::now() < deadline, "retired slot was retained");
+        std::thread::sleep(Duration::from_millis(1));
+    }
 
-    let mut out = vec![StereoFrame::ZERO; 256];
-    assert_eq!(voice_second.fill(&mut out).valid, 256);
-    assert_pcm_eq(&out, &asset_pcm(&asset)[1_000..1_256]);
+    // The seek is past both the head and the initial offset window. The
+    // old prefetched generation cannot satisfy it either.
+    let start = 25_000;
+    survivor.seek(start as u64, Direction::Forward);
+    survivor.advance_to(start as f64);
+    wait_for_buffered(&mut survivor, 1_024);
+    let mut out = [StereoFrame::ZERO; 256];
+    assert_eq!(survivor.fill(&mut out).valid, 256);
+    assert_pcm_eq(&out, &asset_pcm(&asset)[start..start + 256]);
+    assert_eq!(survivor.underrun_episodes(), 0);
     transport.shutdown();
 }
 
@@ -1198,4 +1208,78 @@ fn seam_preparation_requires_the_in_range_post_wrap_bracket() {
         (reference_read(&pcm, 23_999.5), SeamStatus::Valid)
     );
     assert!(SeamReader::new(&asset, 24_000, 1).is_err());
+}
+
+#[test]
+fn active_recovery_continues_across_eof_without_counting_a_boundary_gap() {
+    let fixture = Fixture::new();
+    let source = source_of(512, |index| {
+        if index < 64 {
+            constant(index)
+        } else {
+            StereoFrame::ZERO
+        }
+    });
+    let asset = streamed_asset(&fixture.cache(), &source);
+    let pcm = asset_pcm(&asset);
+    let transport = MediaTransport::new(RATE);
+    for interpolated in [false, true] {
+        for available in [false, true] {
+            let (_control, mut voice, mut producer) =
+                transport.create_idle_voice(&asset, 0, Direction::Forward);
+            assert!(producer.push_segment(0, 0, &pcm[..64]));
+            let mut warm = [StereoFrame::ZERO; 32];
+            assert_eq!(voice.fill(&mut warm).valid, 32);
+            voice.seek(496, Direction::Forward);
+            if available {
+                assert!(producer.push_segment(voice.generation(), 495, &pcm[495..]));
+            }
+            let mut tail = [StereoFrame::ZERO; 160];
+            if interpolated {
+                for (offset, frame) in tail.iter_mut().enumerate() {
+                    let position = (496 + offset) as f64 + 0.5;
+                    if offset.is_multiple_of(32) {
+                        voice.advance_to(position);
+                    }
+                    *frame = match voice.frame_at(position) {
+                        FrameStatus::Valid(frame) if offset < 16 && available => frame,
+                        FrameStatus::Unavailable(frame) if offset < 16 && !available => frame,
+                        FrameStatus::OutOfRange(frame) if offset >= 16 => frame,
+                        status => panic!("unexpected status at {position}: {status:?}"),
+                    };
+                }
+            } else {
+                let report = voice.fill(&mut tail);
+                assert!(report.eof);
+                assert_eq!(report.episode, !available);
+            }
+            assert_eq!(voice.underrun_episodes(), u64::from(!available));
+            let mut output = vec![warm[31]];
+            output.extend(tail);
+            let step = largest_step(&output);
+            assert!(step <= 0.01, "seek-gap-to-EOF recovery step {step}");
+            eprintln!(
+                "EOF recovery step {step:.8} FS, interpolated {interpolated}, data available {available}"
+            );
+            assert_eq!(tail[159], StereoFrame::ZERO);
+        }
+    }
+}
+
+#[test]
+fn integer_varispeed_position_preserves_hermite_signed_zero_parity() {
+    let fixture = Fixture::new();
+    let asset = streamed_asset(&fixture.cache(), &source_of(8, signal));
+    let transport = MediaTransport::new(RATE);
+    let (_control, mut voice, mut producer) =
+        transport.create_idle_voice(&asset, 1, Direction::Forward);
+    let mut pcm = [StereoFrame::ZERO; 8];
+    pcm[1].left = -0.0;
+    assert!(producer.push_segment(0, 0, &pcm));
+    voice.advance_to(1.0);
+    let FrameStatus::Valid(frame) = voice.frame_at(1.0) else {
+        panic!("buffered frame must be valid");
+    };
+    let expected = reference_hermite(0.0, -0.0, 0.0, 0.0, 0.0);
+    assert_eq!(frame.left.to_bits(), expected.to_bits());
 }

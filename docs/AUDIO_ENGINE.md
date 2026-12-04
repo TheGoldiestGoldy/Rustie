@@ -59,7 +59,8 @@ UI / control thread
   bracket and leaves the live cursor in place.
 - The transport counts one underrun per starvation episode, including any
   in-range seeks before PCM or an intentional boundary returns. It carries a
-  declick envelope across blocks, with a minimum 64-frame transition. Tests
+  declick envelope across blocks and finishes an active recovery at EOF
+  without counting a new underrun. Tests
   measured the recovery contribution at or below -40 dBFS for normalized
   constant PCM. Source transients keep their own sample differences.
   Graph retirement will reclaim rings and windows on the control thread.

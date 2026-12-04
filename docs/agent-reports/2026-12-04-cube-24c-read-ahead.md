@@ -164,3 +164,20 @@ The integer/fractional, continuous-gap and seam regressions reproduced on
 intentional EOF before asserting the next episode. The scheduler test checks
 the coverage priority before a peer becomes overdue and the ordering after.
 Source-bound records are under `target/cube-24c-validation/review-followup/`.
+
+
+### Boundary and retirement review repair
+
+The review of `80ef4f0` found a recovery tail that could cut at EOF, a
+signed-zero difference at integer varispeed positions, and a retirement test
+that did not require a disk refill. The new regressions reproduced a
+0.8399714 FS EOF step and the signed-zero mismatch. The consumer now renders
+an active recovery into intentional silence, uses the shared Hermite
+calculation for all varispeed positions, and retains direct copying in
+unit-rate block reads. Callers must render the output carried by both
+`FrameStatus::Unavailable` and `FrameStatus::OutOfRange`.
+
+The retirement regression verifies that the reader removed the retired slot,
+then seeks its surviving peer past both prepared windows and waits for
+current-generation disk PCM. Evidence is stored under
+`target/cube-24c-validation/review-boundaries/`.

@@ -101,8 +101,8 @@ pub enum FrameStatus {
     /// A PCM frame; source-boundary brackets read as zero, matching
     /// `graph.rs::read_clip_frame`.
     Valid(StereoFrame),
-    /// The position is outside the source: intentional silence.
-    OutOfRange,
+    /// Intentional boundary. Render the returned recovery tail or silence.
+    OutOfRange(StereoFrame),
     /// The source frame is missing. Render the returned fade-out or silence.
     Unavailable(StereoFrame),
 }
@@ -284,6 +284,7 @@ pub struct VoiceReader {
     // segments and reading the second segment reclaims the first.
     bracket: [Option<(i64, StereoFrame)>; 4],
     starving: bool,
+    at_boundary: bool,
     episodes: u64,
     output: Recovery,
 }
@@ -415,7 +416,10 @@ impl VoiceReader {
         self.bracket = [None; 4];
         // A seek during a gap changes its position without ending it.
         // Preserve the episode and fade until PCM or a boundary arrives.
-        if self.output.last.is_some() && !self.starving {
+        if self.output.last.is_some()
+            && !self.starving
+            && (!self.at_boundary || position < self.frames)
+        {
             self.output.start();
         }
     }
@@ -445,8 +449,7 @@ impl VoiceReader {
             } else {
                 report.eof = true;
                 report.silent += 1;
-                self.intentional_silence();
-                StereoFrame::ZERO
+                self.render_boundary()
             };
             self.play_cursor = self
                 .play_cursor
@@ -467,22 +470,17 @@ impl VoiceReader {
     }
 
     /// Render one source position within the block started by `advance_to`.
-    /// Integer positions use a direct read. Fractional brackets use zero
-    /// outside the source and the shared playback Hermite interpolation.
+    /// Varispeed uses the playback Hermite calculation at every position,
+    /// with zero outside the source. Use `fill` for direct unit-rate reads.
     pub fn frame_at(&mut self, play_pos: f64) -> FrameStatus {
         if !play_pos.is_finite() || play_pos < 0.0 || play_pos as u64 >= self.frames {
-            self.intentional_silence();
-            return FrameStatus::OutOfRange;
+            return FrameStatus::OutOfRange(self.render_boundary());
         }
         let floor = play_pos.floor();
         let index = floor as i64;
         self.play_cursor = index;
         let t = (play_pos - floor) as f32;
-        let frame = if t == 0.0 {
-            self.bracket_sample(index)
-        } else {
-            self.interpolate(index, t)
-        };
+        let frame = self.interpolate(index, t);
         let output = self.render_frame(frame);
         if frame.is_some() {
             FrameStatus::Valid(output)
@@ -527,20 +525,24 @@ impl VoiceReader {
 
     fn render_frame(&mut self, frame: Option<StereoFrame>) -> StereoFrame {
         let missing = frame.is_none();
-        if missing != self.starving {
+        if missing != self.starving || (self.at_boundary && self.output.blend.is_some()) {
             self.output.start();
-            self.episodes += u64::from(missing);
-            self.starving = missing;
         }
+        self.episodes += u64::from(missing && !self.starving);
+        self.starving = missing;
+        self.at_boundary = false;
         self.output.render(frame.unwrap_or(StereoFrame::ZERO))
     }
 
-    fn intentional_silence(&mut self) {
+    fn render_boundary(&mut self) -> StereoFrame {
+        if !self.at_boundary && !self.starving && self.output.blend.is_some() {
+            // A recovery toward valid PCM must switch targets at EOF.
+            // A starving voice is already recovering toward silence.
+            self.output.start();
+        }
         self.starving = false;
-        self.output = Recovery {
-            last: Some(StereoFrame::ZERO),
-            blend: None,
-        };
+        self.at_boundary = true;
+        self.output.render(StereoFrame::ZERO)
     }
 
     fn reset_budget(&mut self) {
@@ -798,16 +800,20 @@ struct TransportInner {
 
 impl std::fmt::Debug for TransportInner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let voices = self
-            .voices
-            .lock()
-            .map(|voices| voices.len())
-            .unwrap_or_default();
         f.debug_struct("TransportInner")
-            .field("voices", &voices)
+            .field("voices", &self.voice_count())
             .field("fill_frames", &self.fill_frames)
             .field("ring_bytes", &self.ring_bytes)
             .finish()
+    }
+}
+
+impl TransportInner {
+    fn voice_count(&self) -> usize {
+        self.voices
+            .lock()
+            .map(|voices| voices.len())
+            .unwrap_or_default()
     }
 }
 
@@ -854,6 +860,12 @@ impl MediaTransport {
     /// Source frames kept filled ahead of each voice's position.
     pub fn fill_frames(&self) -> u64 {
         self.inner.fill_frames
+    }
+
+    /// Count registered reader slots, including retirement pending cleanup.
+    /// This diagnostic acquires the registry lock on the control thread.
+    pub fn registered_voice_count(&self) -> usize {
+        self.inner.voice_count()
     }
 
     /// Create a voice for a streamed asset on the control thread. The voice
@@ -933,6 +945,7 @@ impl MediaTransport {
             reclaim_bytes: 0,
             bracket: [None; 4],
             starving: false,
+            at_boundary: false,
             episodes: 0,
             output: Recovery::default(),
         };
