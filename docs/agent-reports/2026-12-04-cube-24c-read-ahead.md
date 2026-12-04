@@ -105,7 +105,10 @@ and realtime-test ownership before touching `driver.rs` or `rt_no_alloc.rs`.
 
 ### 5. Git and files
 
-Clean `cube/24C` at the recorded checkpoint; all changed paths are owned by
-the 24C queue entry. The exact commit SHA is recorded in the brief handoff.
-No push, PR, merge or installation yet; independent review via `review24C`
-is queued in the coordinator with `tasks/24C-read-ahead-review.md`.
+Clean `cube/24C` at implementation commit
+`f6fce67325d6fb18b20f4030de3e55381dd0239e` (8 files, 2,291 insertions), pushed
+to `origin/cube/24C`; draft PR #68 targets merged main `7aa8161b`. All changed
+paths are owned by the 24C queue entry. Independent review via `review24C` is
+queued in the coordinator with `tasks/24C-read-ahead-review.md`; the
+implementation lane belongs to the owner-assigned OpenCode session, so the
+reviewer must be a different session. No merge or installation yet.
