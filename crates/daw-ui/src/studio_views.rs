@@ -862,7 +862,8 @@ impl Studio {
         let width = TRACK_HEADER_W + beats as f32 * self.zoom + 12.0;
         let track_count = self.project.tracks.len();
         let track_height = self.project.tracks.iter().map(arrangement_row_total_height).sum::<f32>();
-        let height = (TIMELINE_TOP + track_height.max(TRACK_ROW_H) + TRACK_ROW_H)
+        let master_lane_height = self.project.master.automation.len() as f32 * AUTOMATION_LANE_H;
+        let height = (TIMELINE_TOP + track_height.max(TRACK_ROW_H) + master_lane_height + TRACK_ROW_H)
             .max(ui.available_height() - 4.0);
         let mut clip_click = None;
         let mut drag_selection = None;
@@ -897,12 +898,20 @@ impl Studio {
         let key_zoom = self.take_key_zoom(ZoomTarget::Arrangement);
         let primary = self.selected_clip;
         let master_meter = self.master_meter_mono();
-        // Lane names read the running plug-ins' parameter tables.
-        let lane_labels: Vec<Vec<String>> = self.project.tracks.iter()
-            .map(|track| track.automation.iter()
-                .map(|lane| self.automation_lane_label(track.id, lane.target))
-                .collect())
+        let lane_labels: Vec<Vec<_>> = self.project.tracks.iter()
+            .map(|track| (track.id, track.automation.as_slice()))
+            .chain(std::iter::once((MASTER_CHANNEL_KEY, self.project.master.automation.as_slice())))
+            .map(|(owner, lanes)| lanes.iter().map(|lane| (
+                self.automation_lane_label(owner, lane.target),
+                self.device_automation_info(owner, lane.target),
+            )).collect())
             .collect();
+        let reveal_lane = ui.ctx().data_mut(|data| {
+            let key = egui::Id::new(REVEAL_AUTOMATION_LANE);
+            let lane = data.get_temp::<(u64, AutomationTarget)>(key);
+            data.remove::<(u64, AutomationTarget)>(key);
+            lane
+        });
         let selected_ids = &self.arrangement_selection;
         let is_clip_selected = |id| {
             primary == Some(id)
@@ -1535,21 +1544,34 @@ impl Studio {
                     }
                 }
 
-                // Automation lanes sit under their track's clip row.
+                // Track lanes sit under their clip rows, master lanes below all tracks.
                 let mut lane_y = canvas.top() + TIMELINE_TOP;
-                for (track_at, track) in self.project.tracks.iter().enumerate() {
-                    lane_y += arrangement_track_height(track);
-                    for (lane_index, label) in lane_labels[track_at].iter().enumerate() {
+                let owners = self.project.tracks.iter().map(|track| {
+                    (track.id, arrangement_track_height(track), track.automation.as_slice())
+                }).chain(std::iter::once((
+                    MASTER_CHANNEL_KEY,
+                    TRACK_ROW_H + (track_height.max(TRACK_ROW_H) - track_height),
+                    self.project.master.automation.as_slice(),
+                )));
+                for ((owner, row_height, lanes), labels) in owners.zip(&lane_labels) {
+                    lane_y += row_height;
+                    for (lane_index, (lane, (label, parameter))) in lanes.iter().zip(labels).enumerate() {
                         let rect = Rect::from_min_size(Pos2::new(canvas.left(), lane_y),
                             Vec2::new(canvas.width(), AUTOMATION_LANE_H));
                         lane_y += AUTOMATION_LANE_H;
+                        if reveal_lane == Some((owner, lane.target)) {
+                            let x = ui.clip_rect().center().x;
+                            ui.scroll_to_rect(Rect::from_min_max(
+                                Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom()),
+                            ), None);
+                        }
                         if !ui.is_rect_visible(rect) {
                             continue;
                         }
-                        if let Some(edit) = automation_lane_ui(ui, &painter, track,
+                        if let Some(edit) = automation_lane_ui(ui, &painter, owner, lane,
                             label, lane_index, rect,
                             canvas.left() + TRACK_HEADER_W, self.zoom, self.snap,
-                            &mut self.automation_drag)
+                            &mut self.automation_drag, *parameter)
                         {
                             automation_edit = Some(edit);
                         }
@@ -1608,16 +1630,20 @@ impl Studio {
                 }
                 // Empty space below the tracks: an instrument or sample dropped
                 // here gets a new track of the right kind.
+                let master_y = canvas.top() + TIMELINE_TOP + track_height.max(TRACK_ROW_H);
+                let empty_top = if master_lane_height > 0.0 {
+                    master_y + TRACK_ROW_H + master_lane_height
+                } else {
+                    next_row_y
+                };
                 let empty_space = Rect::from_min_max(
-                    Pos2::new(canvas.left(), next_row_y), canvas.max);
-                help_at(ui, Rect::from_min_max(Pos2::new(canvas.left() + TRACK_HEADER_W, next_row_y), canvas.max),
+                    Pos2::new(canvas.left(), empty_top), canvas.max);
+                help_at(ui, Rect::from_min_max(Pos2::new(canvas.left() + TRACK_HEADER_W, empty_top), canvas.max),
                     "EMPTY SPACE", "Drop an instrument or sample here for a new track.");
                 if empty_space.height() > 4.0
                     && let Some(item) = library_drop_on(ui, empty_space, None) {
                     library_drop = Some((None, item));
                 }
-                let master_y = canvas.top() + TIMELINE_TOP
-                    + track_height.max(TRACK_ROW_H);
                 let master = Rect::from_min_size(Pos2::new(canvas.left(), master_y),
                     Vec2::new(TRACK_HEADER_W, TRACK_ROW_H));
                 painter.rect_filled(master, 0.0, EG_CARBON);
@@ -2137,6 +2163,113 @@ mod track_lane_context_tests {
             button: egui::PointerButton::Secondary, pressed: false,
             modifiers: egui::Modifiers::NONE }], egui::Modifiers::NONE);
         assert_eq!(studio.project.tracks[0].automation[0].points.len(), 1);
+    }
+
+    #[test]
+    fn native_effect_cards_author_resonance_and_wet_lanes() {
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        let track = studio.project.tracks[0].id;
+        studio.selected_track = Some(track);
+        for (kind, param, label, value) in [
+            (BuiltinEffectKind::Filter, daw_core::EffectParam::Resonance, "Show resonance automation", 0.37),
+            (BuiltinEffectKind::Bitcrusher, daw_core::EffectParam::Wet, "Show wet automation", 0.63),
+        ] {
+            let mut effect = BuiltinEffect::new(kind);
+            effect.beat.resonance = value;
+            effect.wet = value;
+            let uid = effect.uid;
+            studio.effect_chain_mut(track).unwrap().clear();
+            studio.effect_chain_mut(track).unwrap().push(effect);
+            let mut frame = |events| ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 480.0))),
+                events, ..Default::default()
+            }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| studio.draw_effect_chain(ui)); });
+            let output = frame(Vec::new());
+            let button = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos + text.galley.size() * 0.5),
+                _ => None,
+            }).expect("device card exposes automation action");
+            for pressed in [true, false] {
+                let _ = frame(vec![egui::Event::PointerMoved(button), pointer_button(button, pressed, egui::Modifiers::NONE)]);
+            }
+            let lane = studio.project.tracks[0].automation.iter().find(|lane| lane.target == AutomationTarget::DeviceParam { device_uid: uid, param: param as u16 }).expect("lane created");
+            assert!((lane.points[0].value - value).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn filter_card_authors_and_reveals_track_and_master_cutoff_lanes() {
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        let track_id = studio.project.tracks[0].id;
+        // The master lane begins below the viewport and must scroll into view.
+        for id in 100..118 {
+            studio.project.tracks.push(Track::new(id, "Empty", TrackKind::Midi));
+        }
+        studio.selected_track = Some(track_id);
+        for owner in [track_id, MASTER_CHANNEL_KEY] {
+            if owner == MASTER_CHANNEL_KEY {
+                studio.select_master();
+            }
+            let mut effect = BuiltinEffect::new(BuiltinEffectKind::Filter);
+            effect.beat.cutoff_hz = 200.0;
+            let uid = effect.uid;
+            studio.effect_chain_mut(owner).unwrap().push(effect);
+
+            let mut card_frame = |events| ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 480.0))),
+                events, ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| studio.draw_effect_chain(ui));
+            });
+            let output = card_frame(Vec::new());
+            let button = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Show cutoff automation" => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                _ => None,
+            }).expect("FILTER card exposes the automation action");
+            for _ in 0..2 {
+                for pressed in [true, false] {
+                    let _ = card_frame(vec![egui::Event::PointerMoved(button),
+                        pointer_button(button, pressed, egui::Modifiers::NONE)]);
+                }
+            }
+            let lanes = studio.automation_lanes_mut(owner).unwrap();
+            assert_eq!(lanes.len(), 1, "reopening the lane must not duplicate it");
+            let target = lanes[0].target;
+            let param = daw_core::EffectParam::Cutoff as u16;
+            assert_eq!(target, if owner == MASTER_CHANNEL_KEY {
+                AutomationTarget::MasterDevice { device_uid: uid, param }
+            } else {
+                AutomationTarget::DeviceParam { device_uid: uid, param }
+            });
+            assert!((lanes[0].points[0].value - 1.0 / 3.0).abs() < 1e-6);
+            for _ in 0..35 {
+                arrangement_frame(&ctx, &mut studio, vec![], egui::Modifiers::NONE);
+            }
+            let lane = ctx.read_response(egui::Id::new(("automation-lane", owner, 0_usize)))
+                .expect("lane scrolled into the Arrangement viewport").interact_rect;
+            let point = Pos2::new(lane.left() + studio.zoom * 2.0, lane.center().y);
+            assert!(lane.contains(point));
+            for pressed in [true, false] {
+                arrangement_frame(&ctx, &mut studio, vec![egui::Event::PointerMoved(point),
+                    pointer_button(point, pressed, egui::Modifiers::NONE)], egui::Modifiers::NONE);
+            }
+            assert_eq!(studio.automation_lanes_mut(owner).unwrap()[0].points.len(), 2);
+            assert_eq!(studio.effect_chain(owner).unwrap()[0].beat.cutoff_hz, 200.0);
+
+            let on = ctx.read_response(egui::Id::new(("automation-key", owner, 0_usize, "on")))
+                .unwrap().interact_rect.center();
+            for pressed in [true, false] {
+                arrangement_frame(&ctx, &mut studio, vec![egui::Event::PointerMoved(on),
+                    pointer_button(on, pressed, egui::Modifiers::NONE)], egui::Modifiers::NONE);
+            }
+            assert!(!studio.automation_lanes_mut(owner).unwrap()[0].enabled);
+        }
+        let bytes = daw_core::project_to_json(&studio.project, false).unwrap();
+        assert_eq!(daw_core::load_project_bytes(&bytes).unwrap().project, studio.project);
     }
 
     #[test]

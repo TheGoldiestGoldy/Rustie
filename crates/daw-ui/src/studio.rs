@@ -199,6 +199,7 @@ pub struct Studio {
     /// the direct-to-master paths a soloed return cuts), with the gain last
     /// sent, so knob moves send only what changed (studio_sends.rs).
     live_routes: Vec<LiveRoute>,
+    offline_routes: Vec<LiveRoute>,
     /// Live knob values of every built-in effect, keyed by track and effect
     /// uid, shared with the DSP units of the playing graph
     /// (studio_live_params.rs). A knob writes here; it never recompiles.
@@ -243,10 +244,10 @@ pub struct Studio {
     keyboard_octave: i8,
     instrument_tones: HashMap<u64, SoundFontTone>,
     /// Lock-free UI-to-audio parameter bridges keyed by track ID.
-    lnf1_handles: HashMap<u64, Lnf1ParamHandle>,
+    lnf1_handles: HashMap<InstrumentKey, Lnf1ParamHandle>,
     lnf1_page: Lnf1Page,
     /// Parameter stores and panel state of PNO-1 / EPN-1 / SYN-1 / FM-1, by track.
-    native_handles: HashMap<u64, daw_engine::NativeParamHandle>,
+    native_handles: HashMap<InstrumentKey, daw_engine::NativeParamHandle>,
     native_panels: HashMap<u64, NativePanelState>,
     /// DRUM RACK / SAMPLER sample buffers and their lock-free handles.
     native_samples: NativeSampleCache,
@@ -254,9 +255,9 @@ pub struct Studio {
     factory: FactoryUi,
     /// Loaded MULTI-SAMPLER instruments, by SFZ reference.
     multi_samples: MultiSampleCache,
-    multi_handles: HashMap<u64, MultiSamplerHandle>,
-    drum_rack_handles: HashMap<u64, DrumRackHandle>,
-    sampler_handles: HashMap<u64, SamplerHandle>,
+    multi_handles: HashMap<InstrumentKey, MultiSamplerHandle>,
+    drum_rack_handles: HashMap<InstrumentKey, DrumRackHandle>,
+    sampler_handles: HashMap<InstrumentKey, SamplerHandle>,
     drum_ui: DrumRackUi,
     /// Step sequencer view state (studio_steps.rs).
     step_ui: StepUi,
@@ -671,6 +672,7 @@ impl Studio {
             fx_rebuild_pending: false,
             master_focus: None,
             live_routes: Vec::new(),
+            offline_routes: Vec::new(),
             effect_params: HashMap::new(),
             graph_compiles: 0,
             live_plugin_errors: HashMap::new(),
@@ -1206,6 +1208,13 @@ impl Studio {
     ) -> Result<daw_engine::AudioGraph, String> {
         let enable_live = plugin_mode == PluginGraphMode::Realtime;
         let enable_plugins = plugin_mode != PluginGraphMode::Disabled;
+        // Offline nodes for a track share a graph-private parameter bank.
+        // They must never publish into the live UI/audio handles.
+        let mut offline_lnf1_handles = HashMap::new();
+        let mut offline_native_handles = HashMap::new();
+        let mut offline_drum_handles = HashMap::new();
+        let mut offline_sampler_handles = HashMap::new();
+        let mut offline_multi_handles = HashMap::new();
         self.graph_compiles += 1;
         // Pasted or hand-built inserts may lack a unique id; live parameters
         // are addressed by it.
@@ -1215,6 +1224,7 @@ impl Studio {
         self.project.keep_returns_last();
         if enable_live {
             self.prune_effect_params();
+            self.prune_instrument_handles();
         }
         if enable_plugins {
             // Parameters moved since the last capture live only in the running
@@ -1521,15 +1531,35 @@ impl Studio {
                                 sample_rate: self.sample_rate,
                                 soundfonts: &self.soundfonts,
                                 instrument_tones: &self.instrument_tones,
-                                lnf1_handles: &mut self.lnf1_handles,
-                                native_handles: &mut self.native_handles,
+                                lnf1_handles: if enable_live {
+                                    &mut self.lnf1_handles
+                                } else {
+                                    &mut offline_lnf1_handles
+                                },
+                                native_handles: if enable_live {
+                                    &mut self.native_handles
+                                } else {
+                                    &mut offline_native_handles
+                                },
                                 soundfont_handles: &mut self.soundfont_handles,
                                 soundfont_error: &mut self.soundfont_error,
                                 native_samples: &mut self.native_samples,
                                 multi_samples: &mut self.multi_samples,
-                                multi_handles: &mut self.multi_handles,
-                                drum_rack_handles: &mut self.drum_rack_handles,
-                                sampler_handles: &mut self.sampler_handles,
+                                multi_handles: if enable_live {
+                                    &mut self.multi_handles
+                                } else {
+                                    &mut offline_multi_handles
+                                },
+                                drum_rack_handles: if enable_live {
+                                    &mut self.drum_rack_handles
+                                } else {
+                                    &mut offline_drum_handles
+                                },
+                                sampler_handles: if enable_live {
+                                    &mut self.sampler_handles
+                                } else {
+                                    &mut offline_sampler_handles
+                                },
                             })
                             .build(
                                 track.id,
@@ -1794,6 +1824,8 @@ impl Studio {
                         to: destination,
                         send: Some((track.id, return_id)),
                         gain,
+                        pre_fader,
+                        automation_audible: None,
                     });
                     if pre_fader {
                         builder.route_pre_fader(source, destination, gain);
@@ -1828,17 +1860,31 @@ impl Studio {
                     to,
                     send: None,
                     gain,
+                    pre_fader: false,
+                    automation_audible: None,
                 });
             }
             builder.route(from, to, gain);
         }
+        add_sidechain_routes(&mut builder, &self.project, &key_nodes);
+        let mut graph = builder
+            .build()
+            .map_err(|err| format!("Cannot compile audio graph: {err:?}"))?;
+        if self.view == View::Arrangement {
+            for route in &mut live_routes {
+                if route.send_lane(&self.project).is_some() {
+                    let audible = route.send_audible(&self.project);
+                    graph.gate_route(route.from, route.to, audible);
+                    route.automation_audible = Some(audible);
+                }
+            }
+        }
         if enable_live {
             self.live_routes = live_routes;
+        } else {
+            self.offline_routes = live_routes;
         }
-        add_sidechain_routes(&mut builder, &self.project, &key_nodes);
-        builder
-            .build()
-            .map_err(|err| format!("Cannot compile audio graph: {err:?}"))
+        Ok(graph)
     }
 
     fn compiled_midi_events(&self) -> Vec<(u64, EngineCommand)> {
@@ -2399,6 +2445,7 @@ impl Studio {
         self.last_autosave = Instant::now();
         self.project = project;
         self.instrument_tones.clear();
+        self.clear_instrument_handles();
         self.load_project_soundfonts();
         self.live_plugin_errors.clear();
         self.live_plugin_runtimes.clear();
