@@ -1,5 +1,14 @@
 # Changelog
 
+## 4 December 2026: Long-audio cache foundation (launch 24B)
+
+- Added a standalone media loader with bounded decoding, reusable session-rate
+  PCM cache files, shared playback windows and persistent waveform peaks. Disk
+  playback and the Settings controls are later stages.
+- Reject incomplete fixed-block audio and FLAC with a declared sample count
+  during cache creation. Rebuild older cache manifests on access. Clips can
+  keep prepared windows and registered resident PCM across asset reloads.
+
 ## 3 December 2026: Close the licensing guard gaps (launch 29, follow-up)
 
 - Repository content now has its own explicit licence allowlist in `CONTENT_SOURCES.json` (`CC0-1.0`, `GPL-3.0-or-later`, `MIT`). The guard rejects any repository entry outside it, including `Unspecified`, and rejects an allowlist that contains non-commercial, proprietary, SSPL or BUSL terms. Previously only download sources were checked against a list.

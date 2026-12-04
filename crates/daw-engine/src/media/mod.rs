@@ -1,13 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Off-audio-thread identity and resident sample accounting foundations.
 //!
-//! A caller supplies a content digest computed from the source bytes. The digest
-//! algorithm and cache format are intentionally not specified by this module.
-//! Nothing here opens media, changes playback, or enforces a memory budget.
+//! The media loader prepares resident or cached assets on the control thread.
+//! Graph integration and release of retired assets belong to the caller.
+
+mod cache;
+mod pcm;
+mod peaks;
+
+pub use cache::{AudioAsset, MediaLoader, SampleWindow, StreamedAsset};
+pub use pcm::BlockingReader;
+pub use peaks::{Peak, PeakFile};
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::graph::StereoFrame;
 
@@ -27,6 +34,50 @@ pub struct ResidentAsset {
     pub frames: Arc<[StereoFrame]>,
 }
 
+impl ResidentAsset {
+    // Registration retains the exact caller allocation, including user-constructed
+    // assets. A decode may reuse a registered allocation only if its PCM matches.
+    fn shared(
+        self,
+        same_frames: impl Fn(&Arc<[StereoFrame]>, &Arc<[StereoFrame]>) -> bool,
+    ) -> Arc<Self> {
+        type Residents = HashMap<AssetId, Vec<Weak<ResidentAsset>>>;
+        static RESIDENTS: OnceLock<Mutex<Residents>> = OnceLock::new();
+        let mut residents = RESIDENTS
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = residents
+            .get(&self.id)
+            .into_iter()
+            .flatten()
+            .filter_map(Weak::upgrade)
+            .find(|other| same_frames(&self.frames, &other.frames))
+        {
+            return existing;
+        }
+        residents.retain(|_, entries| {
+            entries.retain(|entry| entry.strong_count() > 0);
+            !entries.is_empty()
+        });
+        let asset = Arc::new(self);
+        residents
+            .entry(asset.id)
+            .or_default()
+            .push(Arc::downgrade(&asset));
+        asset
+    }
+
+    fn from_decoded(id: AssetId, frames: Arc<[StereoFrame]>) -> Arc<Self> {
+        Self { id, frames }.shared(|a, b| {
+            a.len() == b.len()
+                && a.iter().zip(b.iter()).all(|(a, b)| {
+                    a.left.to_bits() == b.left.to_bits() && a.right.to_bits() == b.right.to_bits()
+                })
+        })
+    }
+}
+
 /// Failure to register an asset without making the accounting ambiguous.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AccountingError {
@@ -43,7 +94,7 @@ pub enum AccountingError {
 /// Callers must remove assets when they stop belonging to the accounted set.
 #[derive(Default, Debug)]
 pub struct ResidentMemory {
-    assets: HashMap<AssetId, Arc<[StereoFrame]>>,
+    assets: HashMap<AssetId, Arc<ResidentAsset>>,
     bytes: usize,
 }
 
@@ -59,7 +110,7 @@ impl ResidentMemory {
     /// Register an asset. Re-registering the same identity and allocation is a no-op.
     pub fn register(&mut self, asset: &ResidentAsset) -> Result<(), AccountingError> {
         if let Some(existing) = self.assets.get(&asset.id) {
-            return if Arc::ptr_eq(existing, &asset.frames) {
+            return if Arc::ptr_eq(&existing.frames, &asset.frames) {
                 Ok(())
             } else {
                 Err(AccountingError::ConflictingAsset)
@@ -68,7 +119,7 @@ impl ResidentMemory {
         let shared = self
             .assets
             .values()
-            .any(|frames| Arc::ptr_eq(frames, &asset.frames));
+            .any(|existing| Arc::ptr_eq(&existing.frames, &asset.frames));
         let bytes = if shared {
             self.bytes
         } else {
@@ -81,22 +132,23 @@ impl ResidentMemory {
                 .checked_add(payload)
                 .ok_or(AccountingError::Overflow)?
         };
-        self.assets.insert(asset.id, Arc::clone(&asset.frames));
+        self.assets
+            .insert(asset.id, asset.clone().shared(Arc::ptr_eq));
         self.bytes = bytes;
         Ok(())
     }
 
     /// Remove one identity; shared PCM remains counted until its last identity is removed.
     pub fn remove(&mut self, id: &AssetId) -> bool {
-        let Some(frames) = self.assets.remove(id) else {
+        let Some(asset) = self.assets.remove(id) else {
             return false;
         };
         if !self
             .assets
             .values()
-            .any(|other| Arc::ptr_eq(other, &frames))
+            .any(|other| Arc::ptr_eq(&other.frames, &asset.frames))
         {
-            self.bytes -= std::mem::size_of_val(&*frames);
+            self.bytes -= std::mem::size_of_val(&*asset.frames);
         }
         true
     }
