@@ -21,6 +21,16 @@ use crate::params::{EffectParams, Geometric, Linear};
 /// Most built-in inserts a rack holds; also the number of key slots.
 pub const KEY_SLOTS: usize = 8;
 
+/// Parameters with a graph-local automation path. Used by the lane picker
+/// and schedule compiler so unsupported parameters stay inert on load.
+pub fn supports_native_effect_automation(kind: BuiltinEffectKind, param: u16) -> bool {
+    match kind {
+        BuiltinEffectKind::Filter => param == P::Cutoff as u16 || param == P::Resonance as u16,
+        BuiltinEffectKind::Bitcrusher => param == P::Wet as u16,
+        _ => false,
+    }
+}
+
 /// Glide time of a knob change (seconds).
 const GLIDE_S: f32 = 0.02;
 /// EQ8 glides longer so its 32-frame coefficient steps stay below 1 dB.
@@ -294,6 +304,43 @@ impl EffectRack {
                 && plugin.key() == insert
             {
                 plugin.automate(param, f64::from(value), frames);
+            }
+        }
+    }
+
+    pub(crate) fn automate_native_effect(
+        &mut self,
+        device: u64,
+        param: u16,
+        value: f32,
+        frames: u32,
+    ) {
+        if device != 0
+            && value.is_finite()
+            && let Some(unit) = self.units.iter_mut().find(|unit| unit.uid == device)
+        {
+            let value = value.clamp(0.0, 1.0);
+            match &mut unit.unit {
+                EffectUnit::Filter(filter) if param == P::Cutoff as u16 => {
+                    filter.automate_cutoff(value, frames);
+                }
+                EffectUnit::Filter(filter) if param == P::Resonance as u16 => {
+                    filter.automate_resonance(value, frames);
+                }
+                EffectUnit::Bitcrusher(crusher) if param == P::Wet as u16 => {
+                    crusher.automate_wet(value, frames);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn clear_native_effect_automation(&mut self) {
+        for unit in &mut self.units {
+            match &mut unit.unit {
+                EffectUnit::Filter(filter) => filter.clear_automation(),
+                EffectUnit::Bitcrusher(crusher) => crusher.clear_automation(),
+                _ => {}
             }
         }
     }

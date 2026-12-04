@@ -229,3 +229,15 @@ Avoid attributing all delays to buffer size without measuring the real signal pa
 - Song position: `EffectRack::begin_block_at(frame)` sets the position; every processed frame advances it. The synced FILTER LFO reads its phase from it, so loops repeat identically and export matches playback.
 - Latency: `EffectRack::latency_samples()` (LIMITER 1.5 ms lookahead, SATURATOR 11 frames) is added to the node's latency in `GraphBuilder::add_node`, so PDC aligns it like plug-in latency.
 - LIMITER gain reduction feeds the COMP's gain-reduction telemetry (`take_gain_reduction_db`).
+
+### Send automation
+
+The Arrangement sequencer addresses the graph edges compiled for each send. A chase sets the edge's gain immediately, and each segment advances a fixed-duration linear ramp in the edge itself. Manual send moves retain their existing dB glide. Pre-fader routes keep a separate mute/solo/monitor gate, so closing the gate does not stop the automation ramp. Arrangement export compiles its own routing endpoints and runs the same sequencer.
+
+### FILTER cutoff automation
+
+The Arrangement sequencer addresses a native effect by graph node, saved device UID and parameter ID. FILTER cutoff has one graph-local ramp in log-frequency space, matching the saved normalized taper. Each rendered frame feeds the current ramp value into the existing cutoff smoother. Manual cutoff and the other controls still use the base UI bank. Replacing the sequencer clears the old overlays before chasing the new curves; a removed lane returns to the manual cutoff.
+
+### Native linear overlays
+
+FILTER resonance and BITCRUSHER wet have graph-local linear ramps layered over independently updated manual glides. Clearing a lane glides back to the manual target. Live graph swaps copy effect state while the new sequencer chases its own overlay; regression coverage compares the post-fade PCM with an uninterrupted render. Other native fields remain unsupported.

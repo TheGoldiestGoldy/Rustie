@@ -18,6 +18,13 @@ pub struct Project {
     pub name: String,
     pub tempo_map: TempoMap,
     pub time_signature: TimeSignature,
+    /// Bar-indexed changes following the initial signature. The first bar is zero.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_meter_changes"
+    )]
+    pub meter_changes: Vec<(u32, TimeSignature)>,
     pub global_scale: Option<ScaleDefinition>,
     #[serde(default)]
     pub metronome_enabled: bool,
@@ -43,6 +50,22 @@ pub struct Project {
     pub tracks: Vec<Track>,
 }
 
+fn deserialize_meter_changes<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<(u32, TimeSignature)>, D::Error> {
+    use serde::de::Error;
+
+    let mut changes = Vec::<(u32, TimeSignature)>::deserialize(deserializer)?;
+    for (_, signature) in &changes {
+        TimeSignature::new(signature.numerator, signature.denominator).map_err(D::Error::custom)?;
+    }
+    changes.sort_by_key(|entry| entry.0);
+    if changes.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(D::Error::custom("two time signatures at the same bar"));
+    }
+    Ok(changes)
+}
+
 /// At most this many return channels ("A Return" … "H Return").
 pub const MAX_RETURNS: usize = 8;
 
@@ -53,6 +76,8 @@ pub struct MasterChannel {
     pub volume: f32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub effects: Vec<BuiltinEffect>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub automation: Vec<AutomationLane>,
 }
 
 impl Default for MasterChannel {
@@ -60,6 +85,7 @@ impl Default for MasterChannel {
         Self {
             volume: default_master_volume(),
             effects: Vec::new(),
+            automation: Vec::new(),
         }
     }
 }
@@ -100,6 +126,7 @@ impl Project {
             name: name.into(),
             tempo_map: TempoMap::new(initial_tempo),
             time_signature: TimeSignature::default(),
+            meter_changes: Vec::new(),
             global_scale: None,
             metronome_enabled: false,
             metronome_volume: default_metronome_volume(),
@@ -115,10 +142,6 @@ impl Project {
         self.tracks.iter_mut().find(|track| track.id == id)
     }
 
-    /// Give every effect without an id (old projects) or with an id already
-    /// used in this project (pasted or duplicated inserts) a fresh one.
-    /// Returns whether anything changed. Ids that are already unique are
-    /// kept, so this is idempotent.
     /// Give every plug-in insert a uid unique within its track. Returns
     /// whether anything changed.
     pub fn ensure_insert_uids(&mut self) -> bool {
@@ -135,21 +158,107 @@ impl Project {
         changed
     }
 
+    /// Repair missing or ambiguous native device IDs. Unique IDs are kept.
     pub fn ensure_effect_uids(&mut self) -> bool {
-        let mut seen = std::collections::HashSet::new();
+        let mut counts = std::collections::HashMap::new();
+        for uid in self
+            .tracks
+            .iter()
+            .flat_map(Track::native_device_uids)
+            .chain(self.master.effects.iter().map(|effect| effect.uid))
+        {
+            *counts.entry(uid).or_insert(0_u32) += 1;
+        }
+        let mut reserved = self.reserved_device_uids();
+        let mut next = 1..;
         let mut changed = false;
-        for effect in self
+        for uid in self
             .tracks
             .iter_mut()
-            .flat_map(|track| &mut track.effects)
-            .chain(&mut self.master.effects)
+            .flat_map(|track| {
+                track
+                    .effects
+                    .iter_mut()
+                    .map(|effect| &mut effect.uid)
+                    .chain(
+                        track
+                            .instrument
+                            .iter_mut()
+                            .filter(|instrument| instrument.native_device().is_some())
+                            .map(|instrument| &mut instrument.uid),
+                    )
+            })
+            .chain(self.master.effects.iter_mut().map(|effect| &mut effect.uid))
         {
-            while effect.uid == 0 || !seen.insert(effect.uid) {
-                effect.uid = fresh_effect_uid();
+            if *uid == 0 || counts[uid] > 1 {
+                // Retire every occurrence of an ambiguous UID. Reserving lane
+                // references prevents repaired devices from adopting orphan lanes.
+                *uid = next.find(|candidate| reserved.insert(*candidate)).unwrap();
                 changed = true;
             }
         }
         changed
+    }
+
+    fn reserved_device_uids(&self) -> std::collections::HashSet<u64> {
+        self.tracks
+            .iter()
+            .flat_map(Track::native_device_uids)
+            .chain(self.master.effects.iter().map(|effect| effect.uid))
+            .chain(
+                self.tracks
+                    .iter()
+                    .flat_map(|track| &track.automation)
+                    .chain(&self.master.automation)
+                    .filter_map(|lane| lane.target.device_uid()),
+            )
+            .collect()
+    }
+
+    pub(crate) fn has_unique_native_device_uid(&self, uid: u64) -> bool {
+        self.tracks
+            .iter()
+            .flat_map(Track::native_device_uids)
+            .chain(self.master.effects.iter().map(|effect| effect.uid))
+            .filter(|candidate| *candidate == uid)
+            .take(2)
+            .count()
+            == 1
+    }
+
+    /// Give a copied track independent devices and remap its unambiguous lanes.
+    pub fn rekey_copied_devices(&self, copy: &mut Track) {
+        let mut reserved = self.reserved_device_uids();
+        reserved.extend(copy.native_device_uids());
+        reserved.extend(
+            copy.automation
+                .iter()
+                .filter_map(|lane| lane.target.device_uid()),
+        );
+        let mut remap = std::collections::HashMap::new();
+        for uid in copy.effects.iter_mut().map(|effect| &mut effect.uid).chain(
+            copy.instrument
+                .iter_mut()
+                .filter(|instrument| instrument.native_device().is_some())
+                .map(|instrument| &mut instrument.uid),
+        ) {
+            let fresh = std::iter::repeat_with(fresh_effect_uid)
+                .find(|candidate| reserved.insert(*candidate))
+                .unwrap();
+            remap
+                .entry(*uid)
+                .and_modify(|mapped| *mapped = None)
+                .or_insert(Some(fresh));
+            *uid = fresh;
+        }
+        for lane in &mut copy.automation {
+            if let AutomationTarget::DeviceParam { device_uid, .. } = &mut lane.target
+                && *device_uid != 0
+                && let Some(Some(fresh)) = remap.get(device_uid)
+            {
+                *device_uid = *fresh;
+            }
+        }
     }
 
     /// Reject malformed group and return routing before a project is played.
@@ -367,11 +476,15 @@ impl Project {
     /// already carries the track's fader (and its mute and solo) in the
     /// graph; a pre-fader send skips the fader, so mute and solo apply here.
     pub fn send_gain(&self, track: &Track, send: &TrackSend) -> f32 {
-        if send.pre_fader && !self.track_audible(track) {
+        if send.pre_fader && !self.pre_fader_send_audible(track) {
             0.0
         } else {
             send.clamped_level()
         }
+    }
+
+    pub fn pre_fader_send_audible(&self, track: &Track) -> bool {
+        self.track_audible(track)
     }
 
     /// Keep return channels below every other track (the Arrangement shows
@@ -556,6 +669,17 @@ pub struct TrackSend {
     pub pre_fader: bool,
 }
 
+impl Track {
+    fn native_device_uids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.effects.iter().map(|effect| effect.uid).chain(
+            self.instrument
+                .iter()
+                .filter(|instrument| instrument.native_device().is_some())
+                .map(|instrument| instrument.uid),
+        )
+    }
+}
+
 impl TrackSend {
     pub fn post_fader(return_id: u64, level: f32) -> Self {
         Self {
@@ -596,22 +720,45 @@ pub enum AutomationTarget {
     /// A parameter of one of the track's plug-in inserts (schema 4), as a
     /// normalized 0..=1 value. `insert_uid` is `ClapLiveInsert::uid`.
     PluginParam { insert_uid: u64, param_id: u32 },
+    /// Normalized parameter of a native effect or instrument on this track.
+    DeviceParam { device_uid: u64, param: u16 },
+    /// Linear send level to a specific return (0..=1).
+    Send { return_id: u64 },
+    /// Master fader gain (0..=4), stored on the master channel.
+    MasterVolume,
+    /// Normalized parameter of a native effect on the master channel.
+    MasterDevice { device_uid: u64, param: u16 },
 }
 
 impl AutomationTarget {
+    fn device_uid(self) -> Option<u64> {
+        match self {
+            Self::DeviceParam { device_uid, .. } | Self::MasterDevice { device_uid, .. } => {
+                Some(device_uid)
+            }
+            _ => None,
+        }
+    }
     pub fn label(self) -> &'static str {
         match self {
             Self::Volume => "VOLUME",
             Self::Pan => "PAN",
             Self::PluginParam { .. } => "PLUG-IN",
+            Self::DeviceParam { .. } | Self::MasterDevice { .. } => "DEVICE",
+            Self::Send { .. } => "SEND",
+            Self::MasterVolume => "MASTER VOLUME",
         }
     }
 
     pub fn range(self) -> (f32, f32) {
         match self {
             Self::Volume => (0.0, 2.0),
+            Self::MasterVolume => (0.0, 4.0),
             Self::Pan => (-1.0, 1.0),
-            Self::PluginParam { .. } => (0.0, 1.0),
+            Self::PluginParam { .. }
+            | Self::DeviceParam { .. }
+            | Self::MasterDevice { .. }
+            | Self::Send { .. } => (0.0, 1.0),
         }
     }
 
@@ -947,9 +1094,12 @@ fn is_zero_u64(value: &u64) -> bool {
     *value == 0
 }
 
-/// Process-wide source of effect ids: seeded from the clock so ids from
-/// different sessions are unlikely to meet in one project, and duplicates
-/// that do meet are repaired by [`Project::ensure_effect_uids`].
+pub(crate) fn uid_is_zero(uid: &u64) -> bool {
+    *uid == 0
+}
+
+/// Process-wide source of device IDs, seeded from the clock so IDs from
+/// different sessions are unlikely to meet in one project.
 pub fn fresh_effect_uid() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -1003,8 +1153,18 @@ fn default_effect_tone() -> f32 {
 
 impl BuiltinEffect {
     pub fn new(kind: BuiltinEffectKind) -> Self {
+        Self::with_uid(kind, fresh_effect_uid())
+    }
+
+    /// Obtain the same defaults without allocating a persistent device ID.
+    /// This value must not be inserted into a project.
+    pub(crate) fn defaults_for_metadata(kind: BuiltinEffectKind) -> Self {
+        Self::with_uid(kind, 0)
+    }
+
+    fn with_uid(kind: BuiltinEffectKind, uid: u64) -> Self {
         Self {
-            uid: fresh_effect_uid(),
+            uid,
             kind,
             enabled: true,
             gains_db: [0.0; 8],

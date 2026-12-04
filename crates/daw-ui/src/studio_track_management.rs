@@ -245,6 +245,7 @@ impl Studio {
         for child in &mut self.project.tracks {
             if child.group_id == Some(id) { child.group_id = removed.group_id; }
             child.sends.retain(|send| send.return_id != id);
+            child.automation.retain(|lane| lane.target != AutomationTarget::Send { return_id: id });
         }
         self.session_active.remove(&id);
         self.selected_track = self.project.tracks.first().map(|t| t.id);
@@ -521,6 +522,9 @@ impl Studio {
                                                 match edit {
                                                     SendEdit::Level(ret, level) => send_edit = Some((id, ret, level)),
                                                     SendEdit::TogglePre(ret) => pre_toggle = Some((id, ret)),
+                                                    SendEdit::ShowAutomation(return_id) => {
+                                                        action = Some(TrackAction::AddAutomation(id, AutomationTarget::Send { return_id }));
+                                                    }
                                                 }
                                             }
                                         } else {

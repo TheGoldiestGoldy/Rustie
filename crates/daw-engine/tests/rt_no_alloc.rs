@@ -111,6 +111,131 @@ fn send_route_gain_sweeps_are_allocation_free() {
     assert!(output.iter().any(|sample| sample.abs() > 0.001));
 }
 
+#[test]
+fn sixty_four_send_lanes_chase_and_ramp_alongside_mixer_automation_without_allocations() {
+    use daw_engine::{ArrangementSchedule, ArrangementSequencer, AutomationCurve, AutomationParam};
+
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(NodeSpec::master(100))
+        .add_node(NodeSpec::returns(99));
+    builder.route(99, 100, 1.0);
+    let mut curves = vec![AutomationCurve {
+        node: 100,
+        param: AutomationParam::Gain,
+        points: vec![(0, 0.6), (512, 0.3)],
+    }];
+    for node in 1..=64 {
+        builder.add_node(NodeSpec::audio(
+            node,
+            Source::Tone {
+                frequency_hz: 220.0,
+                phase: 0.0,
+            },
+        ));
+        builder.route(node, 99, 0.0);
+        curves.push(AutomationCurve {
+            node,
+            param: AutomationParam::Send { to: 99 },
+            points: vec![(0, 0.0), (512, 0.01)],
+        });
+    }
+    let mut graph = builder.build().unwrap();
+    graph.set_sequencer(ArrangementSequencer::new(&ArrangementSchedule::new(
+        Vec::new(),
+        curves,
+    )));
+    let (mut controller, mut engine) = create_engine(graph);
+    controller
+        .immediate(EngineCommand::SetArrangementLoop {
+            start: 0,
+            end: 768,
+            enabled: true,
+        })
+        .unwrap();
+    controller.seek_arrangement(128, 1).unwrap();
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut output = [0.0; 256];
+    assert_no_alloc(|| {
+        for _ in 0..15 {
+            engine.process_interleaved(&mut output, 2);
+        }
+    });
+    assert!(output.iter().any(|sample| sample.abs() > 0.001));
+}
+
+#[test]
+fn sixty_four_native_filter_lanes_chase_and_ramp_without_allocations() {
+    native_effect_lanes_without_allocations(false);
+}
+
+#[test]
+fn mixed_native_effect_lanes_chase_and_ramp_without_allocations() {
+    native_effect_lanes_without_allocations(true);
+}
+
+fn native_effect_lanes_without_allocations(mixed: bool) {
+    use daw_core::{BuiltinEffect, BuiltinEffectKind, EffectParam};
+    use daw_engine::effects::EffectRack;
+    use daw_engine::{ArrangementSchedule, ArrangementSequencer, AutomationCurve, AutomationParam};
+
+    let mut builder = GraphBuilder::new(48_000);
+    builder.add_node(NodeSpec::master(100));
+    let mut curves = vec![AutomationCurve {
+        node: 100,
+        param: AutomationParam::Gain,
+        points: vec![(0, 0.6), (512, 0.3)],
+    }];
+    for node in 1..=64 {
+        let (kind, param) = match (mixed, node % 3) {
+            (true, 0) => (BuiltinEffectKind::Filter, EffectParam::Resonance),
+            (true, 1) => (BuiltinEffectKind::Bitcrusher, EffectParam::Wet),
+            _ => (BuiltinEffectKind::Filter, EffectParam::Cutoff),
+        };
+        let effect = BuiltinEffect::new(kind);
+        let mut source = NodeSpec::audio(
+            node,
+            Source::Tone {
+                frequency_hz: 220.0,
+                phase: 0.0,
+            },
+        );
+        source.gain = 0.01;
+        source.effects = EffectRack::prepare(std::slice::from_ref(&effect), 48_000);
+        builder.add_node(source).route(node, 100, 1.0);
+        curves.push(AutomationCurve {
+            node,
+            param: AutomationParam::NativeEffect {
+                device: effect.uid,
+                param: param as u16,
+            },
+            points: vec![(0, 1.0), (512, 0.25)],
+        });
+    }
+    let mut graph = builder.build().unwrap();
+    graph.set_sequencer(ArrangementSequencer::new(&ArrangementSchedule::new(
+        Vec::new(),
+        curves,
+    )));
+    let (mut controller, mut engine) = create_engine(graph);
+    controller
+        .immediate(EngineCommand::SetArrangementLoop {
+            start: 0,
+            end: 768,
+            enabled: true,
+        })
+        .unwrap();
+    controller.seek_arrangement(128, 1).unwrap();
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut output = [0.0; 256];
+    assert_no_alloc(|| {
+        for _ in 0..15 {
+            engine.process_interleaved(&mut output, 2);
+        }
+    });
+    assert!(output.iter().any(|sample| sample.abs() > 0.001));
+}
+
 /// Pre-fader sends read the post-effects tap and ramp like post-fader ones.
 #[test]
 fn pre_fader_send_sweeps_with_a_fader_ramp_are_allocation_free() {
@@ -714,7 +839,9 @@ fn beat_effects_pack_sweeps_render_without_allocations() {
 fn lnf1_render_and_atomic_parameter_snapshot_are_allocation_free() {
     let handle = Lnf1ParamStore::new(Lnf1Params::default());
     let mut piano = Lnf1Instrument::with_param_store(48_000, handle.clone());
+    let mut second = Lnf1Instrument::with_param_store(48_000, handle.clone());
     piano.note_on(60, 110);
+    second.note_on(64, 110);
     let mut params = Lnf1Params::default();
     params.set(Lnf1ParamId::ReverbMix, 42.0);
     params.set(Lnf1ParamId::OutputLevel, -6.0);
@@ -724,6 +851,7 @@ fn lnf1_render_and_atomic_parameter_snapshot_are_allocation_free() {
     assert_no_alloc(|| {
         for _ in 0..100 {
             piano.render(&mut left, &mut right);
+            second.render(&mut left, &mut right);
         }
     });
     assert!(
