@@ -72,7 +72,7 @@ Legend: Implemented = functional in source and compiled; Partial = usable but wi
 | Live plug-in sustain, pitch bend, CC and aftertouch | Partial | CC64 and pitch bend use the instrument input dialect or VST3 controller mapping when available; other CCs and channel pressure are forwarded too. MIDI takes store notes and controller lanes. CLAP plug-ins that take only the note dialect get no CC or bend. |
 | Warp, .als projects | Planned | Not implemented |
 | GPU backdrop blur / liquid shaders | Planned | UI is faux glass only |
-| High-quality resampler and streamed audio | Planned | Audio decoded into RAM |
+| High-quality resampler and streamed audio | Cache foundation | Band-limited resampling and a standalone disk-backed media loader with persistent peaks. Arrangement and Session still decode playback audio into RAM. |
 
 | Right-click track management (both views) | Implemented | Create MIDI/empty audio; add media to existing audio track; rename; group via actual return bus; move/ungroup/remove with confirmation. Nested groups and multi-selection not supported |
 | Dedicated lower mixer panel | Implemented | Visible when switching to Session, manual Mixer tab/button; actual track/group VOL/PAN/M/S and master peak; no fake per-track telemetry |

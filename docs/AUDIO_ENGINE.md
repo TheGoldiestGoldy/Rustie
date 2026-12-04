@@ -27,6 +27,18 @@ UI / control thread
 
 ## Implemented foundations
 
+- Launch 24B adds a control-thread media loader. Sources shorter than 30 s
+  use resident PCM. Longer sources convert in bounded chunks to session-rate
+  stereo f32 in the Rusty media cache. The key is the source SHA-256 and session
+  rate. A per-key file lock serializes validation and immutable-file replacement.
+  The manifest is published last and binds the PCM and peak digests. Warm loads
+  check the files without invoking the decoder.
+- Streamed handles share a two-second head and live offset windows. They offer
+  blocking positional PCM reads and on-disk waveform peaks at 256 frames per
+  bucket with fourfold mip levels. These APIs run off the audio callback.
+  Arrangement, Session, waveform drawing, recording and export still use the
+  existing application paths until the later integration stages.
+
 - Lock-free `rtrb` single producer/single consumer command queue capacity **1,024**.
 - Fixed pending staging capacity **1,024** commands (UI actions, live MIDI and Session events; Arrangement events use the sequencer instead), **64** simultaneous linear gain ramps. Overflow of either queue shows as DROPPED in the status bar.
 - Node routing graph with up to **64** nodes and declared latency delay buffers; calculated PDC does **not** prove correct external plugin latency handling.

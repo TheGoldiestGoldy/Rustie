@@ -1,0 +1,649 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{self, Read, Seek, Write};
+use std::num::NonZeroU32;
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+
+use daw_core::preview::Sha256;
+
+use crate::audio_file::{AudioLoadError, decode_open_file_to_chunks, decode_to_source};
+use crate::graph::{Source, StereoFrame};
+
+use super::{AssetId, PeakFile, ResidentAsset, peaks};
+
+const HEAD_SECONDS: u64 = 2;
+const RESIDENT_SECONDS: u32 = 30;
+const FRAME_BYTES: usize = 8;
+pub(super) const IO_BYTES: usize = 64 * 1024;
+const MANIFEST_MAGIC: &[u8; 4] = b"RMC1";
+const MANIFEST_BYTES: usize = 112;
+
+#[derive(Debug)]
+pub enum AudioAsset {
+    Resident(Arc<ResidentAsset>),
+    Streamed(Arc<StreamedAsset>),
+}
+
+impl AudioAsset {
+    pub fn id(&self) -> AssetId {
+        match self {
+            Self::Resident(asset) => asset.id,
+            Self::Streamed(asset) => asset.id,
+        }
+    }
+
+    pub fn frame_count(&self) -> u64 {
+        match self {
+            Self::Resident(asset) => asset.frames.len() as u64,
+            Self::Streamed(asset) => asset.frames,
+        }
+    }
+
+    /// Retained PCM for this shared asset, including its live prepared windows.
+    /// Call from the control thread. Peaks live on disk and are counted separately.
+    pub fn retained_pcm_bytes(&self) -> io::Result<usize> {
+        match self {
+            Self::Resident(asset) => Ok(std::mem::size_of_val(asset.frames.as_ref())),
+            Self::Streamed(asset) => asset.retained_pcm_bytes(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct StreamedAsset {
+    pub id: AssetId,
+    frames: u64,
+    pcm: File,
+    head: Arc<[StereoFrame]>,
+    windows: Mutex<HashMap<u64, Weak<[StereoFrame]>>>,
+    peaks: PeakFile,
+}
+
+impl StreamedAsset {
+    fn new(id: AssetId, frames: u64, pcm: File, peaks: PeakFile) -> io::Result<Self> {
+        let head = read_window(&pcm, frames, 0, id.sample_rate)?;
+        Ok(Self {
+            id,
+            frames,
+            pcm,
+            head,
+            windows: Mutex::default(),
+            peaks,
+        })
+    }
+
+    pub fn head(&self) -> &Arc<[StereoFrame]> {
+        &self.head
+    }
+
+    pub fn peaks(&self) -> &PeakFile {
+        &self.peaks
+    }
+
+    /// Prepare a window for a source offset or loop start. Requests at or
+    /// beyond EOF return `None`. Share the buffer for repeated live requests.
+    pub fn prepare_window(&self, start: u64) -> io::Result<Option<Arc<[StereoFrame]>>> {
+        if start >= self.frames {
+            return Ok(None);
+        }
+        if start == 0 {
+            return Ok(Some(Arc::clone(&self.head)));
+        }
+        let mut windows = self
+            .windows
+            .lock()
+            .map_err(|_| io::Error::other("poisoned media windows"))?;
+        if let Some(window) = windows.get(&start).and_then(Weak::upgrade) {
+            return Ok(Some(window));
+        }
+        windows.retain(|_, window| window.strong_count() > 0);
+        let window = read_window(&self.pcm, self.frames, start, self.id.sample_rate)?;
+        windows.insert(start, Arc::downgrade(&window));
+        Ok(Some(window))
+    }
+
+    fn retained_pcm_bytes(&self) -> io::Result<usize> {
+        let windows = self
+            .windows
+            .lock()
+            .map_err(|_| io::Error::other("poisoned media windows"))?;
+        windows.values().filter_map(Weak::upgrade).try_fold(
+            std::mem::size_of_val(self.head.as_ref()),
+            |total, window| {
+                total
+                    .checked_add(std::mem::size_of_val(window.as_ref()))
+                    .ok_or_else(|| io::Error::other("media window size overflow"))
+            },
+        )
+    }
+
+    /// Open an independent blocking reader for offline/control use. The file
+    /// descriptor continues to refer to the validated PCM after cache replacement.
+    pub fn blocking_reader(&self) -> io::Result<BlockingReader> {
+        Ok(BlockingReader {
+            pcm: self.pcm.try_clone()?,
+            frames: self.frames,
+            scratch: vec![0; IO_BYTES],
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct BlockingReader {
+    pcm: File,
+    frames: u64,
+    scratch: Vec<u8>,
+}
+
+impl BlockingReader {
+    /// Read up to `output.len()` frames. A normal EOF returns a short count.
+    /// Unexpected truncation is an I/O error. Callers must discard failed reads.
+    pub fn read_at(&mut self, start: u64, output: &mut [StereoFrame]) -> io::Result<usize> {
+        read_pcm(&self.pcm, self.frames, start, output, &mut self.scratch)
+    }
+}
+
+fn read_window(
+    pcm: &File,
+    frames: u64,
+    start: u64,
+    sample_rate: NonZeroU32,
+) -> io::Result<Arc<[StereoFrame]>> {
+    let count = frames
+        .saturating_sub(start)
+        .min(HEAD_SECONDS * u64::from(sample_rate.get()));
+    let count =
+        usize::try_from(count).map_err(|_| invalid_cache("media window exceeds address space"))?;
+    let mut window = vec![StereoFrame::ZERO; count];
+    read_pcm(pcm, frames, start, &mut window, &mut vec![0; IO_BYTES])?;
+    Ok(window.into())
+}
+
+pub(super) fn read_pcm(
+    pcm: &File,
+    frames: u64,
+    start: u64,
+    output: &mut [StereoFrame],
+    scratch: &mut [u8],
+) -> io::Result<usize> {
+    let count = frames.saturating_sub(start).min(output.len() as u64) as usize;
+    if count == 0 {
+        return Ok(0);
+    }
+    let mut offset = pcm_bytes(start)?;
+    for batch in output[..count].chunks_mut(scratch.len() / FRAME_BYTES) {
+        let encoded = &mut scratch[..batch.len() * FRAME_BYTES];
+        pcm.read_exact_at(encoded, offset)?;
+        for (frame, bytes) in batch.iter_mut().zip(encoded.chunks_exact(FRAME_BYTES)) {
+            frame.left = f32::from_le_bytes(bytes[..4].try_into().expect("four-byte channel"));
+            frame.right = f32::from_le_bytes(bytes[4..].try_into().expect("four-byte channel"));
+        }
+        offset += encoded.len() as u64;
+    }
+    Ok(count)
+}
+
+/// A control-thread loader and sharing table. A new loader can reuse completed
+/// cache files from earlier sessions without invoking the decoder.
+pub struct MediaLoader {
+    cache_dir: PathBuf,
+    streaming: bool,
+    resident_seconds: u32,
+    assets: HashMap<AssetId, Weak<AudioAsset>>,
+    decoder_calls: u64,
+    largest_candidate_pcm: usize,
+}
+
+impl MediaLoader {
+    pub fn new(cache_dir: PathBuf, streaming: bool) -> Self {
+        Self {
+            cache_dir,
+            streaming,
+            resident_seconds: RESIDENT_SECONDS,
+            assets: HashMap::new(),
+            decoder_calls: 0,
+            largest_candidate_pcm: 0,
+        }
+    }
+
+    /// Capture the process kill switch and configured setting at construction.
+    pub fn for_session(setting_enabled: bool) -> io::Result<Self> {
+        let streaming = setting_enabled
+            && std::env::var_os("RUSTIE_STREAMING").as_deref() != Some("0".as_ref());
+        if !streaming {
+            return Ok(Self::new(PathBuf::new(), false));
+        }
+        let cache_dir = std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no home cache directory"))?;
+        Ok(Self::new(cache_dir.join("rusty/media"), streaming))
+    }
+
+    pub fn with_resident_threshold(mut self, seconds: u32) -> Self {
+        if self.resident_seconds != seconds {
+            self.assets.clear();
+        }
+        self.resident_seconds = seconds;
+        self
+    }
+
+    pub fn decoder_calls(&self) -> u64 {
+        self.decoder_calls
+    }
+
+    /// High-water capacity of PCM collected while classifying a source.
+    /// Codec/SRC buffers, fixed I/O workspaces and the legacy fallback are separate.
+    pub fn largest_candidate_pcm(&self) -> usize {
+        self.largest_candidate_pcm
+    }
+
+    pub fn load(
+        &mut self,
+        path: &Path,
+        sample_rate: u32,
+    ) -> Result<Arc<AudioAsset>, AudioLoadError> {
+        let sample_rate = NonZeroU32::new(sample_rate).ok_or(AudioLoadError::InvalidSampleRate)?;
+        let mut source = SourceFile::open(path, sample_rate)?;
+        if let Some(asset) = self.assets.get(&source.id).and_then(Weak::upgrade) {
+            return Ok(asset);
+        }
+        let asset = if self.streaming {
+            self.load_enabled(&mut source, path)?
+        } else {
+            self.decoder_calls += 1;
+            let Source::Samples { frames, .. } = decode_to_source(path, sample_rate.get(), 0)?
+            else {
+                unreachable!("legacy decoder only returns resident samples");
+            };
+            source.verify(path)?;
+            AudioAsset::Resident(Arc::new(ResidentAsset {
+                id: source.id,
+                frames,
+            }))
+        };
+        let asset = Arc::new(asset);
+        self.assets.retain(|_, asset| asset.strong_count() > 0);
+        self.assets.insert(source.id, Arc::downgrade(&asset));
+        Ok(asset)
+    }
+
+    fn load_enabled(
+        &mut self,
+        source: &mut SourceFile,
+        path: &Path,
+    ) -> Result<AudioAsset, AudioLoadError> {
+        fs::create_dir_all(&self.cache_dir)?;
+        let files = CachePaths::new(&self.cache_dir, source.id);
+        let _lock = files.lock()?;
+        let threshold = u64::from(source.id.sample_rate.get()) * u64::from(self.resident_seconds);
+        match files.open(source.id, threshold) {
+            Ok(Some(streamed)) => {
+                source.verify_metadata(path)?;
+                return Ok(AudioAsset::Streamed(Arc::new(streamed)));
+            }
+            Ok(None) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::InvalidData
+                        | io::ErrorKind::UnexpectedEof
+                ) => {}
+            Err(error) => return Err(error.into()),
+        }
+
+        self.decoder_calls += 1;
+        let mut candidate = Vec::new();
+        let mut pending = None::<CacheWriter>;
+        let frames = decode_open_file_to_chunks(
+            source.file.try_clone()?,
+            path,
+            source.id.sample_rate.get(),
+            |chunk| {
+                if pending.is_none()
+                    && (candidate.len() as u64).saturating_add(chunk.len() as u64) >= threshold
+                {
+                    let mut writer = CacheWriter::new(&files.pcm)?;
+                    writer.write(&candidate)?;
+                    drop(std::mem::take(&mut candidate));
+                    pending = Some(writer);
+                }
+                if let Some(writer) = pending.as_mut() {
+                    writer.write(chunk)?;
+                } else {
+                    candidate.extend_from_slice(chunk);
+                    self.largest_candidate_pcm = self
+                        .largest_candidate_pcm
+                        .max(candidate.capacity() * std::mem::size_of::<StereoFrame>());
+                }
+                Ok(())
+            },
+        )?;
+        source.verify(path)?;
+        let Some(pending) = pending else {
+            return Ok(AudioAsset::Resident(Arc::new(ResidentAsset {
+                id: source.id,
+                frames: candidate.into(),
+            })));
+        };
+        Ok(AudioAsset::Streamed(Arc::new(
+            pending.finish(frames, source, path, &files)?,
+        )))
+    }
+}
+
+struct SourceFile {
+    file: File,
+    id: AssetId,
+    initial: Metadata,
+}
+
+impl SourceFile {
+    fn open(path: &Path, sample_rate: NonZeroU32) -> io::Result<Self> {
+        let mut file = File::open(path)?;
+        let initial = file.metadata()?;
+        let content_digest = digest(&mut file)?;
+        let source = Self {
+            file,
+            id: AssetId {
+                content_digest,
+                sample_rate,
+            },
+            initial,
+        };
+        source.verify_metadata(path)?;
+        Ok(source)
+    }
+
+    fn verify_metadata(&self, path: &Path) -> io::Result<()> {
+        if !same_file(&self.initial, &self.file.metadata()?)
+            || !same_file(&self.initial, &fs::metadata(path)?)
+        {
+            return Err(io::Error::other("source changed while loading audio"));
+        }
+        Ok(())
+    }
+
+    fn verify(&mut self, path: &Path) -> io::Result<()> {
+        if digest(&mut self.file)? != self.id.content_digest {
+            return Err(io::Error::other(
+                "source contents changed while loading audio",
+            ));
+        }
+        self.verify_metadata(path)
+    }
+}
+
+fn same_file(a: &Metadata, b: &Metadata) -> bool {
+    (
+        a.dev(),
+        a.ino(),
+        a.len(),
+        a.mtime(),
+        a.mtime_nsec(),
+        a.ctime(),
+        a.ctime_nsec(),
+    ) == (
+        b.dev(),
+        b.ino(),
+        b.len(),
+        b.mtime(),
+        b.mtime_nsec(),
+        b.ctime(),
+        b.ctime_nsec(),
+    )
+}
+
+fn digest(file: &mut File) -> io::Result<[u8; 32]> {
+    file.rewind()?;
+    let mut hash = Sha256::new();
+    let mut bytes = vec![0; IO_BYTES];
+    loop {
+        let count = file.read(&mut bytes)?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&bytes[..count]);
+    }
+    file.rewind()?;
+    Ok(hash.finish())
+}
+
+struct CachePaths {
+    root: PathBuf,
+    pcm: PathBuf,
+    peaks: PathBuf,
+    manifest: PathBuf,
+    lock: PathBuf,
+}
+
+impl CachePaths {
+    fn new(root: &Path, id: AssetId) -> Self {
+        let mut stem = String::new();
+        for byte in id.content_digest {
+            write!(&mut stem, "{byte:02x}").expect("writing to String cannot fail");
+        }
+        write!(&mut stem, "-{}", id.sample_rate).expect("writing to String cannot fail");
+        let base = root.join(stem);
+        Self {
+            root: root.to_owned(),
+            pcm: base.with_extension("f32"),
+            peaks: base.with_extension("peaks"),
+            manifest: base.with_extension("meta"),
+            lock: base.with_extension("lock"),
+        }
+    }
+
+    fn lock(&self) -> io::Result<File> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&self.lock)?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    fn open(&self, id: AssetId, threshold: u64) -> io::Result<Option<StreamedAsset>> {
+        let mut manifest = File::open(&self.manifest)?;
+        let mut bytes = [0; MANIFEST_BYTES];
+        if manifest.metadata()?.len() != MANIFEST_BYTES as u64 {
+            return Err(invalid_cache("invalid media manifest length"));
+        }
+        manifest.read_exact(&mut bytes)?;
+        if &bytes[..4] != MANIFEST_MAGIC
+            || bytes[4..8] != id.sample_rate.get().to_le_bytes()
+            || bytes[16..48] != id.content_digest
+        {
+            return Err(invalid_cache(
+                "media cache identity or format version differs",
+            ));
+        }
+        let frames = u64::from_le_bytes(bytes[8..16].try_into().expect("eight-byte frame count"));
+        if frames == 0 {
+            return Err(invalid_cache("empty media cache"));
+        }
+        if frames < threshold {
+            return Ok(None);
+        }
+        let mut pcm = File::open(&self.pcm)?;
+        if pcm.metadata()?.len() != pcm_bytes(frames)? || digest(&mut pcm)? != bytes[48..80] {
+            return Err(invalid_cache(
+                "media cache payload is incomplete or corrupt",
+            ));
+        }
+        let mut peaks = File::open(&self.peaks)?;
+        if digest(&mut peaks)? != bytes[80..] {
+            return Err(invalid_cache("media peak payload is incomplete or corrupt"));
+        }
+        let peaks = PeakFile::open(peaks, frames)?;
+        StreamedAsset::new(id, frames, pcm, peaks).map(Some)
+    }
+}
+
+struct CacheWriter {
+    pcm: TempFile,
+    scratch: Vec<u8>,
+    hash: Sha256,
+}
+
+impl CacheWriter {
+    fn new(pcm: &Path) -> io::Result<Self> {
+        Ok(Self {
+            pcm: TempFile::new(pcm)?,
+            scratch: vec![0; IO_BYTES],
+            hash: Sha256::new(),
+        })
+    }
+
+    fn write(&mut self, frames: &[StereoFrame]) -> io::Result<()> {
+        for batch in frames.chunks(self.scratch.len() / FRAME_BYTES) {
+            let encoded = &mut self.scratch[..batch.len() * FRAME_BYTES];
+            for (frame, bytes) in batch.iter().zip(encoded.chunks_exact_mut(FRAME_BYTES)) {
+                bytes[..4].copy_from_slice(&frame.left.to_le_bytes());
+                bytes[4..].copy_from_slice(&frame.right.to_le_bytes());
+            }
+            self.pcm.file.write_all(encoded)?;
+            self.hash.update(encoded);
+        }
+        Ok(())
+    }
+
+    fn finish(
+        self,
+        frames: u64,
+        source: &SourceFile,
+        path: &Path,
+        files: &CachePaths,
+    ) -> io::Result<StreamedAsset> {
+        if self.pcm.file.metadata()?.len() != pcm_bytes(frames)? {
+            return Err(invalid_cache("decoder frame count differs from PCM length"));
+        }
+        let mut peaks = TempFile::new(&files.peaks)?;
+        peaks::build(&self.pcm.file, frames, &peaks.file)?;
+        let peak_digest = digest(&mut peaks.file)?;
+        let id = source.id;
+        let peak_file = PeakFile::open(peaks.file.try_clone()?, frames)?;
+        let asset = StreamedAsset::new(id, frames, self.pcm.file.try_clone()?, peak_file)?;
+
+        let mut manifest = TempFile::new(&files.manifest)?;
+        manifest.file.write_all(MANIFEST_MAGIC)?;
+        manifest
+            .file
+            .write_all(&id.sample_rate.get().to_le_bytes())?;
+        manifest.file.write_all(&frames.to_le_bytes())?;
+        manifest.file.write_all(&id.content_digest)?;
+        manifest.file.write_all(&self.hash.finish())?;
+        manifest.file.write_all(&peak_digest)?;
+
+        // The per-key lock covers validation and publication. If interrupted,
+        // a missing marker or a payload with another digest cannot open.
+        source.verify_metadata(path)?;
+        self.pcm.publish(&files.pcm)?;
+        peaks.publish(&files.peaks)?;
+        manifest.publish(&files.manifest)?;
+        File::open(&files.root)?.sync_all()?;
+        Ok(asset)
+    }
+}
+
+struct TempFile {
+    path: PathBuf,
+    file: File,
+    published: bool,
+}
+
+impl TempFile {
+    fn new(destination: &Path) -> io::Result<Self> {
+        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let mut path = destination.as_os_str().to_owned();
+            path.push(format!(
+                ".tmp-{}-{}",
+                std::process::id(),
+                NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+            ));
+            let path = PathBuf::from(path);
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(file) => {
+                    return Ok(Self {
+                        path,
+                        file,
+                        published: false,
+                    });
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn publish(mut self, destination: &Path) -> io::Result<()> {
+        self.file.sync_all()?;
+        fs::rename(&self.path, destination)?;
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn pcm_bytes(frames: u64) -> io::Result<u64> {
+    frames
+        .checked_mul(FRAME_BYTES as u64)
+        .ok_or_else(|| invalid_cache("PCM length overflow"))
+}
+
+pub(super) fn invalid_cache(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_source_replacement_prevents_cache_publication_and_cleans_temps() {
+        let root =
+            std::env::temp_dir().join(format!("rusty-media-source-change-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("source.wav");
+        fs::write(&path, b"original bytes").unwrap();
+        let source = SourceFile::open(&path, NonZeroU32::new(48_000).unwrap()).unwrap();
+        let paths = CachePaths::new(&root, source.id);
+        let mut writer = CacheWriter::new(&paths.pcm).unwrap();
+        writer.write(&[StereoFrame::ZERO; 257]).unwrap();
+
+        let replacement = root.join("replacement.wav");
+        fs::write(&replacement, b"changed bytes").unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        let result = writer.finish(257, &source, &path, &paths);
+        let cache_paths: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        fs::remove_dir_all(&root).unwrap();
+
+        assert!(result.unwrap_err().to_string().contains("source changed"));
+        assert_eq!(cache_paths, [path]);
+    }
+}

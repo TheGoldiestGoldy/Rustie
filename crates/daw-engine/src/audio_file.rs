@@ -148,6 +148,18 @@ pub fn decode_to_source(
 pub fn decode_to_chunks(
     path: &Path,
     project_sample_rate: u32,
+    consume: impl FnMut(&[StereoFrame]) -> Result<(), AudioLoadError>,
+) -> Result<u64, AudioLoadError> {
+    if project_sample_rate == 0 {
+        return Err(AudioLoadError::InvalidSampleRate);
+    }
+    decode_open_file_to_chunks(File::open(path)?, path, project_sample_rate, consume)
+}
+
+pub(crate) fn decode_open_file_to_chunks(
+    file: File,
+    path: &Path,
+    project_sample_rate: u32,
     mut consume: impl FnMut(&[StereoFrame]) -> Result<(), AudioLoadError>,
 ) -> Result<u64, AudioLoadError> {
     use rubato::Resampler;
@@ -155,7 +167,6 @@ pub fn decode_to_chunks(
     if project_sample_rate == 0 {
         return Err(AudioLoadError::InvalidSampleRate);
     }
-    let file = File::open(path)?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
     if let Some(extension) = path.extension().and_then(|ext| ext.to_str()) {

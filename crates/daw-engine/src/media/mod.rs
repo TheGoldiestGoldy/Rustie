@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Off-audio-thread identity and resident sample accounting foundations.
 //!
-//! A caller supplies a content digest computed from the source bytes. The digest
-//! algorithm and cache format are intentionally not specified by this module.
-//! Nothing here opens media, changes playback, or enforces a memory budget.
+//! The media loader prepares resident or cached assets on the control thread.
+//! Graph integration and release of retired assets belong to the caller.
+
+mod cache;
+mod peaks;
+
+pub use cache::{AudioAsset, BlockingReader, MediaLoader, StreamedAsset};
+pub use peaks::{Peak, PeakFile};
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
