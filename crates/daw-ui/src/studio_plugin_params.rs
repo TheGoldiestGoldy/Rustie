@@ -547,6 +547,82 @@ mod plugin_param_tests {
         });
     }
 
+    /// The brief's PR A acceptance: twenty structural edits while a real
+    /// isolated worker runs must never respawn it. Each edit swaps a freshly
+    /// compiled graph into a live engine, so the running effect is adopted
+    /// the way playback does it. The child's process id is the proof — a
+    /// respawn gets a new one.
+    #[test]
+    fn twenty_structural_edits_keep_the_running_worker_and_its_pid() {
+        with_fixture(|clap| {
+            let mut studio = Studio::with_sample_rate(48_000);
+            studio.view = View::Arrangement;
+            studio.project = Project::new("worker adoption", Tempo::default());
+            studio.project.tracks.clear();
+            studio
+                .project
+                .tracks
+                .push(Track::new(1, "Limited", TrackKind::Audio));
+            studio.project.tracks[0].live_inserts = vec![fixture_insert(clap)];
+            let first = studio
+                .compiled_graph_with_plugins(PluginGraphMode::Realtime, true)
+                .unwrap();
+            let key = *studio
+                .live_clap_controls
+                .get(&(1, 0))
+                .expect("the insert registered a worker");
+            let pid = |studio: &Studio| {
+                studio
+                    .live_plugin_runtimes
+                    .get(&key)
+                    .expect("worker kept its registry entry")
+                    .pid
+                    .load(Ordering::Relaxed)
+            };
+            let (mut controller, mut engine) = daw_engine::create_engine(first);
+            controller.immediate(EngineCommand::Play).unwrap();
+            let first_pid = pid(&studio);
+            assert_ne!(first_pid, 0, "the worker reported its child process");
+            let mut revision = 0_u64;
+            for edit in 0..20 {
+                match edit % 3 {
+                    // Rename the track.
+                    0 => studio.project.tracks[0].name = format!("Renamed {edit}"),
+                    // Add a native device to the SAME track's rack.
+                    1 => studio.project.tracks[0]
+                        .effects
+                        .push(BuiltinEffect::new(BuiltinEffectKind::Eq3)),
+                    // Add a clip (a new source) to the track.
+                    _ => studio.project.tracks[0].clips.push(Clip {
+                        id: 100 + edit,
+                        start: MusicalTime::ZERO,
+                        duration: MusicalTime::from_ticks(PPQ),
+                        kind: ClipKind::Midi(MidiClip::new(Vec::new())),
+                        scale_override: None,
+                        groove: None,
+                    }),
+                }
+                let graph = studio
+                    .compiled_graph_with_plugins(PluginGraphMode::Realtime, true)
+                    .unwrap();
+                revision += 1;
+                if controller.replace_graph_live(graph, revision).is_err() {
+                    panic!("the swap was rejected at edit {edit}");
+                }
+                // Adoption and the crossfade happen inside these callbacks.
+                let mut output = [0.0_f32; 256];
+                for _ in 0..4 {
+                    engine.process_interleaved(&mut output, 2);
+                }
+                assert_eq!(
+                    pid(&studio),
+                    first_pid,
+                    "structural edit {edit} respawned the worker"
+                );
+            }
+        });
+    }
+
     #[test]
     fn plugin_card_lists_and_filters_parameters_headless() {
         with_fixture(|clap| {
