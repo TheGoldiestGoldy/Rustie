@@ -33,26 +33,34 @@ thread_local! {
 
 struct GuardedAllocator;
 
+// SAFETY: All allocation and release operations use System with the original
+// arguments. The bookkeeping only updates preinitialized thread-local cells.
 unsafe impl GlobalAlloc for GuardedAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if ALLOC_GUARD.with(Cell::get) {
             ALLOC_COUNT.with(|count| count.set(count.get() + 1));
         }
+        // SAFETY: The caller guarantees a valid nonzero allocation layout.
         unsafe { System.alloc(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: The caller guarantees this pointer and layout match a live
+        // allocation, and all allocations from this wrapper came from System.
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         if ALLOC_GUARD.with(Cell::get) {
             ALLOC_COUNT.with(|count| count.set(count.get() + 1));
         }
+        // SAFETY: The caller guarantees the live allocation, layout and size
+        // satisfy realloc's contract, and System owns the original allocation.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         if ALLOC_GUARD.with(Cell::get) {
             ALLOC_COUNT.with(|count| count.set(count.get() + 1));
         }
+        // SAFETY: The caller guarantees a valid nonzero allocation layout.
         unsafe { System.alloc_zeroed(layout) }
     }
 }
@@ -677,7 +685,7 @@ fn seam_reader_covers_lookback_and_post_wrap_without_disturbing_cursors() {
         loop_start as f64,
         loop_start as f64 + 0.5,
     ] {
-        let (frame, status) = seam.sample(position);
+        let (frame, status) = seam.sample_interpolated(position);
         assert_eq!(status, SeamStatus::Valid, "position {position}");
         assert_eq!(
             frame,
@@ -686,13 +694,13 @@ fn seam_reader_covers_lookback_and_post_wrap_without_disturbing_cursors() {
         );
     }
     // In range but outside the prepared window: unavailable, never garbage.
-    let (frame, status) = seam.sample(18_000.0);
+    let (frame, status) = seam.sample_interpolated(18_000.0);
     assert_eq!(status, SeamStatus::Unavailable);
     assert_eq!(frame, StereoFrame::ZERO);
     // Outside the source: intentional silence.
-    let (_, status) = seam.sample(source.len() as f64 + 10.0);
+    let (_, status) = seam.sample_interpolated(source.len() as f64 + 10.0);
     assert_eq!(status, SeamStatus::OutOfRange);
-    let (_, status) = seam.sample(-1.0);
+    let (_, status) = seam.sample_interpolated(-1.0);
     assert_eq!(status, SeamStatus::OutOfRange);
 
     // A live voice cursor is undisturbed by seam sampling.
@@ -707,7 +715,7 @@ fn seam_reader_covers_lookback_and_post_wrap_without_disturbing_cursors() {
     let buffered = voice.buffered_frames();
     let episodes = voice.underrun_episodes();
     for offset in 0..64 {
-        let _ = seam.sample(loop_start as f64 + f64::from(offset) * 0.5);
+        let _ = seam.sample_interpolated(loop_start as f64 + f64::from(offset) * 0.5);
     }
     assert_eq!(voice.buffered_frames(), buffered);
     assert_eq!(voice.underrun_episodes(), episodes);
@@ -1199,12 +1207,12 @@ fn seam_preparation_requires_the_in_range_post_wrap_bracket() {
     assert!(SeamReader::new(&asset, 20_000, 15_997).is_err());
     let seam = SeamReader::new(&asset, 20_000, 15_996).unwrap();
     assert_eq!(
-        seam.sample(20_000.5),
+        seam.sample_interpolated(20_000.5),
         (reference_read(&pcm, 20_000.5), SeamStatus::Valid)
     );
     let eof = SeamReader::new(&asset, 23_999, 1).unwrap();
     assert_eq!(
-        eof.sample(23_999.5),
+        eof.sample_interpolated(23_999.5),
         (reference_read(&pcm, 23_999.5), SeamStatus::Valid)
     );
     assert!(SeamReader::new(&asset, 24_000, 1).is_err());
@@ -1282,4 +1290,37 @@ fn integer_varispeed_position_preserves_hermite_signed_zero_parity() {
     };
     let expected = reference_hermite(0.0, -0.0, 0.0, 0.0, 0.0);
     assert_eq!(frame.left.to_bits(), expected.to_bits());
+}
+
+#[test]
+fn integer_varispeed_seam_position_matches_resident_hermite_bits() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("signed-zero.wav");
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: RATE,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut wav = hound::WavWriter::create(&path, spec).unwrap();
+    for index in 0..8 {
+        wav.write_sample(if index == 4 { -0.0_f32 } else { 0.0 })
+            .unwrap();
+        wav.write_sample(0.0_f32).unwrap();
+    }
+    wav.finalize().unwrap();
+    let mut loader = MediaLoader::new(fixture.cache(), true).with_resident_threshold(0);
+    let loaded = loader.load(&path, RATE).unwrap();
+    let AudioAsset::Streamed(asset) = loaded.as_ref() else {
+        panic!("expected streamed PCM")
+    };
+    assert_eq!(asset.head()[4].left.to_bits(), (-0.0_f32).to_bits());
+    let seam = SeamReader::new(asset, 4, 1).unwrap();
+    let (frame, status) = seam.sample_interpolated(4.0);
+    assert_eq!(status, SeamStatus::Valid);
+    let expected = reference_hermite(0.0, -0.0, 0.0, 0.0, 0.0);
+    assert_eq!(frame.left.to_bits(), expected.to_bits());
+    let (frame, status) = seam.sample_direct(4);
+    assert_eq!(status, SeamStatus::Valid);
+    assert_eq!(frame.left.to_bits(), (-0.0_f32).to_bits());
 }

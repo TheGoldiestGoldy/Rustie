@@ -181,3 +181,14 @@ The retirement regression verifies that the reader removed the retired slot,
 then seeks its surviving peer past both prepared windows and waits for
 current-generation disk PCM. Evidence is stored under
 `target/cube-24c-validation/review-boundaries/`.
+
+
+### Seam parity and caller contract repair
+
+Exact review of `4915056` found a separate signed-zero mismatch in the seam
+sampler. The new float-WAV regression reproduced it bit for bit. Seams now
+expose direct reads for unit-rate playback and explicit Hermite reads for
+varispeed, including at integer source positions. The limitations entry
+documents the recovery samples the caller must render. The test allocator
+documents the safety invariants for its System allocator forwarding.
+Evidence is stored in `target/cube-24c-validation/review-seam/`.

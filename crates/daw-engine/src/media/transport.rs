@@ -1131,35 +1131,43 @@ impl SeamReader {
         })
     }
 
-    /// Sample one source frame. Out-of-range positions are intentional
-    /// silence; in-range positions outside the prepared window are
-    /// unavailable rather than wrong data.
-    pub fn sample(&self, position: f64) -> (StereoFrame, SeamStatus) {
+    /// Read one PCM frame for unit-rate playback.
+    pub fn sample_direct(&self, position: u64) -> (StereoFrame, SeamStatus) {
+        if position >= self.frames {
+            return (StereoFrame::ZERO, SeamStatus::OutOfRange);
+        }
+        self.window_frame(position as i64)
+            .map_or((StereoFrame::ZERO, SeamStatus::Unavailable), |frame| {
+                (frame, SeamStatus::Valid)
+            })
+    }
+
+    /// Use the same Hermite calculation as resident varispeed playback,
+    /// including when varispeed lands on an integer source position.
+    pub fn sample_interpolated(&self, position: f64) -> (StereoFrame, SeamStatus) {
         if !position.is_finite() || position < 0.0 || position as u64 >= self.frames {
             return (StereoFrame::ZERO, SeamStatus::OutOfRange);
         }
         let floor = position.floor();
         let fraction = (position - floor) as f32;
         let index = floor as i64;
-        let at = |frame: i64| {
-            if frame < 0 || frame as u64 >= self.frames {
-                Some(StereoFrame::ZERO)
-            } else {
-                let offset = usize::try_from(frame - self.base).ok()?;
-                self.window.get(offset).copied()
-            }
-        };
-        let sampled = if fraction == 0.0 {
-            at(index)
-        } else {
-            at(index - 1)
-                .zip(at(index))
-                .zip(at(index + 1).zip(at(index + 2)))
-                .map(|((a, b), (c, d))| hermite_frame(a, b, c, d, fraction))
-        };
+        let at = |frame| self.window_frame(frame);
+        let sampled = at(index - 1)
+            .zip(at(index))
+            .zip(at(index + 1).zip(at(index + 2)))
+            .map(|((a, b), (c, d))| hermite_frame(a, b, c, d, fraction));
         sampled.map_or((StereoFrame::ZERO, SeamStatus::Unavailable), |frame| {
             (frame, SeamStatus::Valid)
         })
+    }
+
+    fn window_frame(&self, frame: i64) -> Option<StereoFrame> {
+        if frame < 0 || frame as u64 >= self.frames {
+            Some(StereoFrame::ZERO)
+        } else {
+            let offset = usize::try_from(frame - self.base).ok()?;
+            self.window.get(offset).copied()
+        }
     }
 
     /// First source frame covered by the prepared window.
