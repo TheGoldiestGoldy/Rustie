@@ -1,5 +1,75 @@
 # Cube 24B media cache
 
+## 1. Implementation
+
+The 24B loader builds bounded, session-rate PCM and waveform peaks on disk.
+On a same-loader hit it compares the file versions of the manifest, PCM, block
+checksums and peaks against the publication used by the retained handle.
+Missing or changed files take the ordinary locked validation and rebuild path.
+
+## 2. Observable behavior
+
+On the reviewed predecessor, an in-place PCM edit left the decoder call count
+at one and the loader returned the damaged handle. On the repair, the same
+case performs a second decode and a full positional read matches the original
+source sample for sample. The test also truncates checksums, replaces the peak
+file and removes the manifest. An intact reload returns the same shared handle.
+
+## 3. Verification
+
+Source `c02d9e1a1ec604172d7448f4a320958cae7354fa`, Rust 1.97.0.
+Exact commands, outputs, exits and hashes are in
+`target/cube-24b-validation/same-loader/` in this worktree.
+Cargo commands explicitly specify its target and one build job.
+The workspace command uses Xvfb, llvmpipe and
+`__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json`.
+
+| Gate | Result |
+| --- | --- |
+| New regression before and after the repair | Reproduced (exit 101), then passed (exit 0) |
+| Workspace | 727 → 728 passed, 0 failed, 19 ignored |
+| Media unit and cache integration | 7 and 12 passed respectively |
+| Explicit 20-minute cache and long 96 kHz decoder cases | Both passed |
+| Release realtime allocation suite | 37 passed |
+| Format, strict workspace Clippy, whitespace and source hashes | Passed |
+| Compliance fixtures, SPDX/content and third-party notices | 25 fixture tests passed and both checks passed |
+
+The 20-minute run measured 1,536,000 retained PCM bytes including its
+768,000-byte head and midpoint window. The classification buffer reached
+18,874,368 bytes of capacity. These figures exclude codec, resampler, I/O and
+allocator overhead.
+
+## 4. Known limitations
+
+The application still uses the resident playback path. Play/seek latency, the
+paced 32-track test, recording, export and hardware listening remain open.
+The generated disk cache has no eviction policy. See `docs/KNOWN_LIMITATIONS.md`
+for its location and cleanup procedure.
+
+## 5. Next priorities
+
+Obtain independent review on the repaired commit and CI on the current-main
+merge candidate. The next engineering stage adds per-voice read-ahead.
+
+## 6. Git state and deliverables
+
+Branch `cube/24B`, original base `684762ff0695`, repaired source `c02d9e1a1ec6`.
+The repair changes `crates/daw-engine/src/media/cache.rs` and
+`crates/daw-engine/tests/media_cache.rs`. This documentation checkpoint updates
+the agent report and known limitations. Delivery is tracked in
+[PR #67](https://github.com/TheGoldiestGoldy/Rusty/pull/67).
+
+## 7. Next-agent handoff
+
+Verify the exact PR head, clean tree and source hashes. The red regression is
+retained separately from passing checks. Use the existing 24B coordinator claim
+for review. Before enrolling 24C, verify 24B integration and reconcile the
+driver and realtime-test paths with the owner of brief 25.
+The launch-plan brief records current review, merge and installation status.
+
+<details>
+<summary>Superseded checkpoints and original failure evidence</summary>
+
 ## Independent-review repair — 4 December 2026
 
 Review rejected original candidate `3b1a385`. Source commit
@@ -151,3 +221,5 @@ Additional checks on this partial candidate (all exit 0; logs and `.exit` files 
 - `env CARGO_TARGET_DIR=/home/johnny/Projects/Rustie-wt/cube-24B/target CARGO_BUILD_JOBS=2 /home/johnny/.cargo/bin/cargo +1.97.0 test -p daw-engine --release --locked --test rt_no_alloc`: 37 passed, 0 failed, 0 ignored.
 
 These checks apply to the partial source, not a finished cache implementation. `resume-source-sha256.txt` records the changed source SHA-256 `7c945d13098438b013508bc34548908081f7d764483bf9ced7da2494a562b4ed` and Cargo.lock SHA-256 `fed2453581ad1addbdff46bd8ce8b94677fb62e716ee657b77dc86f9b7517e15`.
+
+</details>
