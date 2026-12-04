@@ -329,7 +329,10 @@ pub struct Studio {
     plugin_scan_job: Option<(PathBuf, mpsc::Receiver<PluginScanResult>)>,
     plugin_scan_error: Option<String>,
     plugin_job: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
-    export_job: Option<std::sync::mpsc::Receiver<Result<(PathBuf, f32), String>>>,
+    track_print_job: Option<TrackPrintJob>,
+    export_dialog: Option<ExportOptions>,
+    export_summary: Option<Vec<(String, ExportMeasurement)>>,
+    export_job: Option<ArrangementExportJob>,
     session_active: HashMap<u64, u64>,
     playback_view: View,
     session_meters: HashMap<u64, Arc<daw_engine::session::SlotMeter>>,
@@ -781,6 +784,9 @@ impl Studio {
             plugin_scan_job: None,
             plugin_scan_error: None,
             plugin_job: None,
+            track_print_job: None,
+            export_dialog: None,
+            export_summary: None,
             export_job: None,
             session_active: HashMap::new(),
             playback_view: View::Arrangement,
@@ -1204,6 +1210,14 @@ impl Studio {
         &mut self,
         plugin_mode: PluginGraphMode,
     ) -> Result<daw_engine::AudioGraph, String> {
+        self.compiled_export_routing(plugin_mode, None)
+    }
+
+    fn compiled_export_routing(
+        &mut self,
+        plugin_mode: PluginGraphMode,
+        export_channel: Option<u64>,
+    ) -> Result<daw_engine::AudioGraph, String> {
         let enable_live = plugin_mode == PluginGraphMode::Realtime;
         let enable_plugins = plugin_mode != PluginGraphMode::Disabled;
         self.graph_compiles += 1;
@@ -1245,6 +1259,7 @@ impl Studio {
             .project
             .tracks
             .iter()
+            .filter(|t| session || t.frozen.is_none())
             .flat_map(|t| t.playback_clips(session))
             .filter_map(|c| match &c.kind {
                 ClipKind::Audio(audio) => Some(audio.source.clone()),
@@ -1253,6 +1268,18 @@ impl Studio {
             .collect::<Vec<_>>();
         for path in paths {
             self.decode_cached(&path)?;
+        }
+        if !session {
+            let paths: Vec<_> = self
+                .project
+                .tracks
+                .iter()
+                .filter_map(|track| track.frozen.as_ref())
+                .map(|frozen| self.frozen_media_path(frozen))
+                .collect();
+            for path in paths {
+                self.decode_cached(&path)?;
+            }
         }
         if self.visible_clip_count() > self.visible_clip_limit() {
             return Err("Too many clips".into());
@@ -1378,6 +1405,35 @@ impl Studio {
                 .group_of(track)
                 .and_then(|parent| Self::group_node(parent.id).ok())
                 .unwrap_or(MASTER_ID);
+            if !session && let Some(frozen) = &track.frozen {
+                let path = self.frozen_media_path(frozen);
+                let samples = self.media.get(&path).ok_or_else(|| {
+                    format!(
+                        "Cannot play frozen track '{}': {} is unavailable",
+                        track.name,
+                        path.display()
+                    )
+                })?;
+                let node_id = match track.kind {
+                    TrackKind::Audio => Self::track_audio_node(track.id)?,
+                    TrackKind::Midi => Self::track_midi_node(track.id)?,
+                    _ => return Err(format!("Unsupported frozen channel '{}'", track.name)),
+                };
+                let mut spec = NodeSpec::audio(
+                    node_id,
+                    Source::Samples {
+                        frames: Arc::clone(&samples.samples),
+                        start_frame: 0,
+                    },
+                );
+                spec.gain = self.project.source_gain(track);
+                spec.pan = track.pan;
+                builder.add_node(spec);
+                key_nodes.insert(track.id, vec![node_id]);
+                send_nodes.insert(track.id, vec![node_id]);
+                routes.push((node_id, destination));
+                continue;
+            }
             match track.kind {
                 TrackKind::Midi => {
                     // The track node is the dedicated live-MIDI monitor. In
@@ -1619,13 +1675,15 @@ impl Studio {
                             .or_insert_with(|| Arc::new(RecordingMonitor::new())),
                     );
                     let monitor_id = Self::monitor_node(track.id)?;
-                    let mut node = NodeSpec::audio(
-                        monitor_id,
+                    let source = if plugin_mode == PluginGraphMode::Offline {
+                        Source::Silence
+                    } else {
                         Source::LiveInput {
                             cursor: monitor.next_index(),
                             monitor,
-                        },
-                    );
+                        }
+                    };
+                    let mut node = NodeSpec::audio(monitor_id, source);
                     node.gain = self.monitor_gain(track);
                     node.pan = track.pan;
                     node.effects = effect_rack(
@@ -1817,11 +1875,31 @@ impl Studio {
         // A soloed return (and no soloed track) cuts the channels' direct
         // path to the master; their sends keep feeding the return.
         let cut = self.project.direct_outputs_cut();
+        let exported_nodes = export_channel.map(|id| {
+            return_nodes
+                .iter()
+                .find(|&&(track, _)| track == id)
+                .map(|&(_, node)| vec![node])
+                .unwrap_or_else(|| send_nodes.get(&id).cloned().unwrap_or_default())
+        });
+        if let Some(nodes) = &exported_nodes {
+            for &node in nodes {
+                if !routes.contains(&(node, MASTER_ID)) {
+                    routes.push((node, MASTER_ID));
+                }
+            }
+        }
         for (from, to) in routes {
             let direct = to == MASTER_ID
                 && from != METRONOME_ID
                 && !return_nodes.iter().any(|&(_, node)| node == from);
-            let gain = if cut && direct { 0.0 } else { 1.0 };
+            let gain = match &exported_nodes {
+                Some(nodes) if to == MASTER_ID => {
+                    f32::from(nodes.contains(&from) && !(cut && direct))
+                }
+                _ if cut && direct => 0.0,
+                _ => 1.0,
+            };
             if direct {
                 live_routes.push(LiveRoute {
                     from,
@@ -1847,7 +1925,7 @@ impl Studio {
         }
         let mut events = Vec::new();
         for track in &self.project.tracks {
-            if track.kind != TrackKind::Midi {
+            if track.kind != TrackKind::Midi || track.frozen.is_some() {
                 continue;
             }
             let Ok(node) = Self::track_midi_node(track.id) else {
@@ -2867,7 +2945,9 @@ impl eframe::App for Studio {
         self.factory_credits_window(ctx);
         self.poll_plugin_job();
         self.poll_plugin_scan();
-        self.poll_mix_export();
+        self.poll_arrangement_export();
+        self.arrangement_export_window(ctx);
+        self.poll_track_print();
         self.poll_save(ctx);
         self.poll_autosave(ctx);
         self.recover_window(ctx);
@@ -2906,6 +2986,7 @@ impl eframe::App for Studio {
         if self.plugin_scan_job.is_some()
             || self.plugin_job.is_some()
             || self.export_job.is_some()
+            || self.track_print_job.is_some()
             || self.recorder.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -3195,6 +3276,10 @@ include!("studio_plugin_discovery.rs");
 include!("studio_plugin_render.rs");
 include!("studio_live_plugins.rs");
 include!("studio_export.rs");
+include!("studio_track_print.rs");
+include!("studio_export_dialog.rs");
+include!("studio_export_formats.rs");
+include!("studio_export_lame.rs");
 include!("studio_instruments.rs");
 include!("studio_lnf1.rs");
 include!("studio_instrument_sources.rs");
