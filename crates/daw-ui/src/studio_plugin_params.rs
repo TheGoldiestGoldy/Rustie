@@ -27,35 +27,34 @@ enum ParamGesture {
 impl Studio {
     /// The control handle of a running insert whose worker is alive.
     fn plugin_control(&self, track: u64, index: usize) -> Option<LivePluginControl> {
-        let (control, slot) = self.live_clap_controls.get(&(track, index))?;
-        let alive = self
-            .live_plugin_runtimes
-            .get(&track)
-            .and_then(|runtimes| runtimes.get(*slot))
-            .is_some_and(|runtime| !runtime.bridge.is_finished());
-        alive.then(|| control.clone())
+        let key = self.live_clap_controls.get(&(track, index))?;
+        let runtime = self.live_plugin_runtimes.get(key)?;
+        (!runtime.bridge.is_finished()).then(|| runtime.control.clone())
     }
 
     /// Keep values that moved in running workers before they are replaced.
     fn capture_moved_plugin_states(&mut self) {
-        let mut tracks: Vec<u64> = self
-            .live_clap_controls
-            .iter()
-            .filter(|(_, (control, _))| {
-                control.with_params(|table| table.dirty).unwrap_or(false)
+        let mut moved: Vec<u64> = self
+            .live_plugin_runtimes
+            .values()
+            .filter(|runtime| {
+                runtime
+                    .control
+                    .with_params(|table| table.dirty)
+                    .unwrap_or(false)
             })
-            .map(|((track, _), _)| *track)
+            .map(|runtime| runtime.track)
             .collect();
-        tracks.sort_unstable();
-        tracks.dedup();
-        for track in tracks {
+        moved.sort_unstable();
+        moved.dedup();
+        for track in moved {
             self.capture_live_plugin_states(Some(track));
         }
     }
 
     fn forget_moved_plugin_params(&self) {
-        for (control, _) in self.live_clap_controls.values() {
-            control.take_params_dirty();
+        for runtime in self.live_plugin_runtimes.values() {
+            runtime.control.take_params_dirty();
         }
     }
 
@@ -565,7 +564,7 @@ mod plugin_param_tests {
             let mut insert = fixture_insert(clap);
             insert.last_touched = Some(7);
             studio.project.track_mut(track).unwrap().live_inserts.push(insert);
-            let (_effect, control, runtime) = prepare_offline_plugin(
+            let (_effect, _control, runtime) = prepare_offline_plugin(
                 &studio.project.track_mut(track).unwrap().live_inserts[0],
                 48_000,
                 false,
@@ -576,7 +575,6 @@ mod plugin_param_tests {
                 &mut studio.live_clap_controls,
                 track,
                 0,
-                control,
                 runtime,
                 true,
             );

@@ -1577,6 +1577,12 @@ impl AudioGraph {
             self.nodes[index]
                 .effects
                 .copy_state_from(&old.nodes[from].effects);
+            // A live plug-in whose running-worker identity is unchanged keeps
+            // its worker process and bridge across the swap, whatever else
+            // changed in the node (clips, devices, track name).
+            self.nodes[index]
+                .effects
+                .adopt_live_from(&mut old.nodes[from].effects);
             if self.inherit_source[index]
                 && old.nodes[from].state_key == self.nodes[index].state_key
                 && old.nodes[from].kind == self.nodes[index].kind
@@ -3220,6 +3226,127 @@ mod live_midi_graph_routing_tests {
         let third = worker.recv().unwrap();
         assert_eq!(third.midi_count, 1);
         assert_eq!(third.midi[0].kind, 2);
+    }
+}
+
+#[cfg(test)]
+mod live_plugin_adoption_tests {
+    use super::*;
+    use crate::live_plugin::{LIVE_BLOCK, LIVE_DELAY, LivePluginWorker, live_plugin_pair};
+
+    /// Return every queued block doubled, as the isolated worker bridge does,
+    /// reporting the newest block sequence seen.
+    fn service(worker: &mut LivePluginWorker) -> Option<u64> {
+        let mut newest = None;
+        while let Some(mut block) = worker.recv() {
+            for frame in &mut block.frames {
+                frame.left *= 2.0;
+                frame.right *= 2.0;
+            }
+            assert!(worker.send(block));
+            newest = Some(block.sequence);
+        }
+        newest
+    }
+
+    /// One node whose tone feeds a stamped isolated live bridge.
+    fn plugin_parts(id: u32, frequency_hz: f32, key: u64) -> (NodeSpec, LivePluginWorker) {
+        let (mut effect, worker) = live_plugin_pair();
+        effect.set_runtime_key(key);
+        let mut node = NodeSpec::audio(
+            id,
+            Source::Tone {
+                frequency_hz,
+                phase: 0.0,
+            },
+        );
+        node.effects.add_live(effect);
+        node.latency_samples = LIVE_DELAY;
+        (node, worker)
+    }
+
+    fn plugin_graph(node: NodeSpec) -> AudioGraph {
+        let mut builder = GraphBuilder::new(48_000);
+        builder.add_node(node).add_node(NodeSpec::master(9));
+        builder.route(7, 9, 1.0);
+        builder.build().unwrap()
+    }
+
+    #[test]
+    fn an_unchanged_plugin_worker_moves_graphs_and_keeps_its_epoch() {
+        let (node, mut worker) = plugin_parts(7, 440.0, 77);
+        let mut old = plugin_graph(node);
+        let mut last_block_sequence = 0_u64;
+        for frame in 0..(LIVE_DELAY + 2 * LIVE_BLOCK) as u64 {
+            old.render_frame(frame);
+            if frame % LIVE_BLOCK as u64 == LIVE_BLOCK as u64 - 1
+                && let Some(sequence) = service(&mut worker)
+            {
+                last_block_sequence = sequence;
+            }
+        }
+        assert!(last_block_sequence >= 1, "the worker was processing");
+
+        // The rebuilt node changed its source (a clip edit): the state key
+        // differs, yet the running worker must move into the new graph.
+        let (node, _fresh_worker) = plugin_parts(7, 880.0, 77);
+        let mut next = plugin_graph(node);
+        next.set_previous(&old.node_keys());
+        let mut old = old;
+        next.adopt_state_from(&mut old);
+        drop(old);
+        assert!(
+            !worker.stopped(),
+            "adopting the worker must not stop its bridge"
+        );
+
+        // The first block the bridge receives afterwards continues the same
+        // epoch: no fresh worker, no re-attack, no silent restart hole.
+        let mut resumed = None;
+        for frame in 0..(4 * LIVE_BLOCK) as u64 {
+            next.render_frame(frame);
+            if let Some(sequence) = service(&mut worker) {
+                resumed = Some(sequence);
+                break;
+            }
+        }
+        assert_eq!(
+            resumed,
+            Some(last_block_sequence + 1),
+            "the same worker continued across the swap"
+        );
+        drop(next);
+        assert!(worker.stopped(), "the bridge still follows its effect");
+    }
+
+    #[test]
+    fn a_changed_or_unstamped_plugin_does_not_adopt_and_starts_fresh() {
+        let (node, _old_worker) = plugin_parts(7, 440.0, 77);
+        let mut old = plugin_graph(node);
+        for frame in 0..(LIVE_DELAY + LIVE_BLOCK) as u64 {
+            old.render_frame(frame);
+        }
+        // Same node, but the insert identity changed (different bundle/class):
+        // the UI stamps a different key, so the fresh worker stays fresh.
+        let (node, mut fresh_worker) = plugin_parts(7, 440.0, 78);
+        let mut next = plugin_graph(node);
+        next.set_previous(&old.node_keys());
+        let mut old = old;
+        next.adopt_state_from(&mut old);
+        drop(old);
+        let first = 'first: {
+            for frame in 0..(4 * LIVE_BLOCK) as u64 {
+                next.render_frame(frame);
+                if let Some(sequence) = service(&mut fresh_worker) {
+                    break 'first sequence;
+                }
+            }
+            panic!("the fresh worker never received a block");
+        };
+        assert_eq!(
+            first, 0,
+            "a changed insert restarts its worker epoch at zero"
+        );
     }
 }
 

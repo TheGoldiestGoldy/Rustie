@@ -142,6 +142,55 @@ struct LivePluginRuntime {
     bridge: std::thread::JoinHandle<()>,
     missed_blocks: Arc<std::sync::atomic::AtomicU64>,
     class_id: String,
+    /// Control side of this bridge: state capture, parameter table, latency.
+    control: LivePluginControl,
+    /// Stable running-worker identity (`live_adoption_key`). A graph edit
+    /// whose insert keeps this key adopts the running worker and bridge
+    /// instead of respawning them.
+    adoption_key: u64,
+    /// Child process id, for diagnostics, the soak harness and crash tests.
+    pid: Arc<std::sync::atomic::AtomicU32>,
+    /// Track (or group) the insert lives on, for offline failure reports
+    /// and span lookups, plus its chain slot.
+    track: u64,
+    slot: usize,
+}
+
+/// A stable identity for a running live worker: everything that must stay
+/// the same for an edit to adopt the worker instead of respawning it —
+/// the insert's [`ClapLiveInsert::runtime_key`] (track, chain place, bundle,
+/// class), the node it renders in (a Session track's monitor and lane are
+/// separate instances) and the sample rate the child was opened at.
+pub(crate) fn live_adoption_key(
+    insert: &ClapLiveInsert,
+    track: u64,
+    index: usize,
+    node_id: u32,
+    rate: u32,
+) -> u64 {
+    let base = insert.runtime_key(track, index);
+    // Second FNV-1a round folds the node id and rate in without clashing
+    // with `runtime_key` values themselves.
+    let mut hash = 0x6c69_7665_5f6b_6579_u64; // "live_key"
+    for value in [base, u64::from(node_id), u64::from(rate)] {
+        for byte in value.to_le_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+/// A silent stand-in for an insert whose running worker will be adopted at
+/// the next live swap. Its bridge half is discarded: at adoption the old
+/// graph's live effect (same key) moves in and this pair dies with the old
+/// graph. Before adoption it renders the same silence-then-dry fallback as
+/// any workerless bridge, so a swap that never happens cannot crash.
+pub(crate) fn live_adoption_placeholder(key: u64) -> LivePluginEffect {
+    let (mut effect, worker) = live_plugin_pair();
+    drop(worker);
+    effect.set_runtime_key(key);
+    effect
 }
 
 fn prepare_live_clap(
@@ -251,6 +300,8 @@ fn prepare_live_plugin(
     let path = insert.bundle.clone();
     let class_id = insert.class_id.clone();
     let child_state_path = state_path.clone();
+    let child_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let bridge_pid = Arc::clone(&child_pid);
     let bridge = std::thread::Builder::new()
         .name("rustie-live-clap-ipc".into())
         .spawn(move || {
@@ -287,6 +338,7 @@ fn prepare_live_plugin(
                 .stderr(Stdio::null())
                 .spawn();
             let Ok(mut child) = spawn else { return; };
+            bridge_pid.store(child.id(), Ordering::Relaxed);
             let (Some(mut input), Some(mut output)) =
                 (child.stdin.take(), child.stdout.take())
             else {
@@ -529,6 +581,11 @@ fn prepare_live_plugin(
         class_id: ready?,
         bridge,
         missed_blocks: effect.missed_counter(),
+        control: control.clone(),
+        adoption_key: 0,
+        pid: child_pid,
+        track: 0,
+        slot: 0,
     };
     Ok((effect, control, runtime))
 }
@@ -591,6 +648,75 @@ mod live_clap_tests {
             last_touched: None,
         };
         assert!(prepare_live_clap(&config, 44_100).is_err());
+    }
+
+    /// The brief's PR A acceptance, on a machine with a real plug-in: twenty
+    /// structural edits while an isolated worker runs must never respawn it.
+    /// The child's process id is the proof — a respawn gets a new one.
+    #[test]
+    #[ignore = "requires /usr/lib/clap/lsp-plugins.clap and RUSTY_PLUGIN_WORKER"]
+    fn twenty_structural_edits_keep_the_running_worker_and_its_pid() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        studio.project = Project::new("worker adoption", Tempo::default());
+        studio.project.tracks.clear();
+        studio
+            .project
+            .tracks
+            .push(Track::new(1, "Limited", TrackKind::Audio));
+        studio.project.tracks[0].live_inserts = vec![ClapLiveInsert {
+            uid: 0,
+            bundle: PathBuf::from("/usr/lib/clap/lsp-plugins.clap"),
+            class_id: "in.lsp-plug.limiter_stereo".into(),
+            enabled: true,
+            state: None,
+            last_touched: None,
+        }];
+        studio
+            .compiled_graph_with_plugins(PluginGraphMode::Realtime, true)
+            .unwrap();
+        let key = *studio
+            .live_clap_controls
+            .get(&(1, 0))
+            .expect("the insert registered a worker");
+        let pid = |studio: &Studio| {
+            studio
+                .live_plugin_runtimes
+                .get(&key)
+                .expect("worker kept its registry entry")
+                .pid
+                .load(Ordering::Relaxed)
+        };
+        let first_pid = pid(&studio);
+        assert_ne!(first_pid, 0, "the worker reported its child process");
+        for edit in 0..20 {
+            match edit % 3 {
+                // Rename the track.
+                0 => studio.project.tracks[0].name = format!("Renamed {edit}"),
+                // Add a native device to the SAME track's rack.
+                1 => studio.project.tracks[0]
+                    .effects
+                    .push(BuiltinEffect::new(BuiltinEffectKind::Eq3)),
+                // Add a clip (a new source) to the track.
+                _ => studio.project.tracks[0].clips.push(Clip {
+                    id: 100 + edit,
+                    start: MusicalTime::ZERO,
+                    duration: MusicalTime::from_ticks(PPQ),
+                    kind: ClipKind::Midi(MidiClip::new(Vec::new())),
+                    scale_override: None,
+                    groove: None,
+                }),
+            }
+            let graph = studio
+                .compiled_graph_with_plugins(PluginGraphMode::Realtime, true)
+                .unwrap();
+            assert_eq!(
+                pid(&studio),
+                first_pid,
+                "structural edit {edit} respawned the worker"
+            );
+            drop(graph);
+        }
     }
 
     #[test]

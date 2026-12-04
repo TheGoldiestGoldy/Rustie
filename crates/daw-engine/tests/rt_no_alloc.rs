@@ -1595,6 +1595,73 @@ fn live_graph_swap_adoption_crossfade_and_retirement_do_not_allocate() {
 }
 
 #[test]
+fn live_plugin_adoption_swap_fade_and_retirement_do_not_allocate() {
+    use daw_engine::AudioGraph;
+    use daw_engine::live_plugin::{LivePluginWorker, live_plugin_pair};
+
+    // The running worker's bridge half stays with the test; the engine only
+    // ever moves the callback half between graphs.
+    let plugin_graph = |key: u64, keep_worker: bool| -> (AudioGraph, Option<LivePluginWorker>) {
+        let (mut effect, worker) = live_plugin_pair();
+        effect.set_runtime_key(key);
+        let keep = keep_worker.then_some(worker);
+        let mut node = NodeSpec::audio(
+            1,
+            Source::Tone {
+                frequency_hz: 330.0,
+                phase: 0.0,
+            },
+        );
+        node.effects.add_live(effect);
+        node.latency_samples = daw_engine::live_plugin::LIVE_DELAY;
+        let mut builder = GraphBuilder::new(48_000);
+        builder.add_node(node).add_node(NodeSpec::master(2));
+        builder.route(1, 2, 1.0);
+        (builder.build().unwrap(), keep)
+    };
+    let (running, worker) = plugin_graph(55, true);
+    let mut worker = worker.unwrap();
+    let (mut controller, mut engine) = create_engine(running);
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut output = [0.0_f32; 256];
+    engine.process_interleaved(&mut output, 2);
+    let (replacement, _placeholder_worker) = plugin_graph(55, false);
+    assert!(controller.replace_graph_live(replacement, 1).is_ok());
+    assert_no_alloc(|| {
+        // Adoption swaps the running effect into the new graph, the fade
+        // runs, and the retired box leaves through the ring.
+        for _ in 0..8 {
+            engine.process_interleaved(&mut output, 2);
+        }
+    });
+    assert!(
+        !worker.stopped(),
+        "the adopted worker's bridge survives the swap"
+    );
+    assert_eq!(controller.collect_retired(), 1);
+    engine.process_interleaved(&mut output, 2);
+    assert!(
+        !worker.stopped(),
+        "the worker keeps serving the adopted effect"
+    );
+    // The block queue must still flow through the adopted pair.
+    let mut blocks = 0;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while blocks == 0 && std::time::Instant::now() < deadline {
+        while let Some(mut block) = worker.recv() {
+            for frame in &mut block.frames {
+                frame.left *= 2.0;
+                frame.right *= 2.0;
+            }
+            assert!(worker.send(block));
+            blocks += 1;
+        }
+        std::thread::yield_now();
+    }
+    assert!(blocks > 0, "the adopted worker still receives blocks");
+}
+
+#[test]
 fn startup_timing_first_and_subsequent_callbacks_do_not_allocate() {
     use daw_engine::driver::StartupTiming;
     use std::time::Duration;

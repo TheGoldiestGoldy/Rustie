@@ -1,5 +1,19 @@
 # Changelog
 
+## 4 December 2026: Plug-in workers survive edits (launch 04, PR A)
+
+- **Plug-ins keep running through structural edits.** While the Arrangement
+  plays, adding a device, renaming a track or editing clips no longer respawns
+  an unchanged plug-in's isolated worker: the running effect and its bridge
+  move into the new graph at the live swap (`EffectRack::adopt_live_from`,
+  keyed by the insert's stable identity). A held synth note keeps sounding;
+  the child process keeps its PID. Changed bundles, classes or chain places
+  respawn as before.
+- Adoption is planned only for live swaps; stopped edits, Session playback and
+  recording keep the full restart path. If a planned adoption misses, the UI
+  rebuilds once so the insert respawns instead of staying dry.
+- No project-format change; no new dependencies.
+
 ## 4 December 2026: Long-audio cache foundation (launch 24B)
 
 - Added a standalone media loader with bounded decoding, reusable session-rate
