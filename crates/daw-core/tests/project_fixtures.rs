@@ -466,7 +466,10 @@ fn clip_tool_fields_are_additive_and_round_trip_without_a_schema_bump() {
 #[test]
 fn frozen_render_is_additive_and_round_trips_without_a_schema_bump() {
     let plain = String::from_utf8(project_to_json(&full_project(), false).unwrap()).unwrap();
-    assert!(!plain.contains("\"frozen\""), "frozen must be omitted at its default");
+    assert!(
+        !plain.contains("\"frozen\""),
+        "frozen must be omitted at its default"
+    );
 
     let mut project = full_project();
     let track = project
@@ -500,5 +503,10 @@ fn frozen_render_is_additive_and_round_trips_without_a_schema_bump() {
     let raw = serde_json::to_vec(&value).unwrap();
     let old = load_project_bytes(&raw).unwrap();
     assert_eq!(old.file_version, CURRENT_SCHEMA_VERSION);
-    assert!(old.project.tracks.iter().all(|track| track.frozen.is_none()));
+    assert!(
+        old.project
+            .tracks
+            .iter()
+            .all(|track| track.frozen.is_none())
+    );
 }

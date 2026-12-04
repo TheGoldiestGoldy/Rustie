@@ -4,6 +4,7 @@
 pub mod arrangement_schedule;
 pub mod audio_file;
 pub mod beat_effects;
+pub mod dither;
 pub mod driver;
 pub mod drum_rack;
 pub mod drum_synth;
@@ -15,6 +16,7 @@ pub mod instruments;
 pub mod live_midi;
 pub mod live_plugin;
 pub mod lnf1;
+pub mod loudness;
 pub mod media;
 pub mod monitor;
 pub mod multisample;
@@ -35,6 +37,7 @@ pub use arrangement_schedule::{
 };
 pub use audio_file::{AudioLoadError, decode_to_source};
 pub use daw_core::time::{MusicalTime, TempoMap};
+pub use dither::Dither;
 pub use driver::{AudioDriver, DriverConfig, DriverError, DriverInfo};
 pub use drum_rack::{
     DrumPadParams, DrumRackHandle, DrumRackInstrument, DrumRackParams, DrumRackShared,
@@ -60,6 +63,7 @@ pub use lnf1::{
     LNF1_INSTRUMENT_BANK, Lnf1Instrument, Lnf1Page, Lnf1ParamHandle, Lnf1ParamId, Lnf1ParamSpec,
     Lnf1ParamStore, Lnf1Params, PARAM_SPECS,
 };
+pub use loudness::{LoudnessMeter, TruePeakMeter};
 pub use multisample::{
     LoadProgress, MultiSampleSet, MultiSamplerHandle, MultiSamplerInstrument, MultiSamplerShared,
     load_multisample,
@@ -68,7 +72,7 @@ pub use native::{
     MAX_NATIVE_PARAMS, NativeCredit, NativeKind, NativePage, NativeParamHandle, NativeParamSpec,
     NativeParamStore, NativePreset, build_native_instrument,
 };
-pub use offline::{OFFLINE_BLOCK, render_offline};
+pub use offline::{OFFLINE_BLOCK, render_offline, render_offline_unclamped};
 pub use params::EffectParams;
 pub use sampler::{SamplerHandle, SamplerInstrument, SamplerParams, SamplerShared};
 pub use sequencer::ArrangementSequencer;
