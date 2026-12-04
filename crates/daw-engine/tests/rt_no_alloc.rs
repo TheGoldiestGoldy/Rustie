@@ -13,6 +13,82 @@ use daw_engine::{
 #[global_allocator]
 static ALLOCATOR: AllocDisabler = AllocDisabler;
 
+#[cfg(feature = "native-pipewire")]
+#[test]
+fn provisional_pipewire_duplex_adapter_is_allocation_free() {
+    use daw_engine::driver_pipewire::{DuplexProcessor, MAX_DUPLEX_FRAMES};
+
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(NodeSpec::audio(
+            1,
+            Source::Tone {
+                frequency_hz: 440.0,
+                phase: 0.0,
+            },
+        ))
+        .add_node(NodeSpec::master(2));
+    builder.route(1, 2, 1.0);
+    let (mut processor, mut controller, capture, timing) =
+        DuplexProcessor::new(builder.build().unwrap(), 1_000);
+    controller.immediate(EngineCommand::Play).unwrap();
+    let input_left = [0.125; 128];
+    let input_right = [-0.375; 128];
+    let mut output_left = [0.0; 128];
+    let mut output_right = [0.0; 128];
+    let mut oversized_left = [1.0; MAX_DUPLEX_FRAMES + 1];
+    let mut oversized_right = [1.0; MAX_DUPLEX_FRAMES + 1];
+    let mut rendered_nonzero = false;
+    assert_no_alloc(|| {
+        for now in [1_010, 1_020] {
+            assert!(processor.process(
+                128,
+                [Some(&input_left), Some(&input_right)],
+                [Some(&mut output_left), Some(&mut output_right)],
+                now
+            ));
+            rendered_nonzero |= output_left.iter().any(|&sample| sample != 0.0);
+        }
+        assert!(!processor.process(
+            128,
+            [None, Some(&input_right)],
+            [Some(&mut output_left), Some(&mut output_right)],
+            1_030
+        ));
+        assert!(!processor.process(
+            MAX_DUPLEX_FRAMES + 1,
+            [Some(&oversized_left), Some(&oversized_right)],
+            [Some(&mut output_left), Some(&mut output_right)],
+            1_040
+        ));
+        assert!(!processor.process(
+            128,
+            [Some(&input_left), Some(&input_right)],
+            [Some(&mut oversized_left), Some(&mut oversized_right)],
+            1_050
+        ));
+        assert!(!processor.process(
+            128,
+            [Some(&input_left), Some(&input_right)],
+            [Some(&mut output_left), None],
+            1_060
+        ));
+    });
+    assert!(rendered_nonzero);
+    assert_eq!(timing.elapsed(), Some(std::time::Duration::from_nanos(10)));
+    assert_eq!(capture.next_index(), 256);
+    let mut cursor = 0;
+    let frame = capture.take(&mut cursor);
+    assert_eq!((frame.left, frame.right), (0.125, -0.375));
+    assert!(
+        oversized_left
+            .iter()
+            .chain(&oversized_right)
+            .all(|&x| x == 0.0)
+    );
+    assert!(output_left.iter().all(|&x| x == 0.0));
+}
+
 #[test]
 fn all_graph_render_and_automation_operations_are_allocation_free() {
     let mut builder = GraphBuilder::new(48_000);
