@@ -232,6 +232,7 @@ pub struct Studio {
     midi_pending_panics: std::collections::BTreeSet<u32>,
     midi_overflow: Arc<std::sync::atomic::AtomicBool>,
     midi_take: Option<MidiTake>,
+    midi_overdub: bool,
     /// Built-in SoundFont instrument rack state.
     soundfont_banks: Vec<PathBuf>,
     soundfonts: HashMap<String, SoundFontBank>,
@@ -691,6 +692,7 @@ impl Studio {
             midi_pending_panics: std::collections::BTreeSet::new(),
             midi_overflow: Arc::default(),
             midi_take: None,
+            midi_overdub: false,
             soundfont_banks: Vec::new(),
             soundfonts: HashMap::new(),
             soundfont_loads: HashMap::new(),

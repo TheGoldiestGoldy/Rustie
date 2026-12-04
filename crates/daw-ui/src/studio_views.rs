@@ -277,6 +277,8 @@ impl Studio {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                 ui.spacing_mut().button_padding = Vec2::new(8.0, 3.0);
                 let recording = self.recorder.is_some() || self.midi_take.is_some();
+                let midi_track_selected = self.selected_track.is_some_and(|id| self.project.tracks.iter()
+                        .any(|track| track.id == id && track.kind == TrackKind::Midi));
                 // ---- Row 1: brand · mode keys · transport keys · LCDs · meters
                 ui.horizontal(|ui| {
                     // Narrow windows trim keys, LCDs and the scope; the hover
@@ -328,15 +330,13 @@ impl Studio {
                         }).clicked() {
                         action = Some(if is_playing { "pause" } else { "play" });
                     }
-                    let midi_track_selected = self.selected_track.is_some_and(|id| self.project.tracks.iter()
-                        .any(|track| track.id == id && track.kind == TrackKind::Midi));
                     if eg_key(ui, "record", transport, if recording { "■" } else { "●" }, recording, EgKeyStyle::Record)
                         .help("RECORD", if self.midi_take.is_some() {
-                            "Finish the MIDI take as a new clip."
+                            "Finish and keep the MIDI take."
                         } else if self.recorder.is_some() {
                             "Stop and keep the take as a WAV clip."
                         } else if midi_track_selected {
-                            "Record your MIDI keyboard into a new clip."
+                            "Record your MIDI keyboard. Enable OVR to add to an existing clip."
                         } else {
                             "Record the mic into the selected audio track."
                         }).clicked() { action = Some("record"); }
@@ -560,6 +560,12 @@ impl Studio {
                     }
                     if ui.small_button("+ MIDI").help("ADD MIDI", "Add a MIDI instrument track.").clicked() {
                         action = Some("midi");
+                    }
+                    if midi_track_selected {
+                        let overdub = ui.add_enabled_ui(!recording, |ui| {
+                            eg_key(ui, "midi_overdub", Vec2::new(34.0, 20.0), "OVR", self.midi_overdub, EgKeyStyle::Toggle)
+                        }).inner.help("MIDI OVERDUB", "Add notes and controllers to the Arrangement clip under the playhead. In a gap, record a new clip.");
+                        if overdub.clicked() { self.midi_overdub = !self.midi_overdub; }
                     }
                     if ui.small_button("+ GROUP").help("ADD GROUP", "Add an empty group bus.").clicked() {
                         action = Some("group");
@@ -1812,6 +1818,28 @@ mod track_lane_context_tests {
             events,
             ..Default::default()
         }, |ctx| studio.studio_transport(ctx));
+    }
+
+    #[test]
+    fn overdub_key_toggles_for_the_selected_midi_track() {
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project.tracks = vec![Track::new(73, "Keys", TrackKind::Midi)];
+        studio.selected_track = Some(73);
+        top_bar_frame(&ctx, &mut studio, vec![]);
+        let output = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1540.0, 900.0))),
+            ..Default::default()
+        }, |ctx| studio.studio_transport(ctx));
+        let key = output.shapes.iter().find_map(|s| match &s.shape {
+            egui::epaint::Shape::Text(t) if t.galley.text() == "OVR" => Some(t.visual_bounding_rect().center()),
+            _ => None,
+        }).expect("OVR must be visible on a MIDI track");
+        assert!(!studio.midi_overdub);
+        top_bar_click(&ctx, &mut studio, key);
+        assert!(studio.midi_overdub);
+        top_bar_click(&ctx, &mut studio, key);
+        assert!(!studio.midi_overdub);
     }
 
     fn top_bar_click(ctx: &egui::Context, studio: &mut Studio, at: Pos2) {
