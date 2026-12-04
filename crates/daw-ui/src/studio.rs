@@ -456,11 +456,6 @@ impl Studio {
         generated.saturating_sub(delay_us.saturating_mul(u64::from(rate)) / 1_000_000)
     }
 
-    fn beats_per_bar(&self) -> f64 {
-        self.project.time_signature.numerator as f64 * 4.0
-            / self.project.time_signature.denominator as f64
-    }
-
     fn seek_to_frame(&mut self, frame: u64) {
         if self.recorder.is_some() || self.midi_take.is_some() {
             self.error = Some(

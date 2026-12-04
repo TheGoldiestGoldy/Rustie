@@ -194,7 +194,9 @@ impl TempoMap {
     }
 
     pub fn ramp_starts(&self) -> impl Iterator<Item = MusicalTime> + '_ {
-        self.ramp_starts.iter().map(|&tick| MusicalTime::from_ticks(tick))
+        self.ramp_starts
+            .iter()
+            .map(|&tick| MusicalTime::from_ticks(tick))
     }
 
     pub fn tempo_at(&self, at: MusicalTime) -> Result<Tempo, TimeError> {
@@ -219,14 +221,17 @@ impl TempoMap {
             .range(..=at.ticks())
             .next_back()
             .ok_or(TimeError::InvalidTempo)?;
-        if self.ramp_starts.contains(&tick0) {
-            if let Some((&tick1, &tempo1)) = self.changes.range((Bound::Excluded(tick0), Bound::Unbounded)).next() {
-                let span = (tick1 - tick0).max(1) as f64;
-                let f = (at.ticks() - tick0) as f64 / span;
-                let b0 = tempo0.micro_bpm() as f64;
-                let b1 = tempo1.micro_bpm() as f64;
-                return Ok((b0 + (b1 - b0) * f) / 1_000_000.0);
-            }
+        if self.ramp_starts.contains(&tick0)
+            && let Some((&tick1, &tempo1)) = self
+                .changes
+                .range((Bound::Excluded(tick0), Bound::Unbounded))
+                .next()
+        {
+            let span = (tick1 - tick0).max(1) as f64;
+            let f = (at.ticks() - tick0) as f64 / span;
+            let b0 = tempo0.micro_bpm() as f64;
+            let b1 = tempo1.micro_bpm() as f64;
+            return Ok((b0 + (b1 - b0) * f) / 1_000_000.0);
         }
         Ok(tempo0.bpm())
     }
@@ -298,23 +303,25 @@ impl TempoMap {
         // linear interpolation, so the closed form over the partial span equals
         // the integral of the full ramp up to `at`.
         let mut target = None;
-        if self.ramp_starts.contains(&last_tick) {
-            if let Some((&next_tick, &next_tempo)) = self
+        if self.ramp_starts.contains(&last_tick)
+            && let Some((&next_tick, &next_tempo)) = self
                 .changes
                 .range((Bound::Excluded(last_tick), Bound::Unbounded))
                 .next()
-            {
-                if at.ticks() < next_tick {
-                    let b0 = tempo.micro_bpm() as f64;
-                    let b1 = next_tempo.micro_bpm() as f64;
-                    let span = (next_tick - last_tick) as f64;
-                    let f = (at.ticks() - last_tick) as f64 / span;
-                    target = Some(b0 + (b1 - b0) * f);
-                }
-            }
+            && at.ticks() < next_tick
+        {
+            let b0 = tempo.micro_bpm() as f64;
+            let b1 = next_tempo.micro_bpm() as f64;
+            let span = (next_tick - last_tick) as f64;
+            let f = (at.ticks() - last_tick) as f64 / span;
+            target = Some(b0 + (b1 - b0) * f);
         }
         total_ns = total_ns
-            .checked_add(ramped_segment_nanoseconds(at.ticks() - last_tick, tempo, target)?)
+            .checked_add(ramped_segment_nanoseconds(
+                at.ticks() - last_tick,
+                tempo,
+                target,
+            )?)
             .ok_or(TimeError::Overflow)?;
 
         let sample_product = total_ns
@@ -347,7 +354,11 @@ impl Default for TempoMap {
 /// form for a linear-in-BPM ramp, evaluated via `ln_1p` so nearly-flat ramps
 /// stay conditioned; the sub-nanosecond rounding keeps frame conversion inside
 /// half a sample for any realistic project length.
-fn ramped_segment_nanoseconds(ticks: i64, tempo: Tempo, target: Option<f64>) -> Result<i128, TimeError> {
+fn ramped_segment_nanoseconds(
+    ticks: i64,
+    tempo: Tempo,
+    target: Option<f64>,
+) -> Result<i128, TimeError> {
     let Some(end_micro_bpm) = target else {
         return segment_nanoseconds(ticks, tempo);
     };
@@ -640,11 +651,8 @@ mod tests {
     fn remove_range_drops_interior_points_and_keeps_boundaries() {
         let mut map = TempoMap::new(Tempo::from_bpm(90.0).unwrap());
         for (tick, bpm) in [(100_i64, 110.0), (200, 120.0), (300, 130.0)] {
-            map.insert(
-                MusicalTime::from_ticks(tick),
-                Tempo::from_bpm(bpm).unwrap(),
-            )
-            .unwrap();
+            map.insert(MusicalTime::from_ticks(tick), Tempo::from_bpm(bpm).unwrap())
+                .unwrap();
         }
         map.set_ramp(MusicalTime::from_ticks(100), true);
         map.remove_range(MusicalTime::from_ticks(100), MusicalTime::from_ticks(300));
@@ -674,7 +682,10 @@ mod tests {
         // A map with ramps serializes and loads back with its flag intact.
         let mut ramped = TempoMap::new(Tempo::from_bpm(100.0).unwrap());
         ramped
-            .insert(MusicalTime::from_ticks(960), Tempo::from_bpm(140.0).unwrap())
+            .insert(
+                MusicalTime::from_ticks(960),
+                Tempo::from_bpm(140.0).unwrap(),
+            )
             .unwrap();
         ramped.set_ramp(MusicalTime::from_ticks(960), true);
         let json = serde_json::to_string(&ramped).unwrap();

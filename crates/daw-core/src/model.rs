@@ -18,6 +18,13 @@ pub struct Project {
     pub name: String,
     pub tempo_map: TempoMap,
     pub time_signature: TimeSignature,
+    /// Bar-indexed changes following the initial signature. The first bar is zero.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::meter::deserialize_changes"
+    )]
+    pub meter_changes: Vec<(u32, TimeSignature)>,
     pub global_scale: Option<ScaleDefinition>,
     #[serde(default)]
     pub metronome_enabled: bool,
@@ -100,6 +107,7 @@ impl Project {
             name: name.into(),
             tempo_map: TempoMap::new(initial_tempo),
             time_signature: TimeSignature::default(),
+            meter_changes: Vec::new(),
             global_scale: None,
             metronome_enabled: false,
             metronome_volume: default_metronome_volume(),

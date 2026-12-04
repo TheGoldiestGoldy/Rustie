@@ -362,13 +362,16 @@ impl Studio {
                     }
                     ui.add_space(metrics.group_gap);
                     // Position LCD: bars.beats.sixteenths + clock.
-                    let beats = self.tick_at_frame(self.playhead_frame) as f64 / PPQ as f64;
-                    let per_bar = self.beats_per_bar();
-                    let bars = (beats / per_bar).floor() as u64 + 1;
-                    let beat_len = 4.0 / self.project.time_signature.denominator as f64;
-                    let in_bar = beats % per_bar;
-                    let beat = (in_bar / beat_len).floor() as u64 + 1;
-                    let sixteenth = ((in_bar % beat_len) / beat_len * 4.0).floor() as u64 + 1;
+                    let tick = self.tick_at_frame(self.playhead_frame);
+                    let changes = &self.project.meter_changes;
+                    let initial = self.project.time_signature;
+                    let (bar, offset) = daw_core::meter::bar_and_offset_of_tick(changes, initial, tick);
+                    let meter = daw_core::meter::meter_at(changes, initial, bar);
+                    let valid = daw_core::TimeSignature::new(meter.numerator, meter.denominator).unwrap_or_default();
+                    let beat_ticks = 4 * PPQ / i64::from(valid.denominator);
+                    let bars = bar + 1;
+                    let beat = offset / beat_ticks + 1;
+                    let sixteenth = (offset % beat_ticks) * 4 / beat_ticks + 1;
                     let secs = self.playhead_frame as f64 / self.sample_rate as f64;
                     let clock = format!("{:02}:{:05.2}", (secs / 60.0).floor() as u64, secs % 60.0);
                     let (lcd, lcd_response) = ui.allocate_exact_size(Vec2::new(metrics.position_lcd, 46.0), Sense::hover());
