@@ -4,6 +4,14 @@
 > **Workspace:** `/home/johnny/Projects/Rustie-wt/cube-25B`
 > **Agent:** Codex; provider allowance counters unavailable.
 
+## Fixture follow-up from `4c3fd74` — 2026-12-04 23:32 Lisbon
+
+The private source and sink now check alignment as `f32`, use the actual input chunk offset, and reject empty, corrupt, or out-of-range input spans. The healthy fixture observes 256 frames in adaptive mode and 128 frames in fixed mode on the same daemon. It reads the Rusty node by ID and verifies its Production role, requested latency, lock-quantum and force-quantum properties. Engine and application source stay outside this follow-up.
+
+All eight local gates passed with Rust 1.97.0. The feature-off workspace suite reported 717 passed and 17 ignored. The feature-on release allocation suite passed 40 tests. The private fixture passed stereo capture and playback, a missing remote, three connected startup rejections with zero callbacks, and 50 fixed-mode open/close cycles. Both lifecycle checks held four client file descriptors before and after. On the healthy private graph, fixed-mode first callback took 2.01 ms at the 50th percentile and 2.41 ms at maximum. Commands, exits, logs and final source checksums are in `target/25b-fixture-followup/`. These measurements cover the private graph. Physical audio, round-trip latency and listening trials remain pending.
+
+The coordinator's previous validation attempt `25B-883538cccb584159af2c1591bfde76bf` exited 1 after the provider reported that the workspace was out of credits. It produced no successful terminal result and no fresh review launched. Once subscription execution is available, adopt this fixture checkpoint on the existing branch, reuse the source-bound passing checks, and obtain fresh independent approval before integration. No PR or installation for this checkpoint. The sections below document earlier revisions.
+
 ## Connected-remote regression from `ee34c53`
 
 The private daemon accepts the normal protocol connection. Its configuration omits `libpipewire-module-client-node`, so it cannot create the exported client node. Three times on the same daemon, Rusty’s normal open returned a filter. Dispatching the main loop then raised `startup_error()` within the two-second deadline. Each attempt observed zero callback frames and no first-callback timestamp through filter destruction. The client file-descriptor count matched its baseline after all three attempts. The healthy daemon in the same fixture still routes stereo and supports 50 open/close cycles.

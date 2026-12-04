@@ -3,7 +3,7 @@
 #![cfg(feature = "native-pipewire")]
 
 use daw_engine::{EngineCommand, GraphBuilder, NodeSpec, Source, driver_pipewire::NativeDuplex};
-use pipewire::{context::ContextRc, main_loop::MainLoopRc, properties::properties};
+use pipewire::{context::ContextRc, main_loop::MainLoopRc, properties::properties, spa, sys};
 use std::{
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -18,13 +18,13 @@ impl Drop for Daemon {
     }
 }
 
-fn open_once(remote: &str) -> Result<(u64, Duration), String> {
+fn open_once(remote: &str, frames: u32, fixed: bool) -> Result<(u64, Duration), String> {
     let event_loop = MainLoopRc::new(None).map_err(|e| e.to_string())?;
     let mut builder = GraphBuilder::new(48_000);
     builder.add_node(NodeSpec::master(1));
     let graph = builder.build().map_err(|e| format!("{e:?}"))?;
     let (filter, _controller, _capture, timing) =
-        NativeDuplex::open(event_loop.clone(), remote, graph, 128, true)?;
+        NativeDuplex::open(event_loop.clone(), remote, graph, frames, fixed)?;
     let stop = event_loop.clone();
     let timer = event_loop.loop_().add_timer(move |_| stop.quit());
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -41,7 +41,7 @@ fn open_once(remote: &str) -> Result<(u64, Duration), String> {
             return Err("PipeWire filter entered an asynchronous startup error".into());
         }
         if let Some(first) = timing.elapsed() {
-            if filter.quantum() != 128 {
+            if fixed && filter.quantum() != u64::from(frames) {
                 return Err(format!(
                     "fixed quantum negotiated as {} frames",
                     filter.quantum()
@@ -58,7 +58,7 @@ fn private_daemon(label: &str, client_node_module: &str) -> (Daemon, std::path::
     std::fs::create_dir(&path).unwrap();
     let config = path.join("pipewire.conf");
     let config_text = r#"
-context.properties = { core.daemon = true core.name = rusty-private-pipewire support.dbus = false default.clock.rate = 48000 default.clock.quantum = 128 }
+context.properties = { core.daemon = true core.name = rusty-private-pipewire support.dbus = false default.clock.rate = 48000 default.clock.quantum = 256 }
 context.spa-libs = { support.* = support/libspa-support }
 context.modules = [ { name = libpipewire-module-protocol-native } { name = libpipewire-module-access } { name = libpipewire-module-spa-node-factory } CLIENT_NODE { name = libpipewire-module-link-factory } ]
 context.objects = [ { factory = spa-node-factory args = { factory.name = support.node.driver node.name = Dummy-Driver node.group = pipewire.dummy priority.driver = 200000 } } ]
@@ -119,7 +119,9 @@ fn check_rejected_startup() {
         drop(filter);
         assert!(timing.elapsed().is_none());
     }
-    assert_eq!(fd_count(), before);
+    let after = fd_count();
+    assert_eq!(after, before);
+    println!("connected startup rejection: 3 opens, zero callbacks, FDs {before} -> {after}");
 }
 
 #[test]
@@ -129,8 +131,9 @@ fn private_filter_lifecycle() {
     let (_daemon, socket) = private_daemon("duplex", "{ name = libpipewire-module-client-node }");
     let path = socket.parent().unwrap();
     let remote = socket.to_str().unwrap();
-    assert!(open_once(path.join("missing").to_str().unwrap()).is_err());
-    let warmup = open_once(remote).expect("warm-up filter");
+    assert!(open_once(path.join("missing").to_str().unwrap(), 128, true).is_err());
+    let warmup = open_once(remote, 256, false).expect("adaptive warm-up filter");
+    assert_eq!(warmup.0, 256, "adaptive quantum on the private daemon");
     check_rejected_startup();
     {
         let event_loop = MainLoopRc::new(None).unwrap();
@@ -170,7 +173,10 @@ fn private_filter_lifecycle() {
             event_loop.run();
         };
         let deadline = Instant::now() + Duration::from_secs(2);
-        while filter.node_id() == u32::MAX && Instant::now() < deadline {
+        while (filter.node_id() == u32::MAX || timing.elapsed().is_none())
+            && !filter.startup_error()
+            && Instant::now() < deadline
+        {
             tick();
         }
         assert_ne!(
@@ -178,6 +184,11 @@ fn private_filter_lifecycle() {
             u32::MAX,
             "filter node registration deadline"
         );
+        assert!(
+            !filter.startup_error(),
+            "private duplex filter startup failed"
+        );
+        assert!(timing.elapsed().is_some(), "first callback deadline");
         assert_eq!(filter.quantum(), 128, "fixed quantum negotiation");
         let dump = Command::new("pw-dump")
             .arg("-r")
@@ -186,15 +197,16 @@ fn private_filter_lifecycle() {
             .output()
             .expect("pw-dump available for private graph verification");
         assert!(dump.status.success());
-        let dump = String::from_utf8_lossy(&dump.stdout);
-        assert!(
-            dump.contains("\"media.role\": \"Production\""),
-            "Production role absent from node dump"
-        );
-        assert!(
-            dump.contains("\"node.latency\": \"128/48000\""),
-            "requested latency absent from node dump"
-        );
+        let dump: Vec<serde_json::Value> = serde_json::from_slice(&dump.stdout).unwrap();
+        let node = dump
+            .iter()
+            .find(|node| node["id"].as_u64() == Some(u64::from(filter.node_id())))
+            .expect("Rusty node in the private graph");
+        let props = &node["info"]["props"];
+        assert_eq!(props["media.role"], "Production");
+        assert_eq!(props["node.latency"], "128/48000");
+        assert_eq!(props["node.lock-quantum"], true);
+        assert_eq!(props["node.force-quantum"], 128);
         for (from, to) in [
             ("Rusty-test-source:one", "Rusty:in_1"),
             ("Rusty-test-source:two", "Rusty:in_2"),
@@ -267,7 +279,7 @@ fn private_filter_lifecycle() {
     let before = count();
     let mut measurements = Vec::new();
     for _ in 0..50 {
-        measurements.push(open_once(remote).expect("filter callback before deadline"));
+        measurements.push(open_once(remote, 128, true).expect("filter callback before deadline"));
     }
     let after = count();
     measurements.sort_by_key(|x| x.1);
@@ -287,6 +299,62 @@ struct SignalData {
     source: bool,
     ports: [std::sync::atomic::AtomicPtr<std::ffi::c_void>; 2],
     good_blocks: std::sync::atomic::AtomicU64,
+}
+
+/// The caller must own the live, dequeued buffer until after the final sample access.
+unsafe fn signal_samples(
+    buffer: *mut sys::pw_buffer,
+    bytes: u32,
+    source: bool,
+) -> Option<*mut f32> {
+    // SAFETY: PipeWire keeps the descriptors live while the buffer is dequeued.
+    let plane = unsafe {
+        let buffer = (*buffer).buffer.as_ref()?;
+        if buffer.n_datas != 1 {
+            return None;
+        }
+        buffer.datas.as_ref().copied()?
+    };
+    if bytes == 0 || plane.data.is_null() || plane.maxsize < bytes {
+        return None;
+    }
+    // SAFETY: the chunk belongs to the dequeued plane. Copy it for inspection.
+    let chunk = unsafe { plane.chunk.as_ref().copied()? };
+    let offset = if source {
+        0
+    } else {
+        let invalid = spa::sys::SPA_CHUNK_FLAG_CORRUPTED | spa::sys::SPA_CHUNK_FLAG_EMPTY;
+        if chunk.size < bytes
+            || chunk.stride != size_of::<f32>() as i32
+            || chunk.flags as u32 & invalid != 0
+        {
+            return None;
+        }
+        chunk.offset % plane.maxsize
+    };
+    if bytes > plane.maxsize - offset {
+        return None;
+    }
+    let samples = plane
+        .data
+        .cast::<u8>()
+        .wrapping_add(offset as usize)
+        .cast::<f32>();
+    if !samples.is_aligned() {
+        return None;
+    }
+    if source {
+        // SAFETY: the source owns this writable chunk until queueing the buffer.
+        unsafe {
+            plane.chunk.write(spa::sys::spa_chunk {
+                offset: 0,
+                size: bytes,
+                stride: size_of::<f32>() as i32,
+                flags: 0,
+            });
+        }
+    }
+    Some(samples)
 }
 
 unsafe extern "C" fn signal_process(
@@ -317,58 +385,21 @@ unsafe extern "C" fn signal_process(
             matched = false;
             continue;
         }
-        let samples = unsafe {
-            let Some(buffer_ref) = (*buffer).buffer.as_ref() else {
-                pipewire::sys::pw_filter_queue_buffer(port, buffer);
-                matched = false;
-                continue;
-            };
-            if buffer_ref.n_datas != 1 {
-                pipewire::sys::pw_filter_queue_buffer(port, buffer);
-                matched = false;
-                continue;
-            }
-            let Some(plane) = buffer_ref.datas.as_ref().copied() else {
-                pipewire::sys::pw_filter_queue_buffer(port, buffer);
-                matched = false;
-                continue;
-            };
-            let Some(chunk) = plane.chunk.as_mut() else {
-                pipewire::sys::pw_filter_queue_buffer(port, buffer);
-                matched = false;
-                continue;
-            };
-            let bytes = (frames * 4) as u32;
-            if plane.data.is_null()
-                || !plane.data.is_aligned()
-                || (!data.source && chunk.stride != 4)
-                || (!data.source && chunk.size < bytes)
-                || bytes > plane.maxsize
-            {
-                pipewire::sys::pw_filter_queue_buffer(port, buffer);
-                matched = false;
-                continue;
-            }
-            if data.source {
-                *chunk = pipewire::spa::sys::spa_chunk {
-                    offset: 0,
-                    size: bytes,
-                    stride: 4,
-                    flags: 0,
-                };
-            }
-            plane.data.cast::<f32>()
-        };
-        for i in 0..frames as usize {
-            // SAFETY: the plane is aligned and its validated mapped chunk covers
-            // the full requested span; the buffer is still dequeued.
-            unsafe {
-                if data.source {
-                    samples.add(i).write(level);
-                } else {
-                    matched &= samples.add(i).read().abs() > 0.00001;
+        let bytes = (frames as usize * size_of::<f32>()) as u32;
+        // SAFETY: the buffer stays dequeued until after the sample accesses below.
+        if let Some(samples) = unsafe { signal_samples(buffer, bytes, data.source) } {
+            for i in 0..frames as usize {
+                // SAFETY: the returned plane covers the full aligned span.
+                unsafe {
+                    if data.source {
+                        samples.add(i).write(level);
+                    } else {
+                        matched &= samples.add(i).read().abs() > 0.00001;
+                    }
                 }
             }
+        } else {
+            matched = false;
         }
         // SAFETY: returns the buffer after its final sample access.
         unsafe { pipewire::sys::pw_filter_queue_buffer(port, buffer) };
