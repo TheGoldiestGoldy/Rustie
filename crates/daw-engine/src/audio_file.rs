@@ -140,6 +140,198 @@ pub fn decode_to_source(
     })
 }
 
+/// Decode on a control thread, delivering bounded chunks at the project rate.
+///
+/// The consumer may perform blocking I/O; neither this function nor its
+/// callback is suitable for the audio thread. Chunks already delivered are not
+/// rolled back if decoding or the callback subsequently fails.
+pub fn decode_to_chunks(
+    path: &Path,
+    project_sample_rate: u32,
+    mut consume: impl FnMut(&[StereoFrame]) -> Result<(), AudioLoadError>,
+) -> Result<u64, AudioLoadError> {
+    use rubato::Resampler;
+
+    if project_sample_rate == 0 {
+        return Err(AudioLoadError::InvalidSampleRate);
+    }
+    let file = File::open(path)?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(extension) = path.extension().and_then(|ext| ext.to_str()) {
+        hint.with_extension(extension);
+    }
+    let mut format = get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|error| AudioLoadError::Decode(error.to_string()))?
+        .format;
+    let track = format.default_track().ok_or(AudioLoadError::Empty)?;
+    let track_id = track.id;
+    let input_rate = track
+        .codec_params
+        .sample_rate
+        .ok_or(AudioLoadError::InvalidSampleRate)?;
+    if input_rate == 0 {
+        return Err(AudioLoadError::InvalidSampleRate);
+    }
+    let mut decoder = get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|error| AudioLoadError::Decode(error.to_string()))?;
+    let mut resampler = if input_rate == project_sample_rate {
+        None
+    } else {
+        Some(
+            rubato::FftFixedInOut::<f32>::new(
+                input_rate as usize,
+                project_sample_rate as usize,
+                4096,
+                2,
+            )
+            .map_err(|_| AudioLoadError::InvalidSampleRate)?,
+        )
+    };
+    let chunk_in = resampler.as_ref().map_or(0, |r| r.input_frames_next());
+    let chunk_out = resampler.as_ref().map_or(0, |r| r.output_frames_next());
+    let mut wave_in = vec![vec![0.0_f32; chunk_in]; 2];
+    let mut wave_out = vec![vec![0.0_f32; chunk_out]; 2];
+    let mut pending = 0usize;
+    let mut input_frames = 0usize;
+    let mut emitted = 0usize;
+    let mut discard = resampler.as_ref().map_or(0, |r| r.output_delay());
+    let mut output = Vec::with_capacity(chunk_out.max(4096));
+
+    // Full resampler chunks always have enough preceding input to emit every
+    // output sample after the filter delay. The final zero-padded chunks are
+    // capped at the exact ceil(input * output_rate / input_rate) length.
+    let process = |resampler: &mut rubato::FftFixedInOut<f32>,
+                   wave_in: &mut Vec<Vec<f32>>,
+                   wave_out: &mut Vec<Vec<f32>>,
+                   limit: usize,
+                   discard: &mut usize,
+                   emitted: &mut usize,
+                   output: &mut Vec<StereoFrame>,
+                   consume: &mut dyn FnMut(&[StereoFrame]) -> Result<(), AudioLoadError>|
+     -> Result<(), AudioLoadError> {
+        resampler
+            .process_into_buffer(wave_in, wave_out, None)
+            .map_err(|error| AudioLoadError::Decode(format!("resample: {error}")))?;
+        output.clear();
+        for (&left, &right) in wave_out[0].iter().zip(&wave_out[1]) {
+            if *discard > 0 {
+                *discard -= 1;
+            } else if *emitted < limit {
+                output.push(StereoFrame { left, right });
+                *emitted += 1;
+            }
+        }
+        if !output.is_empty() {
+            consume(output)?;
+        }
+        Ok(())
+    };
+
+    loop {
+        let packet = match format.next_packet() {
+            Ok(packet) => packet,
+            Err(SymphoniaError::IoError(err))
+                if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(error) => return Err(AudioLoadError::Decode(error.to_string())),
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        let decoded = match decoder.decode(&packet) {
+            Ok(decoded) => decoded,
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(SymphoniaError::ResetRequired) => {
+                return Err(AudioLoadError::Decode(
+                    "stream changed codec parameters".into(),
+                ));
+            }
+            Err(error) => return Err(AudioLoadError::Decode(error.to_string())),
+        };
+        let channels = decoded.spec().channels.count();
+        if channels == 0 {
+            return Err(AudioLoadError::Decode("audio has zero channels".into()));
+        }
+        let mut samples = SampleBuffer::<f32>::new(decoded.capacity() as u64, *decoded.spec());
+        samples.copy_interleaved_ref(decoded);
+        let count = samples.samples().len() / channels;
+        input_frames = input_frames
+            .checked_add(count)
+            .ok_or(AudioLoadError::TooLong)?;
+        if input_frames > MAX_FRAMES {
+            return Err(AudioLoadError::TooLong);
+        }
+        if let Some(resampler) = resampler.as_mut() {
+            for channel in samples.samples().chunks_exact(channels) {
+                wave_in[0][pending] = channel[0];
+                wave_in[1][pending] = channel.get(1).copied().unwrap_or(channel[0]);
+                pending += 1;
+                if pending == chunk_in {
+                    process(
+                        resampler,
+                        &mut wave_in,
+                        &mut wave_out,
+                        usize::MAX,
+                        &mut discard,
+                        &mut emitted,
+                        &mut output,
+                        &mut consume,
+                    )?;
+                    pending = 0;
+                }
+            }
+        } else {
+            let mut frames = Vec::with_capacity(count);
+            for channel in samples.samples().chunks_exact(channels) {
+                frames.push(StereoFrame {
+                    left: channel[0],
+                    right: channel.get(1).copied().unwrap_or(channel[0]),
+                });
+            }
+            // Same-rate packets are bounded by the decoder packet size.
+            consume(&frames)?;
+        }
+    }
+    if input_frames == 0 {
+        return Err(AudioLoadError::Empty);
+    }
+    let output_frames =
+        (input_frames as u128 * u128::from(project_sample_rate)).div_ceil(u128::from(input_rate));
+    let output_frames = usize::try_from(output_frames).map_err(|_| AudioLoadError::TooLong)?;
+    if output_frames > MAX_FRAMES {
+        return Err(AudioLoadError::TooLong);
+    }
+    if let Some(resampler) = resampler.as_mut() {
+        while emitted < output_frames {
+            for channel in &mut wave_in {
+                channel[pending..].fill(0.0);
+            }
+            process(
+                resampler,
+                &mut wave_in,
+                &mut wave_out,
+                output_frames,
+                &mut discard,
+                &mut emitted,
+                &mut output,
+                &mut consume,
+            )?;
+            pending = 0;
+        }
+    }
+    Ok(output_frames as u64)
+}
+
 /// Band-limited (FFT, rubato) sample-rate conversion for imported files.
 /// Runs on the loader thread. Output length is `ceil(len * out / in)` and
 /// the filter delay is removed, so clip timing is unchanged.
@@ -229,6 +421,67 @@ fn resample_linear(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_chunked_decode_matches_resident_pcm() {
+        use std::io::Write;
+
+        let path =
+            std::env::temp_dir().join(format!("rusty-chunk-parity-{}.wav", std::process::id()));
+        for &(input_rate, output_rate, channels) in &[
+            (48_000_u32, 48_000_u32, 1_u16),
+            (48_000, 48_000, 2),
+            (44_100, 48_000, 2),
+            (48_000, 44_100, 2),
+        ] {
+            for frames in [1_u32, 4096, 4097, 12_345] {
+                let data_bytes = frames * u32::from(channels) * 2;
+                let mut file = File::create(&path).unwrap();
+                file.write_all(b"RIFF").unwrap();
+                file.write_all(&(36 + data_bytes).to_le_bytes()).unwrap();
+                file.write_all(b"WAVEfmt ").unwrap();
+                file.write_all(&16_u32.to_le_bytes()).unwrap();
+                file.write_all(&1_u16.to_le_bytes()).unwrap();
+                file.write_all(&channels.to_le_bytes()).unwrap();
+                file.write_all(&input_rate.to_le_bytes()).unwrap();
+                file.write_all(&(input_rate * u32::from(channels) * 2).to_le_bytes())
+                    .unwrap();
+                file.write_all(&(channels * 2).to_le_bytes()).unwrap();
+                file.write_all(&16_u16.to_le_bytes()).unwrap();
+                file.write_all(b"data").unwrap();
+                file.write_all(&data_bytes.to_le_bytes()).unwrap();
+                for n in 0..frames {
+                    for ch in 0..channels {
+                        let sample = ((n * 71 + u32::from(ch) * 13_577) as i16).to_le_bytes();
+                        file.write_all(&sample).unwrap();
+                    }
+                }
+                drop(file);
+                let Source::Samples {
+                    frames: expected, ..
+                } = decode_to_source(&path, output_rate, 0).unwrap()
+                else {
+                    unreachable!()
+                };
+                let mut actual = Vec::new();
+                let count = decode_to_chunks(&path, output_rate, |chunk| {
+                    actual.extend_from_slice(chunk);
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(count as usize, expected.len());
+                assert_eq!(actual.len(), expected.len());
+                for (a, b) in actual.iter().zip(expected.iter()) {
+                    assert_eq!(
+                        (a.left.to_bits(), a.right.to_bits()),
+                        (b.left.to_bits(), b.right.to_bits()),
+                        "{input_rate} -> {output_rate}, channels={channels}, frames={frames}"
+                    );
+                }
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
 
     /// THD+N of a 1 kHz sine after conversion, in dB: residual after
     /// removing the best-fit 1 kHz sine, relative to that sine. Edges skipped.
