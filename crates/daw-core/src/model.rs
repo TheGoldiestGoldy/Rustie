@@ -18,6 +18,13 @@ pub struct Project {
     pub name: String,
     pub tempo_map: TempoMap,
     pub time_signature: TimeSignature,
+    /// Bar-indexed changes following the initial signature. The first bar is zero.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_meter_changes"
+    )]
+    pub meter_changes: Vec<(u32, TimeSignature)>,
     pub global_scale: Option<ScaleDefinition>,
     #[serde(default)]
     pub metronome_enabled: bool,
@@ -41,6 +48,22 @@ pub struct Project {
     #[serde(default)]
     pub master: MasterChannel,
     pub tracks: Vec<Track>,
+}
+
+fn deserialize_meter_changes<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<(u32, TimeSignature)>, D::Error> {
+    use serde::de::Error;
+
+    let mut changes = Vec::<(u32, TimeSignature)>::deserialize(deserializer)?;
+    for (_, signature) in &changes {
+        TimeSignature::new(signature.numerator, signature.denominator).map_err(D::Error::custom)?;
+    }
+    changes.sort_by_key(|entry| entry.0);
+    if changes.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(D::Error::custom("two time signatures at the same bar"));
+    }
+    Ok(changes)
 }
 
 /// At most this many return channels ("A Return" … "H Return").
@@ -103,6 +126,7 @@ impl Project {
             name: name.into(),
             tempo_map: TempoMap::new(initial_tempo),
             time_signature: TimeSignature::default(),
+            meter_changes: Vec::new(),
             global_scale: None,
             metronome_enabled: false,
             metronome_volume: default_metronome_volume(),

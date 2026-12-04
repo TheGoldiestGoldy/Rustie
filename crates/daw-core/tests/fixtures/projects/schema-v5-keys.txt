@@ -32,6 +32,9 @@
 .master.effects[].uid
 .master.effects[].wet
 .master.volume
+.meter_changes
+.meter_changes[][].denominator
+.meter_changes[][].numerator
 .metronome_enabled
 .metronome_volume
 .name
@@ -45,6 +48,7 @@
 .tempo_map.changes.0.micro_bpm
 .tempo_map.changes.15360
 .tempo_map.changes.15360.micro_bpm
+.tempo_map.ramp_starts
 .time_signature
 .time_signature.denominator
 .time_signature.numerator

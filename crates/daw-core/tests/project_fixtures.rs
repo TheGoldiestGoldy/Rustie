@@ -12,8 +12,8 @@ use daw_core::{
     ArrangementLoop, AudioClip, AutomationLane, AutomationTarget, BuiltinEffect, BuiltinEffectKind,
     BuiltinInstrument, CURRENT_SCHEMA_VERSION, ClapLiveInsert, Clip, ClipKind, ControllerLane,
     ControllerPoint, ControllerTarget, MidiClip, MidiNote, MusicalTime, PitchClass, Project,
-    RecordInputChannels, ScaleDefinition, ScaleMode, SidechainConfig, Tempo, Track, TrackKind,
-    TrackSend, load_project_bytes, project_to_json,
+    ProjectSnapshot, RecordInputChannels, ScaleDefinition, ScaleMode, SidechainConfig, Tempo,
+    TimeSignature, Track, TrackKind, TrackSend, load_project_bytes, project_to_json,
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -33,6 +33,10 @@ fn full_project() -> Project {
         .tempo_map
         .insert(ticks(960 * 16), Tempo::from_bpm(120.0).unwrap())
         .unwrap();
+    assert!(project.tempo_map.set_ramp(MusicalTime::ZERO, true));
+    project
+        .meter_changes
+        .push((4, TimeSignature::new(7, 8).unwrap()));
     project.global_scale = Some(ScaleDefinition::new(
         PitchClass::new(9).unwrap(),
         ScaleMode::NaturalMinor,
@@ -284,6 +288,35 @@ fn v4_migration_is_deterministic_and_preserves_legacy_lanes_and_payloads() {
     }
     assert_eq!(without_ids, before);
     assert!(loaded.project.master.automation.is_empty());
+}
+
+#[test]
+fn saves_tempo_ramps_and_meter_changes_from_a_v4_project() {
+    let source = std::fs::read(fixtures().join("v4-current.slate.json")).unwrap();
+    let mut document: serde_json::Value = serde_json::from_slice(&source).unwrap();
+    // These are the saved fields written by brief 11's schema 4 build.
+    let ramp_starts = serde_json::json!([0]);
+    let meter_changes = serde_json::json!([[4, { "numerator": 7, "denominator": 8 }]]);
+    document["tempo_map"]["ramp_starts"] = ramp_starts.clone();
+    document["meter_changes"] = meter_changes.clone();
+
+    let loaded = load_project_bytes(&serde_json::to_vec(&document).unwrap()).unwrap();
+    assert_eq!(loaded.file_version, 4);
+    assert!(loaded.read_only.is_none());
+    let snapshot = ProjectSnapshot::new(&loaded.project);
+    for bytes in [
+        project_to_json(&loaded.project, true).unwrap(),
+        snapshot.to_json(true).unwrap(),
+        snapshot.to_json(false).unwrap(),
+    ] {
+        let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(saved["tempo_map"]["ramp_starts"], ramp_starts);
+        assert_eq!(saved["meter_changes"], meter_changes);
+        let reopened = load_project_bytes(&bytes).unwrap();
+        assert_eq!(reopened.file_version, CURRENT_SCHEMA_VERSION);
+        assert!(reopened.read_only.is_none());
+        assert_eq!(reopened.project, loaded.project);
+    }
 }
 
 #[test]

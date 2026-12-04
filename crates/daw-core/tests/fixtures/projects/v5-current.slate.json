@@ -67,6 +67,15 @@
     ],
     "volume": 0.8999999761581421
   },
+  "meter_changes": [
+    [
+      4,
+      {
+        "denominator": 8,
+        "numerator": 7
+      }
+    ]
+  ],
   "metronome_enabled": true,
   "metronome_volume": 0.6000000238418579,
   "name": "Fixture Song",
@@ -92,7 +101,10 @@
       "15360": {
         "micro_bpm": 120000000
       }
-    }
+    },
+    "ramp_starts": [
+      0
+    ]
   },
   "time_signature": {
     "denominator": 4,
