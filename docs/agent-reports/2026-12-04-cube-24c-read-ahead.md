@@ -147,3 +147,20 @@ under `target/cube-24c-validation/review-repair/` on the workstation. Review
 and integration are separate coordinator gates. Arrangement, Session, offline
 export, recording, Settings, waveform drawing, the paced 32-track test and
 hardware/listening acceptance remain open.
+
+
+### Second exact-review repair
+
+Review of `67c513d` blocked integration on an integer-to-fractional ring
+boundary, starvation of other ready voices during repeated seeks, duplicate
+underruns during one continuous gap, and an off-by-one seam coverage check.
+The repair retains the prior interpolation overlap when a segment is retired.
+A ready voice waiting a round can outrank a continuously seeking peer, and
+invalidated I/O backs off. A seek during a gap preserves its episode and fade.
+Seam construction verifies the final in-range bracket sample directly.
+
+The integer/fractional, continuous-gap and seam regressions reproduced on
+`67c513d`. The repaired corruption test now ends its previous gap through
+intentional EOF before asserting the next episode. The scheduler test checks
+the coverage priority before a peer becomes overdue and the ordering after.
+Source-bound records are under `target/cube-24c-validation/review-followup/`.

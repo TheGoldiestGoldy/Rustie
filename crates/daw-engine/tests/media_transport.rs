@@ -844,8 +844,12 @@ fn reader_thread_survives_cache_corruption_with_underruns() {
         assert!(Instant::now() < deadline, "draining did not finish");
         voice.fill(&mut out);
     }
-    // A seek bumps the generation and retries; corruption still fails, so
-    // the voice starves instead of returning wrong data.
+    // Intentional EOF ends any gap left by draining. A new in-range
+    // seek retries with another generation, but the corrupt cache still
+    // cannot supply frames.
+    voice.seek(voice.source_frames(), Direction::Forward);
+    let at_end = voice.fill(&mut out[..1]);
+    assert!(at_end.eof && !at_end.episode);
     voice.seek(20_000, Direction::Forward);
     let before = voice.underrun_episodes();
     let mut starved = vec![StereoFrame::ZERO; 256];
@@ -854,7 +858,7 @@ fn reader_thread_survives_cache_corruption_with_underruns() {
         report.silent == 256,
         "no data may arrive from a corrupt cache"
     );
-    assert!(voice.underrun_episodes() > before);
+    assert_eq!(voice.underrun_episodes(), before + 1);
     transport.shutdown();
 }
 
@@ -1118,4 +1122,80 @@ fn varispeed_short_gap_and_sign_changing_seek_are_continuous_across_blocks() {
     let step = largest_step(&captured);
     assert!(step <= 0.01, "varispeed recovery step {step}");
     eprintln!("varispeed cross-block gap and reverse seek: recovery step {step:.8} FS");
+}
+
+#[test]
+fn integer_read_keeps_the_next_fractional_bracket_across_ring_segments() {
+    let fixture = Fixture::new();
+    let asset = streamed_asset(&fixture.cache(), &source_of(24_000, signal));
+    let pcm = asset_pcm(&asset);
+    let transport = MediaTransport::new(RATE);
+    for direction in [Direction::Forward, Direction::Reverse] {
+        let (_control, mut voice, mut producer) =
+            transport.create_idle_voice(&asset, 8_192, direction);
+        let fractional = if direction == Direction::Forward {
+            assert!(producer.push_segment(0, 0, &pcm[..8_192]));
+            assert!(producer.push_segment(0, 8_192, &pcm[8_192..16_384]));
+            8_192.5
+        } else {
+            let first: Vec<_> = (8_193..=16_384).rev().map(|index| pcm[index]).collect();
+            let second: Vec<_> = (1..=8_192).rev().map(|index| pcm[index]).collect();
+            assert!(producer.push_segment(0, 16_384, &first));
+            assert!(producer.push_segment(0, 8_192, &second));
+            8_191.5
+        };
+        voice.advance_to(8_192.0);
+        assert_eq!(voice.frame_at(8_192.0), FrameStatus::Valid(pcm[8_192]));
+        assert_eq!(
+            voice.frame_at(fractional),
+            FrameStatus::Valid(reference_read(&pcm, fractional)),
+            "{direction:?} lost an available neighboring frame"
+        );
+        assert_eq!(voice.underrun_episodes(), 0);
+    }
+}
+
+#[test]
+fn an_in_range_seek_during_a_continuous_gap_does_not_count_twice() {
+    let fixture = Fixture::new();
+    let asset = streamed_asset(&fixture.cache(), &source_of(2_000, constant));
+    let pcm = asset_pcm(&asset);
+    let transport = MediaTransport::new(RATE);
+    let (_control, mut voice, mut producer) =
+        transport.create_idle_voice(&asset, 100, Direction::Forward);
+    let mut block = [StereoFrame::ZERO; 16];
+    assert!(voice.fill(&mut block).episode);
+    voice.seek(500, Direction::Reverse);
+    assert!(!voice.fill(&mut block).episode);
+    voice.seek(250, Direction::Forward);
+    assert!(!voice.fill(&mut block).episode);
+    assert_eq!(voice.underrun_episodes(), 1);
+    let boundary = voice.published_boundary();
+    assert!(producer.push_segment(
+        voice.generation(),
+        boundary,
+        &pcm[boundary as usize..boundary as usize + 18],
+    ));
+    assert_eq!(voice.fill(&mut block).valid, 16);
+    assert!(voice.fill(&mut block).episode);
+    assert_eq!(voice.underrun_episodes(), 2);
+}
+
+#[test]
+fn seam_preparation_requires_the_in_range_post_wrap_bracket() {
+    let fixture = Fixture::new();
+    let asset = streamed_asset(&fixture.cache(), &source_of(24_000, signal));
+    let pcm = asset_pcm(&asset);
+    assert!(SeamReader::new(&asset, 20_000, 15_997).is_err());
+    let seam = SeamReader::new(&asset, 20_000, 15_996).unwrap();
+    assert_eq!(
+        seam.sample(20_000.5),
+        (reference_read(&pcm, 20_000.5), SeamStatus::Valid)
+    );
+    let eof = SeamReader::new(&asset, 23_999, 1).unwrap();
+    assert_eq!(
+        eof.sample(23_999.5),
+        (reference_read(&pcm, 23_999.5), SeamStatus::Valid)
+    );
+    assert!(SeamReader::new(&asset, 24_000, 1).is_err());
 }
