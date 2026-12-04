@@ -350,6 +350,55 @@ fn open_reader_rejects_same_length_corruption_in_cached_and_unread_blocks() {
 }
 
 #[test]
+fn same_loader_recovers_damaged_publication_while_old_asset_is_live() {
+    let fixture = Fixture::new();
+    let source = fixture.0.join("reload.wav");
+    wave(&source, 8_000, 2, 20_001);
+    let expected = legacy(&source, 8_000);
+    let mut loader = MediaLoader::new(fixture.cache(), true).with_resident_threshold(0);
+    let mut asset = loader.load(&source, 8_000).unwrap();
+    for extension in ["f32", "blocks", "peaks", "meta"] {
+        let path = cache_file(&fixture.cache(), extension);
+        let mut old_reader = stream(&asset).blocking_reader().unwrap();
+        match extension {
+            "f32" => {
+                let mut file = OpenOptions::new().write(true).open(path).unwrap();
+                file.seek(SeekFrom::Start(18_000 * 8)).unwrap();
+                file.write_all(&[0xAA]).unwrap();
+            }
+            "blocks" => OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_len(0)
+                .unwrap(),
+            "peaks" => {
+                let replacement = fixture.0.join("bad-peaks");
+                fs::write(&replacement, b"broken").unwrap();
+                fs::rename(replacement, path).unwrap();
+            }
+            _ => fs::remove_file(path).unwrap(),
+        }
+
+        let decodes = loader.decoder_calls();
+        let refreshed = loader.load(&source, 8_000).unwrap();
+        assert_eq!(loader.decoder_calls(), decodes + 1, "{extension}");
+        assert!(!Arc::ptr_eq(&asset, &refreshed));
+        let mut output = vec![StereoFrame::ZERO; expected.len()];
+        let mut reader = stream(&refreshed).blocking_reader().unwrap();
+        assert_eq!(reader.read_at(0, &mut output).unwrap(), expected.len());
+        assert_pcm_eq(&output, &expected);
+        if matches!(extension, "f32" | "blocks") {
+            assert!(old_reader.read_at(18_000, &mut output[..1]).is_err());
+        }
+        let reused = loader.load(&source, 8_000).unwrap();
+        assert!(Arc::ptr_eq(&refreshed, &reused));
+        assert_eq!(loader.decoder_calls(), decodes + 1);
+        asset = refreshed;
+    }
+}
+
+#[test]
 fn replacing_complete_files_keeps_existing_reader_on_its_valid_inode() {
     let fixture = Fixture::new();
     let source = fixture.0.join("replace.wav");

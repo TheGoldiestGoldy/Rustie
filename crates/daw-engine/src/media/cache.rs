@@ -15,7 +15,7 @@ use daw_core::preview::Sha256;
 use crate::audio_file::{AudioLoadError, decode_open_file_to_chunks, decode_to_source};
 use crate::graph::{Source, StereoFrame};
 
-use super::pcm::{BlockingReader, CheckedPcm, FRAME_BYTES, decode_frame};
+use super::pcm::{BlockingReader, CheckedPcm, FRAME_BYTES, FileVersion, decode_frame};
 use super::{AssetId, PeakFile, ResidentAsset, peaks};
 
 const HEAD_SECONDS: u64 = 2;
@@ -60,6 +60,7 @@ pub struct StreamedAsset {
     pub id: AssetId,
     frames: u64,
     pcm: Arc<CheckedPcm>,
+    publication: CacheVersions,
     prepared: Arc<PreparedWindows>,
     peaks: PeakFile,
 }
@@ -90,7 +91,13 @@ impl std::ops::Deref for SampleWindow {
 }
 
 impl StreamedAsset {
-    fn new(id: AssetId, frames: u64, pcm: CheckedPcm, peaks: PeakFile) -> io::Result<Self> {
+    fn new(
+        id: AssetId,
+        frames: u64,
+        pcm: CheckedPcm,
+        peaks: PeakFile,
+        publication: CacheVersions,
+    ) -> io::Result<Self> {
         static PREPARED: OnceLock<Mutex<HashMap<AssetId, Weak<PreparedWindows>>>> = OnceLock::new();
         let pcm = Arc::new(pcm);
         let mut prepared = PREPARED
@@ -113,6 +120,7 @@ impl StreamedAsset {
             id,
             frames,
             pcm,
+            publication,
             prepared: windows,
             peaks,
         })
@@ -277,7 +285,16 @@ impl MediaLoader {
         let sample_rate = NonZeroU32::new(sample_rate).ok_or(AudioLoadError::InvalidSampleRate)?;
         let mut source = SourceFile::open(path, sample_rate)?;
         if let Some(asset) = self.assets.get(&source.id).and_then(Weak::upgrade) {
-            return Ok(asset);
+            let reusable = match asset.as_ref() {
+                AudioAsset::Resident(_) => true,
+                AudioAsset::Streamed(stream) => CachePaths::new(&self.cache_dir, source.id)
+                    .versions()
+                    .is_ok_and(|current| current == stream.publication),
+            };
+            if reusable {
+                return Ok(asset);
+            }
+            self.assets.remove(&source.id);
         }
         let asset = if self.streaming {
             self.load_enabled(&mut source, path)?
@@ -453,6 +470,14 @@ fn digest(file: &mut File) -> io::Result<[u8; 32]> {
     Ok(hash.finish())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct CacheVersions {
+    manifest: FileVersion,
+    pcm: FileVersion,
+    checksums: FileVersion,
+    peaks: FileVersion,
+}
+
 struct CachePaths {
     root: PathBuf,
     pcm: PathBuf,
@@ -480,6 +505,17 @@ impl CachePaths {
         }
     }
 
+    // A live handle can outlast replacement of any of the published files.
+    // Compare the directory entries as well as detecting in-place writes.
+    fn versions(&self) -> io::Result<CacheVersions> {
+        Ok(CacheVersions {
+            manifest: fs::metadata(&self.manifest)?.into(),
+            pcm: fs::metadata(&self.pcm)?.into(),
+            checksums: fs::metadata(&self.checksums)?.into(),
+            peaks: fs::metadata(&self.peaks)?.into(),
+        })
+    }
+
     fn lock(&self) -> io::Result<File> {
         let file = OpenOptions::new()
             .write(true)
@@ -491,6 +527,7 @@ impl CachePaths {
     }
 
     fn open(&self, id: AssetId, threshold: u64) -> io::Result<Option<StreamedAsset>> {
+        let publication = self.versions()?;
         let mut manifest = File::open(&self.manifest)?;
         let mut bytes = [0; MANIFEST_BYTES];
         if manifest.metadata()?.len() != MANIFEST_BYTES as u64 {
@@ -526,7 +563,10 @@ impl CachePaths {
             return Err(invalid_cache("media peak payload is incomplete or corrupt"));
         }
         let peaks = PeakFile::open(peaks, frames)?;
-        StreamedAsset::new(id, frames, pcm, peaks).map(Some)
+        if self.versions()? != publication {
+            return Err(invalid_cache("media cache changed during validation"));
+        }
+        StreamedAsset::new(id, frames, pcm, peaks, publication).map(Some)
     }
 }
 
@@ -619,6 +659,7 @@ impl CacheWriter {
             frames,
             CheckedPcm::new(pcm_file, checksum_file, frames)?,
             peak_file,
+            files.versions()?,
         )
     }
 }
