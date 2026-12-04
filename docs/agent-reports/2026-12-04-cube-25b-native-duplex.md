@@ -94,3 +94,49 @@ The first worker's `git add -- crates/daw-engine/Cargo.toml` failed with exit 12
 ## 7. Next-agent handoff
 
 Read the current 25B task, policy, this continuation and `target/25b-check-results.json`; verify `sha256sum -c target/25b-tested-source.sha256`. Preserve the existing worktree and ownership. The brief and parent handoff live outside the authorized paths; the coordinator must copy this checkpoint there. First implement and test the filter itself, then the private fixture and complete all checks; do not describe the provisional adapter as the native backend. Do not edit unowned docs or change shared Git/provider settings from this sandbox.
+
+# Continuation: native filter and private fixture, 2026-12-04
+
+> **Status: blocked, not a clean delivery.** The filter and a private routed fixture now run, but the shared Git metadata is read-only and the remaining safety and behavior gaps below prevent treating this as a completed checkpoint. Starting and current HEAD: `350c320af6edc404e79990ba39df62a4e22d30ae`, branch `cube/25B`, original base `af92d2d06012d103081417c59afd7e5a597d1023`. ChatGPT subscription usage and reset information: unknown. The external parent brief is outside this assignment's owned writable paths; the coordinator must copy this handoff there.
+
+## 1. What I implemented
+
+- `crates/daw-engine/src/driver_pipewire.rs` now has an experimental, feature-gated native `pw_filter` using a supplied `CoreRc`, four mono DSP ports, RT process flag, production role and requested latency. Explicitly fixed buffers additionally set per-node lock/force quantum. The callback validates the clock fraction, uses preallocated planar scratch to avoid input/output reference aliasing, silences available outputs on detected invalid buffers/rate, and uses the existing graph renderer, capture monitor and monotonic first-callback timing. It exposes filter state, last callback quantum and a sticky incompatible-rate flag to its control-thread caller. The application driver selector and default backends are unchanged.
+- `crates/daw-engine/tests/rt_no_alloc.rs` adds release allocation coverage of the native callback's shared raw-buffer processing operation with first and steady calls, input/output aliasing, missing input, oversized buffer, mismatched rate and overlapping outputs. This guard does **not** surround PipeWire's `pw_filter_get_dsp_buffer` calls, the FFI callback entry, or actual server execution.
+- `crates/daw-engine/tests/pipewire_duplex.rs` adds an opt-in isolated daemon fixture. It explicitly links two test source ports through the filter's input ports, and both output ports to a test sink. It checks distinct `+0.125`/`-0.375` input samples in the capture ring, nonzero Rusty-generated tone on both output paths, an unavailable remote, a deadline for each open, 50 open/close cycles, and process FD count.
+
+## 2. Current state / screenshots
+
+This is engine-only work; no UI changes or screenshot. The final-source extra `--nocapture` run printed three nonzero stereo output blocks, first-callback times from a 50-open private-daemon run with median 1.310229 ms and maximum 1.500393 ms, a 128-frame quantum throughout, and 4 to 4 process FDs. Those are private dummy-graph observations, not physical latency, speaker output, audio quality or listening acceptance. The fixture checks the graph rate by rejecting a mismatched callback clock; it does not independently query server properties.
+
+## 3. Verification
+
+The full exact commands, exit codes, durations and logs are in `target/25b-continuation-check-results.json` and `target/25b-continuation-check-{1..9}.log`; they apply to the uncommitted source identified by `target/25b-continuation-source.sha256`. The source was unchanged after the final matrix.
+
+- Requested fmt and feature-off strict workspace Clippy: exit 0. Requested Xvfb/Mesa feature-off workspace tests: exit 0, 717 passed, 0 failed, 17 ignored across 25 test-result summaries.
+- Requested feature-on engine strict Clippy: exit 0. Requested feature-on release `rt_no_alloc`: exit 0, 40 passed. Requested ignored private-server test: exit 0, 1 passed. A separate identical private test with `--nocapture` produced the measurements above.
+- Requested third-party notice check: exit 0. `Cargo.lock` SHA-256 remains `c3d8988e8c49ab2b7fb51a38b1ca5705e5f88bcd3b27d491f86e58f8fb36a7ed`, matching the supervisor's 28-added-version OSV preflight documented in the task brief. This is not a new advisory query or a completed independent licence review. The previous report describes metadata and installed build requirements.
+- Requested base-to-HEAD `git diff --check` and working-tree `git diff --check`: exit 0. The first checks committed revisions, not these dirty changes; the second does not include the untracked test. `git diff --no-index --check /dev/null crates/daw-engine/tests/pipewire_duplex.rs` printed no whitespace errors and returned 1 for differing files.
+- Before the corrected fixture, the routed test printed successful signals and then exited 101 due to SIGSEGV. `gdb --batch -ex run -ex 'thread apply all bt' --args target/debug/deps/pipewire_duplex-d3260cf7b321d9d5 --ignored --test-threads=1 --nocapture` located the crash in fixture `SignalFilter::drop`/`pw_filter_destroy`: the fixture had allowed its shared core to die first. Each fixture node now holds a `CoreRc` clone; the final routed and lifecycle tests passed afterward. This finding does not prove all native filter teardown cases safe.
+- Historical failures remain above: the original feature-on commands failed with exit 101 while the feature was absent; the adapter-only continuation's private fixture command failed with exit 101 because the test target was absent. The first attempt's `git add -- crates/daw-engine/Cargo.toml` failed with exit 128 because `/home/johnny/Projects/Rustie/.git/worktrees/cube-25B/index.lock` is on a read-only filesystem. The brief explicitly says not to retry that same Git write boundary, and it was not retried.
+
+## 4. Known issues and honest limitations
+
+- The public experimental entry point relies on the control-thread caller to supply an explicitly selected core, pump the loop and enforce deadlines; there is no integrated bounded connection/readiness API with a typed timeout/error outcome. The unavailable-remote fixture checks for an error, not its precise classification.
+- The real PipeWire callback, PipeWire buffer retrieval, callback/teardown concurrency and failed-open teardown have not received the required independent FFI and real-time review. The release guard covers its shared processing operation, not the complete C callback. No sanitizers or stress qualification establish lifetime safety. In particular, callback frame counts that cannot convert to `u32` return without acquiring or clearing output buffers; this exceptional case needs an explicit safe policy and regression evidence before acceptance.
+- Disconnected-port semantics and whether a non-null PipeWire input buffer represents current physical capture have not been established. The capture monitor must not be interpreted as verified physical recording. The fixture checks a small number of signal blocks and one routed teardown, not a long-running or real-device load. It does not assert every sample of both rendered output channels against an independent reference.
+- The connection into the application's normal audio/recording path, fallback, device selection, identity, multichannel routing, xrun reporting, hardware and listening remain follow-up work. No independent review, integration, push, merge, installation, physical test or listening acceptance occurred.
+
+## 5. Remaining work and next priorities
+
+1. Resolve and test the unrepresentable callback-size case, disconnected input semantics and explicitly bounded, distinguishable connection/callback readiness errors. Review PipeWire's teardown synchronization contract and exercise failed opens and routed teardown repeatedly.
+2. Strengthen production-callback allocation coverage and four-path sample validation, then repeat applicable checks on the final source. Obtain the required independent Rust/FFI/concurrency review bound to the exact clean candidate. Recheck feature-on licensing/advisories if the lockfile changes.
+3. Have the authorized supervisor preserve the tested owned changes through the existing coordinator and writable Git metadata. Do not retry the already-failed Git lock in this sandbox. Application wiring and owner hardware/listening acceptance remain later gates.
+
+## 6. Git and files
+
+Dirty owned files: `crates/daw-engine/src/driver_pipewire.rs`, `crates/daw-engine/tests/rt_no_alloc.rs`, untracked `crates/daw-engine/tests/pipewire_duplex.rs`, and this report. Source hashes and command logs are in the worktree's `target/`. No changes were committed, pushed, merged, installed or independently reviewed during this continuation. No external publication, screenshots or host routing changes.
+
+## 7. Next-agent handoff
+
+Start with `sha256sum -c target/25b-continuation-source.sha256`, the current report, exact task brief and live ownership. Preserve the existing worktree. Inspect the callback conversion early return and the PipeWire DSP buffer/disconnected-port and teardown contracts before exposing this entry point beyond the private fixture. Reproduce the final private graph with the logged command; keep the prior SIGSEGV and its fixture-only diagnosis visible. Do not update unowned `AGENTS.md` or other docs from this assignment; the coordinator owns the external resume handoff.
