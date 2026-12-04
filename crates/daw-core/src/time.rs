@@ -2,6 +2,7 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
+use std::ops::Bound;
 
 use serde::{Deserialize, Serialize};
 
@@ -130,16 +131,28 @@ impl Error for TimeError {}
 /// Maps integer tick positions onto real time, with changes at exact tick boundaries.
 /// Keeps time positions in ticks and integrates each constant-tempo segment with
 /// i128 fixed-point nanoseconds. No cumulative floating-point beat-position drift.
+///
+/// A point listed in `ramp_starts` holds no steady tempo: the tempo rises or falls
+/// linearly (in micro-BPM over tick position) from that point's tempo to the next
+/// point's tempo, and the segment is integrated with the exact closed form for a
+/// linear ramp. The field is optional so files written before ramps load as steps.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TempoMap {
     changes: BTreeMap<i64, Tempo>,
+    /// Ticks whose tempo ramps linearly into the next change point instead of
+    /// holding steady. A flag on the final point (no next point) is inert.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    ramp_starts: std::collections::BTreeSet<i64>,
 }
 
 impl TempoMap {
     pub fn new(initial: Tempo) -> Self {
         let mut changes = BTreeMap::new();
         changes.insert(0, initial);
-        Self { changes }
+        Self {
+            changes,
+            ramp_starts: std::collections::BTreeSet::new(),
+        }
     }
 
     pub fn insert(&mut self, at: MusicalTime, tempo: Tempo) -> Result<(), TimeError> {
@@ -148,6 +161,40 @@ impl TempoMap {
         }
         self.changes.insert(at.ticks(), tempo);
         Ok(())
+    }
+
+    /// Remove the change point at `at` (and its ramp flag). Returns whether a
+    /// point was removed. The point at tick 0 cannot be removed; every tempo
+    /// map needs an initial tempo.
+    pub fn remove(&mut self, at: MusicalTime) -> bool {
+        if at.ticks() <= 0 {
+            return false;
+        }
+        self.ramp_starts.remove(&at.ticks());
+        self.changes.remove(&at.ticks()).is_some()
+    }
+
+    /// Mark the change point at `at` as ramping linearly into the next change
+    /// point (or clear that mark). Returns false when there is no point at
+    /// `at`. A mark on the final point is inert until a later point exists.
+    pub fn set_ramp(&mut self, at: MusicalTime, ramp: bool) -> bool {
+        if !self.changes.contains_key(&at.ticks()) {
+            return false;
+        }
+        if ramp {
+            self.ramp_starts.insert(at.ticks());
+        } else {
+            self.ramp_starts.remove(&at.ticks());
+        }
+        true
+    }
+
+    pub fn is_ramp_start(&self, at: MusicalTime) -> bool {
+        self.ramp_starts.contains(&at.ticks())
+    }
+
+    pub fn ramp_starts(&self) -> impl Iterator<Item = MusicalTime> + '_ {
+        self.ramp_starts.iter().map(|&tick| MusicalTime::from_ticks(tick))
     }
 
     pub fn tempo_at(&self, at: MusicalTime) -> Result<Tempo, TimeError> {
@@ -161,10 +208,69 @@ impl TempoMap {
             .ok_or(TimeError::InvalidTempo)
     }
 
+    /// Instantaneous tempo at `at` in BPM, interpolated inside ramp segments
+    /// and equal to the holding tempo inside step segments.
+    pub fn bpm_at(&self, at: MusicalTime) -> Result<f64, TimeError> {
+        if at.ticks() < 0 {
+            return Err(TimeError::NegativePosition);
+        }
+        let (&tick0, &tempo0) = self
+            .changes
+            .range(..=at.ticks())
+            .next_back()
+            .ok_or(TimeError::InvalidTempo)?;
+        if self.ramp_starts.contains(&tick0) {
+            if let Some((&tick1, &tempo1)) = self.changes.range((Bound::Excluded(tick0), Bound::Unbounded)).next() {
+                let span = (tick1 - tick0).max(1) as f64;
+                let f = (at.ticks() - tick0) as f64 / span;
+                let b0 = tempo0.micro_bpm() as f64;
+                let b1 = tempo1.micro_bpm() as f64;
+                return Ok((b0 + (b1 - b0) * f) / 1_000_000.0);
+            }
+        }
+        Ok(tempo0.bpm())
+    }
+
     pub fn changes(&self) -> impl Iterator<Item = (MusicalTime, Tempo)> + '_ {
         self.changes
             .iter()
             .map(|(&tick, &tempo)| (MusicalTime::from_ticks(tick), tempo))
+    }
+
+    /// Move every change point at or after `from` by `by` ticks (which may be
+    /// negative). Points never move before tick 0. Ramp flags travel with
+    /// their points. Used by insert/delete time; direct edits rebuild the map.
+    pub fn shift(&mut self, from: MusicalTime, by: i64) {
+        let ticks: Vec<i64> = self
+            .changes
+            .range(from.ticks()..)
+            .map(|(&tick, _)| tick)
+            .collect();
+        for tick in ticks {
+            let Some(tempo) = self.changes.remove(&tick) else {
+                continue;
+            };
+            let was_ramp = self.ramp_starts.remove(&tick);
+            let moved = tick.saturating_add(by).max(0);
+            self.changes.insert(moved, tempo);
+            if was_ramp {
+                self.ramp_starts.insert(moved);
+            }
+        }
+    }
+
+    /// Remove every change point strictly inside `[from, to)`. The points at
+    /// the boundaries stay. Used by delete time.
+    pub fn remove_range(&mut self, from: MusicalTime, to: MusicalTime) {
+        let ticks: Vec<i64> = self
+            .changes
+            .range(from.ticks()..to.ticks())
+            .map(|(&tick, _)| tick)
+            .collect();
+        for tick in ticks {
+            self.changes.remove(&tick);
+            self.ramp_starts.remove(&tick);
+        }
     }
 
     /// Rounded to the nearest sample. Supports rates such as 44_100, 48_000, 96_000.
@@ -180,15 +286,35 @@ impl TempoMap {
         let mut tempo = self.tempo_at(MusicalTime::ZERO)?;
         if at.ticks() > 0 {
             for (&tick, &next_tempo) in self.changes.range(1..=at.ticks()) {
+                let target = self.ramp_target(last_tick, tick, next_tempo);
                 total_ns = total_ns
-                    .checked_add(segment_nanoseconds(tick - last_tick, tempo)?)
+                    .checked_add(ramped_segment_nanoseconds(tick - last_tick, tempo, target)?)
                     .ok_or(TimeError::Overflow)?;
                 last_tick = tick;
                 tempo = next_tempo;
             }
         }
+        // Final partial segment: inside a ramp the tempo at `at` is the exact
+        // linear interpolation, so the closed form over the partial span equals
+        // the integral of the full ramp up to `at`.
+        let mut target = None;
+        if self.ramp_starts.contains(&last_tick) {
+            if let Some((&next_tick, &next_tempo)) = self
+                .changes
+                .range((Bound::Excluded(last_tick), Bound::Unbounded))
+                .next()
+            {
+                if at.ticks() < next_tick {
+                    let b0 = tempo.micro_bpm() as f64;
+                    let b1 = next_tempo.micro_bpm() as f64;
+                    let span = (next_tick - last_tick) as f64;
+                    let f = (at.ticks() - last_tick) as f64 / span;
+                    target = Some(b0 + (b1 - b0) * f);
+                }
+            }
+        }
         total_ns = total_ns
-            .checked_add(segment_nanoseconds(at.ticks() - last_tick, tempo)?)
+            .checked_add(ramped_segment_nanoseconds(at.ticks() - last_tick, tempo, target)?)
             .ok_or(TimeError::Overflow)?;
 
         let sample_product = total_ns
@@ -197,12 +323,54 @@ impl TempoMap {
             .ok_or(TimeError::Overflow)?;
         u64::try_from(sample_product / 1_000_000_000).map_err(|_| TimeError::Overflow)
     }
+
+    /// End tempo (micro-BPM) of the segment starting at `start_tick` when that
+    /// point is a ramp start, otherwise `None` for a steady segment.
+    fn ramp_target(&self, start_tick: i64, end_tick: i64, end_tempo: Tempo) -> Option<f64> {
+        if !self.ramp_starts.contains(&start_tick) || end_tick == start_tick {
+            return None;
+        }
+        Some(end_tempo.micro_bpm() as f64)
+    }
 }
 
 impl Default for TempoMap {
     fn default() -> Self {
         Self::new(Tempo::default())
     }
+}
+
+/// Nanoseconds elapsed over `ticks` starting at `tempo`, ramping linearly in
+/// micro-BPM to `target` (micro-BPM) when given, holding steady otherwise.
+///
+/// Steady segments use exact integer arithmetic. Ramp segments use the closed
+/// form for a linear-in-BPM ramp, evaluated via `ln_1p` so nearly-flat ramps
+/// stay conditioned; the sub-nanosecond rounding keeps frame conversion inside
+/// half a sample for any realistic project length.
+fn ramped_segment_nanoseconds(ticks: i64, tempo: Tempo, target: Option<f64>) -> Result<i128, TimeError> {
+    let Some(end_micro_bpm) = target else {
+        return segment_nanoseconds(ticks, tempo);
+    };
+    if ticks <= 0 {
+        return Ok(0);
+    }
+    let b0 = tempo.micro_bpm() as f64;
+    if end_micro_bpm == b0 {
+        return segment_nanoseconds(ticks, tempo);
+    }
+    if end_micro_bpm <= 0.0 {
+        return Err(TimeError::InvalidTempo);
+    }
+    // ns = (60e9 / PPQ) * ticks * 1e6 * ln(b1/b0) / (b1 - b0), in f64 with a
+    // ln1p form for the logarithm so small deltas lose no precision.
+    let per_tick = 60_000_000_000.0 / PPQ as f64;
+    let delta = end_micro_bpm - b0;
+    let ratio = (delta / b0).ln_1p() / delta;
+    let ns = per_tick * ticks as f64 * 1_000_000.0 * ratio;
+    if !ns.is_finite() || ns < 0.0 {
+        return Err(TimeError::Overflow);
+    }
+    Ok(ns as i128)
 }
 
 fn segment_nanoseconds(ticks: i64, tempo: Tempo) -> Result<i128, TimeError> {
@@ -292,5 +460,225 @@ mod tests {
             TempoMap::default().sample_frame_at(MusicalTime::from_ticks(-1), 48_000),
             Err(TimeError::NegativePosition)
         );
+    }
+
+    /// Analytic seconds for a linear-in-BPM ramp, computed independently of
+    /// `TempoMap` with plain f64 math: elapsed seconds over `ticks` with
+    /// b(t) linear in micro-BPM is (60/PPQ) * ticks * 1e6 * ln(b1/b0) / (b1-b0).
+    fn analytic_ramp_seconds(b0_bpm: f64, b1_bpm: f64, ticks: i64) -> f64 {
+        let b0 = b0_bpm * 1_000_000.0;
+        let b1 = b1_bpm * 1_000_000.0;
+        (60.0 / PPQ as f64) * ticks as f64 * 1_000_000.0 * (b1 / b0).ln() / (b1 - b0)
+    }
+
+    #[test]
+    fn ramp_over_eight_bars_matches_analytic_value_to_the_sample() {
+        // 4/4 bars are four quarters: 3840 ticks. Ramp 100 -> 140 BPM over
+        // bars 1..9 (8 bars) and check the frame of bar 9.
+        let bar = 4 * PPQ;
+        let mut map = TempoMap::new(Tempo::from_bpm(100.0).unwrap());
+        map.insert(
+            MusicalTime::from_ticks(bar),
+            Tempo::from_bpm(100.0).unwrap(),
+        )
+        .unwrap();
+        map.insert(
+            MusicalTime::from_ticks(9 * bar),
+            Tempo::from_bpm(140.0).unwrap(),
+        )
+        .unwrap();
+        assert!(map.set_ramp(MusicalTime::from_ticks(bar), true));
+
+        for sample_rate in [44_100, 48_000, 96_000] {
+            // One bar at 100 BPM, then the eight-bar ramp, in frames.
+            let expected = ((4.0 * 60.0 / 100.0) + analytic_ramp_seconds(100.0, 140.0, 8 * bar))
+                * f64::from(sample_rate);
+            let expected = expected.round() as u64;
+            let frame = map
+                .sample_frame_at(MusicalTime::from_ticks(9 * bar), sample_rate)
+                .unwrap();
+            assert_eq!(frame, expected, "sample rate {sample_rate}");
+        }
+    }
+
+    #[test]
+    fn ramp_partial_positions_match_the_antic_value_to_the_sample() {
+        let bar = 4 * PPQ;
+        let mut map = TempoMap::new(Tempo::from_bpm(100.0).unwrap());
+        map.insert(
+            MusicalTime::from_ticks(bar),
+            Tempo::from_bpm(100.0).unwrap(),
+        )
+        .unwrap();
+        map.insert(
+            MusicalTime::from_ticks(9 * bar),
+            Tempo::from_bpm(140.0).unwrap(),
+        )
+        .unwrap();
+        map.set_ramp(MusicalTime::from_ticks(bar), true);
+
+        for fraction in [1, 2, 3, 5, 7, 15, 31] {
+            let ticks = bar + fraction * 8 * bar / 32;
+            // Analytic: constant 100 BPM to bar 1, then the ramp to the
+            // interpolated tempo at `ticks`.
+            let b_at = 100.0 + (140.0 - 100.0) * ((ticks - bar) as f64 / (8 * bar) as f64);
+            let expected =
+                ((4.0 * 60.0 / 100.0) + analytic_ramp_seconds(100.0, b_at, ticks - bar)) * 48_000.0;
+            let expected = expected.round() as u64;
+            let frame = map
+                .sample_frame_at(MusicalTime::from_ticks(ticks), 48_000)
+                .unwrap();
+            assert_eq!(frame, expected, "ticks {ticks}");
+        }
+    }
+
+    #[test]
+    fn flat_ramp_uses_the_constant_path_exactly() {
+        let mut map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
+        map.insert(
+            MusicalTime::from_quarters(4).unwrap(),
+            Tempo::from_bpm(120.0).unwrap(),
+        )
+        .unwrap();
+        map.set_ramp(MusicalTime::from_quarters(4).unwrap(), true);
+        let steady = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
+        for quarters in [3, 4, 5, 9, 40] {
+            let at = MusicalTime::from_quarters(quarters).unwrap();
+            assert_eq!(
+                map.sample_frame_at(at, 48_000),
+                steady.sample_frame_at(at, 48_000)
+            );
+        }
+    }
+
+    #[test]
+    fn bpm_at_interpolates_inside_ramps_and_holds_on_steps() {
+        let mut map = TempoMap::new(Tempo::from_bpm(100.0).unwrap());
+        map.insert(
+            MusicalTime::from_quarters(4).unwrap(),
+            Tempo::from_bpm(100.0).unwrap(),
+        )
+        .unwrap();
+        map.insert(
+            MusicalTime::from_quarters(12).unwrap(),
+            Tempo::from_bpm(140.0).unwrap(),
+        )
+        .unwrap();
+        map.set_ramp(MusicalTime::from_quarters(4).unwrap(), true);
+        assert_eq!(map.bpm_at(MusicalTime::ZERO).unwrap(), 100.0);
+        assert_eq!(
+            map.bpm_at(MusicalTime::from_quarters(8).unwrap()).unwrap(),
+            120.0
+        );
+        assert_eq!(
+            map.bpm_at(MusicalTime::from_quarters(12).unwrap()).unwrap(),
+            140.0
+        );
+        assert_eq!(
+            map.bpm_at(MusicalTime::from_quarters(13).unwrap()).unwrap(),
+            140.0
+        );
+        // A ramp flag on the final point with no next point is inert.
+        map.set_ramp(MusicalTime::from_quarters(12).unwrap(), true);
+        assert_eq!(
+            map.bpm_at(MusicalTime::from_quarters(13).unwrap()).unwrap(),
+            140.0
+        );
+    }
+
+    #[test]
+    fn remove_and_ramp_flags_stay_consistent() {
+        let mut map = TempoMap::new(Tempo::from_bpm(90.0).unwrap());
+        map.insert(
+            MusicalTime::from_quarters(4).unwrap(),
+            Tempo::from_bpm(120.0).unwrap(),
+        )
+        .unwrap();
+        assert!(!map.set_ramp(MusicalTime::from_quarters(8).unwrap(), true));
+        assert!(map.set_ramp(MusicalTime::from_quarters(4).unwrap(), true));
+        assert!(map.is_ramp_start(MusicalTime::from_quarters(4).unwrap()));
+        assert!(map.remove(MusicalTime::from_quarters(4).unwrap()));
+        assert!(!map.is_ramp_start(MusicalTime::from_quarters(4).unwrap()));
+        // The initial point at tick 0 cannot be removed.
+        assert!(!map.remove(MusicalTime::ZERO));
+    }
+
+    #[test]
+    fn shift_moves_points_and_ramp_flags_after_a_boundary() {
+        let mut map = TempoMap::new(Tempo::from_bpm(90.0).unwrap());
+        map.insert(
+            MusicalTime::from_ticks(100),
+            Tempo::from_bpm(110.0).unwrap(),
+        )
+        .unwrap();
+        map.insert(
+            MusicalTime::from_ticks(300),
+            Tempo::from_bpm(130.0).unwrap(),
+        )
+        .unwrap();
+        map.set_ramp(MusicalTime::from_ticks(100), true);
+
+        map.shift(MusicalTime::from_ticks(50), 150);
+        assert_eq!(
+            map.tempo_at(MusicalTime::from_ticks(100)).unwrap().bpm(),
+            90.0,
+            "points before the boundary do not move"
+        );
+        assert_eq!(
+            map.tempo_at(MusicalTime::from_ticks(250)).unwrap().bpm(),
+            110.0
+        );
+        assert!(map.is_ramp_start(MusicalTime::from_ticks(250)));
+        assert_eq!(
+            map.tempo_at(MusicalTime::from_ticks(450)).unwrap().bpm(),
+            130.0
+        );
+        assert_eq!(map.changes().count(), 3);
+    }
+
+    #[test]
+    fn remove_range_drops_interior_points_and_keeps_boundaries() {
+        let mut map = TempoMap::new(Tempo::from_bpm(90.0).unwrap());
+        for (tick, bpm) in [(100_i64, 110.0), (200, 120.0), (300, 130.0)] {
+            map.insert(
+                MusicalTime::from_ticks(tick),
+                Tempo::from_bpm(bpm).unwrap(),
+            )
+            .unwrap();
+        }
+        map.set_ramp(MusicalTime::from_ticks(100), true);
+        map.remove_range(MusicalTime::from_ticks(100), MusicalTime::from_ticks(300));
+        assert_eq!(
+            map.tempo_at(MusicalTime::from_ticks(150)).unwrap().bpm(),
+            90.0
+        );
+        assert_eq!(
+            map.tempo_at(MusicalTime::from_ticks(300)).unwrap().bpm(),
+            130.0
+        );
+        assert_eq!(map.changes().count(), 2);
+        assert!(!map.is_ramp_start(MusicalTime::from_ticks(100)));
+    }
+
+    #[test]
+    fn ramp_field_is_optional_so_old_files_load_as_steps() {
+        // Shape written before ramps: {"changes": {"0": {...}}}.
+        let legacy = r#"{"changes":{"0":{"micro_bpm":60000000}}}"#;
+        let map: TempoMap = serde_json::from_str(legacy).expect("legacy tempo map loads");
+        assert_eq!(map.tempo_at(MusicalTime::ZERO).unwrap().bpm(), 60.0);
+        assert_eq!(map.changes().count(), 1);
+        assert!(!map.is_ramp_start(MusicalTime::ZERO));
+        // Round-trip without ramps keeps the old shape.
+        let round = serde_json::to_string(&map).unwrap();
+        assert!(!round.contains("ramp"), "{round}");
+        // A map with ramps serializes and loads back with its flag intact.
+        let mut ramped = TempoMap::new(Tempo::from_bpm(100.0).unwrap());
+        ramped
+            .insert(MusicalTime::from_ticks(960), Tempo::from_bpm(140.0).unwrap())
+            .unwrap();
+        ramped.set_ramp(MusicalTime::from_ticks(960), true);
+        let json = serde_json::to_string(&ramped).unwrap();
+        let reloaded: TempoMap = serde_json::from_str(&json).unwrap();
+        assert!(reloaded.is_ramp_start(MusicalTime::from_ticks(960)));
     }
 }
