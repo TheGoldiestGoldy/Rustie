@@ -99,13 +99,15 @@ pub struct AudioDriver {
 
 // Zero means the callback has not arrived; elapsed nanoseconds are stored plus
 // one so an immediate callback remains distinguishable from a pending stream.
-struct StartupTiming {
+#[doc(hidden)]
+pub struct StartupTiming {
     opened_ns: u64,
     first_callback_plus_one_ns: AtomicU64,
 }
 
 impl StartupTiming {
-    fn new(opened_ns: u64) -> Self {
+    #[doc(hidden)]
+    pub fn new(opened_ns: u64) -> Self {
         Self {
             opened_ns,
             first_callback_plus_one_ns: AtomicU64::new(0),
@@ -122,7 +124,18 @@ impl StartupTiming {
         );
     }
 
-    fn elapsed(&self) -> Option<Duration> {
+    /// Record the existing callback clock reading once; this boundary excludes
+    /// acquiring the clock and the remaining backend and rendering operations.
+    #[doc(hidden)]
+    pub fn on_callback(&self, first_callback: &mut bool, now_ns: u64) {
+        if *first_callback {
+            self.record_first_callback(now_ns);
+            *first_callback = false;
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn elapsed(&self) -> Option<Duration> {
         self.first_callback_plus_one_ns
             .load(Ordering::Relaxed)
             .checked_sub(1)
@@ -209,10 +222,7 @@ impl AudioDriver {
                     let health = &audio_telemetry.health;
                     health.last_buffer_frames.store(frames, Ordering::Relaxed);
                     let now_ns = crate::health::monotonic_ns();
-                    if first_callback {
-                        startup_in_callback.record_first_callback(now_ns);
-                        first_callback = false;
-                    }
+                    startup_in_callback.on_callback(&mut first_callback, now_ns);
                     let missed = xruns.on_callback(now_ns, frames, sample_rate);
                     if missed > 0 {
                         health.timing_gaps.fetch_add(missed, Ordering::Relaxed);

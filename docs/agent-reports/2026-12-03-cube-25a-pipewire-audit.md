@@ -1,7 +1,7 @@
 # Rusty agent report: 2026-12-03 / Cube 25A PipeWire audit
 
-> **Status:** Partial: driver startup telemetry implemented; native backend and durable identity require a wider interface.  
-> **Workspace:** `/home/johnny/Projects/Rustie-wt/cube-25A`  
+> **Status:** Partial: driver startup telemetry implemented; native backend and durable identity require a wider interface.
+> **Workspace:** `/home/johnny/Projects/Rustie-wt/cube-25A`
 > **Agent:** Codex, 2026-12-03
 
 ## 1. What I implemented
