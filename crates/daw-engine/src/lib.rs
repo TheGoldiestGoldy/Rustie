@@ -15,6 +15,7 @@ pub mod instruments;
 pub mod live_midi;
 pub mod live_plugin;
 pub mod lnf1;
+pub mod media;
 pub mod monitor;
 pub mod multisample;
 pub mod native;
