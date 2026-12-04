@@ -214,6 +214,22 @@ impl Project {
             .find(|candidate| candidate.id == id && candidate.kind == TrackKind::Group)
     }
 
+    /// Ctrl-click toggles one channel in the solo set. A plain click isolates
+    /// that channel, or clears solo when it is already the only soloed channel.
+    pub fn toggle_track_solo(&mut self, id: u64, additive: bool) {
+        let Some(track) = self.tracks.iter().find(|track| track.id == id) else {
+            return;
+        };
+        let enable = !track.solo || (!additive && self.tracks.iter().any(|t| t.id != id && t.solo));
+        for track in &mut self.tracks {
+            if track.id == id {
+                track.solo = enable;
+            } else if !additive {
+                track.solo = false;
+            }
+        }
+    }
+
     /// Children of a soloed group are audible; soloing one child suppresses
     /// unrelated tracks, including siblings. Parent mute always overrides solo.
     ///
@@ -1135,6 +1151,38 @@ mod tests {
         p.tracks[1].group_id = Some(1);
         p.tracks[0].group_id = Some(2);
         assert!(p.validate_groups().is_err());
+    }
+
+    #[test]
+    fn exclusive_and_additive_solo_share_the_same_channel_set() {
+        let mut project = Project::new("Solo", Tempo::default());
+        project.tracks = vec![
+            Track::new(1, "Bass", TrackKind::Midi),
+            Track::new(2, "Drums", TrackKind::Audio),
+            Track::new(3, "Verb", TrackKind::Return),
+        ];
+        let solos = |p: &Project| {
+            p.tracks
+                .iter()
+                .filter(|t| t.solo)
+                .map(|t| t.id)
+                .collect::<Vec<_>>()
+        };
+        project.toggle_track_solo(1, false);
+        assert!(project.track_audible(&project.tracks[2]));
+        project.toggle_track_solo(3, true);
+        assert_eq!(solos(&project), vec![1, 3]);
+        project.toggle_track_solo(1, true);
+        assert_eq!(solos(&project), vec![3]);
+        assert!(project.direct_outputs_cut());
+        project.toggle_track_solo(2, true);
+        project.toggle_track_solo(2, false);
+        assert_eq!(solos(&project), vec![2]);
+        project.toggle_track_solo(1, false);
+        project.toggle_track_solo(99, false);
+        assert_eq!(solos(&project), vec![1]);
+        project.toggle_track_solo(1, false);
+        assert!(solos(&project).is_empty());
     }
 
     #[test]

@@ -869,6 +869,7 @@ impl Studio {
         let mut clicked_empty_lane = false;
         let mut selected_track = None;
         let mut changed_tracks = Vec::new();
+        let mut solo_click = None;
         let mut drop_move = None;
         let move_preview = self.clip_drag_preview.map_or(0.0, |(id, delta)| {
             if self.arrangement_clip_selected(id) {
@@ -1243,8 +1244,8 @@ impl Studio {
                         track.muted = !track.muted;
                         changed_tracks.push(track.id);
                     }
-                    if btn("S", 189.0, track.solo, "SOLO", "Hear only soloed tracks. Several tracks can be soloed.") {
-                        track.solo = !track.solo;
+                    if btn("S", 189.0, track.solo, "SOLO", "Solo this channel. Ctrl-click adds or removes it from the solo set.") {
+                        solo_click = Some((track.id, ui.input(|input| input.modifiers.ctrl)));
                         changed_tracks.push(track.id);
                     }
                     painter.text(Pos2::new(row_rect.left() + 12.0, row_y + 46.0),
@@ -1784,6 +1785,9 @@ impl Studio {
         }
         if let Some((track, choice)) = input_pick {
             self.apply_track_input(track, choice);
+        }
+        if let Some((id, additive)) = solo_click {
+            self.project.toggle_track_solo(id, additive);
         }
         if !changed_tracks.is_empty() { self.volume_changed(changed_tracks[0]); }
         if let Some((id, edge, delta)) = drop_trim {

@@ -325,6 +325,7 @@ impl Studio {
         ui.add_space(4.0);
 
         let mut changed = false;
+        let mut solo_click = None;
         let mut select = None;
         let meters = self.track_meters.clone();
         let master_meters = (self.master_meter_left, self.master_meter_right);
@@ -445,8 +446,8 @@ impl Studio {
                                         }
                                         if eg_key(ui, ("mixer-solo", id), Vec2::new(49.0, 24.0), "S",
                                             track.solo, EgKeyStyle::Toggle)
-                                            .help("SOLO", "Hear only soloed channels.").clicked() {
-                                            track.solo = !track.solo;
+                                            .help("SOLO", "Solo this channel. Ctrl-click adds or removes it from the solo set.").clicked() {
+                                            solo_click = Some((track.id, ui.input(|input| input.modifiers.ctrl)));
                                             changed = true;
                                         }
                                     });
@@ -590,6 +591,9 @@ impl Studio {
             self.edit_focus = EditFocus::Channel;
         }
         if let Some(id) = open_channel { self.open_channel(id); }
+        if let Some((id, additive)) = solo_click {
+            self.project.toggle_track_solo(id, additive);
+        }
         if changed { self.volume_changed(self.selected_track.unwrap_or(0)); }
         if let Some(action) = action { self.apply_track_action(action); }
         if let Some((id, item)) = strip_drop { self.apply_library_drop(Some(id), item); }
