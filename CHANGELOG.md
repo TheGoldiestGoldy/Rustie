@@ -1,5 +1,11 @@
 # Changelog
 
+## 4 December 2026: Nested mixer groups (launch 08A)
+
+- Group buses can route into other groups. Arrangement fold arrows hide or
+  reveal descendants without changing playback. Group moves reject routing
+  cycles, and solo follows the selected channel through its parent buses.
+
 ## 4 December 2026: Long-audio cache foundation (launch 24B)
 
 - Added a standalone media loader with bounded decoding, reusable session-rate

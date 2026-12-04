@@ -65,7 +65,7 @@ fn plugin_export_span_with(
     let mut longest = (0_u64, 0_u64);
     for track in &project.tracks {
         let mut path = chains.get(&track.id).copied().unwrap_or_default();
-        if let Some(group) = project.group_of(track) {
+        for group in project.group_ancestors(track) {
             let group_path = chains.get(&group.id).copied().unwrap_or_default();
             path.0 = path.0.checked_add(group_path.0).ok_or("Plug-in latency path overflow")?;
             path.1 = path.1.checked_add(group_path.1).ok_or("Plug-in tail path overflow")?;
@@ -637,7 +637,7 @@ mod export_tests {
     }
 
     #[test]
-    fn plugin_export_sums_serial_and_group_latency_and_tails() {
+    fn plugin_export_sums_serial_and_nested_group_latency_and_tails() {
         let mut project = Project::new("plug-in span", Tempo::default());
         project.tracks.clear();
         let mut audio = Track::new(1, "audio", TrackKind::Audio);
@@ -646,14 +646,18 @@ mod export_tests {
         let mut instrument = Track::new(2, "instrument", TrackKind::Midi);
         instrument.live_inserts = vec![test_insert("synth")];
         let mut group = Track::new(3, "bus", TrackKind::Group);
+        group.group_id = Some(4);
         group.live_inserts = vec![test_insert("bus-fx")];
-        project.tracks = vec![audio, instrument, group];
+        let mut outer = Track::new(4, "outer bus", TrackKind::Group);
+        outer.live_inserts = vec![test_insert("outer-fx")];
+        project.tracks = vec![audio, instrument, group, outer];
 
         let reported = HashMap::from([
             ((1, 0), (10, 20)),
             ((1, 1), (30, 40)),
             ((2, 0), (100, 9)),
             ((3, 0), (5, 7)),
+            ((4, 0), (2, 3)),
         ]);
         let span = plugin_export_span_with(&project, |track, index| {
             reported.get(&(track, index)).copied()
@@ -662,8 +666,8 @@ mod export_tests {
         assert_eq!(
             span,
             (
-                3 * daw_engine::live_plugin::LIVE_DELAY as u64 + 45,
-                67
+                4 * daw_engine::live_plugin::LIVE_DELAY as u64 + 47,
+                70
             )
         );
     }

@@ -28,13 +28,15 @@ fn all_graph_render_and_automation_operations_are_allocation_free() {
         .add_node(slow)
         .add_node(NodeSpec::midi(2))
         .add_node(NodeSpec::returns(3))
+        .add_node(NodeSpec::returns(4))
         .add_node(NodeSpec::master(99));
     builder
         .route(1, 3, 0.2)
         .route(1, 99, 0.8)
         .route(2, 3, 0.3)
         .route(2, 99, 0.8)
-        .route(3, 99, 0.5);
+        .route(3, 4, 0.5)
+        .route(4, 99, 1.0);
     let (mut controller, mut engine) = create_engine(builder.build().unwrap());
     controller.immediate(EngineCommand::Play).unwrap();
     controller

@@ -36,7 +36,7 @@ struct ClipMenuTarget {
 }
 
 fn clip_context_menu(ui: &mut egui::Ui, target: ClipMenuTarget,
-    groups: &[(u64,String)], track_action: &mut Option<TrackAction>,
+    groups: &[GroupMenuEntry], track_action: &mut Option<TrackAction>,
     clip_action: &mut Option<ClipAction>,
 ) {
     let ClipMenuTarget { track, clip, kind, parent, can_split, can_paste_channel, audio_reversed } = target;

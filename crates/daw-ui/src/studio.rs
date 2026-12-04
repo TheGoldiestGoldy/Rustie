@@ -357,6 +357,7 @@ pub struct Studio {
     detail_rect: Rect,
     /// Track move or rubber band in progress on the Arrangement.
     arrange_gesture: Option<ArrangeGesture>,
+    folded_arrangement_groups: HashSet<u64>,
     clip_drag_preview: Option<(u64, f32)>,
     clip_drag_origin_x: Option<f32>,
     clip_resize_drag: Option<ClipTrimEdge>,
@@ -801,6 +802,7 @@ impl Studio {
             pending_audio_scroll: None,
             detail_rect: Rect::NOTHING,
             arrange_gesture: None,
+            folded_arrangement_groups: HashSet::new(),
             clip_drag_preview: None,
             clip_drag_origin_x: None,
             clip_resize_drag: None,
@@ -1295,7 +1297,7 @@ impl Studio {
         // In project order: route order decides the graph's node order.
         let mut return_nodes = Vec::<(u64, u32)>::new();
         // Group buses and return channels compile alike: a bus node with the
-        // channel's effects and plug-ins, routed to the master.
+        // channel's effects and plug-ins, routed to a parent bus or master.
         for group in self
             .project
             .tracks
@@ -1308,12 +1310,7 @@ impl Studio {
                 Self::group_node(group.id)?
             };
             let mut bus = NodeSpec::returns(node_id);
-            let audible = if group.kind == TrackKind::Return {
-                self.project.track_audible(group)
-            } else {
-                !group.muted
-            };
-            bus.gain = if audible { group.volume } else { 0.0 };
+            bus.gain = self.project.source_gain(group);
             bus.pan = group.pan;
             bus.effects = effect_rack(
                 &mut self.effect_params,
@@ -1370,7 +1367,13 @@ impl Studio {
             } else {
                 send_nodes.insert(group.id, vec![node_id]);
             }
-            routes.push((node_id, MASTER_ID));
+            let destination = self
+                .project
+                .group_of(group)
+                .map(|parent| Self::group_node(parent.id))
+                .transpose()?
+                .unwrap_or(MASTER_ID);
+            routes.push((node_id, destination));
         }
         for (lane, track) in self.project.tracks.iter().enumerate() {
             let destination = self
@@ -2122,11 +2125,7 @@ impl Studio {
                 .iter()
                 .filter(|t| matches!(t.kind, TrackKind::Group | TrackKind::Return))
             {
-                let audible = if group.kind == TrackKind::Return {
-                    self.project.track_audible(group)
-                } else {
-                    !group.muted
-                };
+                let audible = self.project.track_audible(group);
                 if let Ok(node) = Self::group_node(group.id) {
                     // A playing automation lane owns the parameter it drives.
                     let volume = automation
@@ -2398,6 +2397,7 @@ impl Studio {
         self.read_only = None;
         self.last_autosave = Instant::now();
         self.project = project;
+        self.folded_arrangement_groups.clear();
         self.instrument_tones.clear();
         self.load_project_soundfonts();
         self.live_plugin_errors.clear();

@@ -39,6 +39,12 @@ Project
 2. **Renaming or removing** a field, or **changing what a value means** (units, ranges, enum meaning), additionally requires the migration step to rewrite old documents explicitly.
 3. `renaming_or_removing_a_saved_field_needs_a_migration` fails when a saved key disappears without these steps, and `every_fixture_opens_saves_and_reopens_identically` opens every fixture, saves it and compares the reopened project.
 
+The existing optional track `group_id` also applies to Group tracks. It names
+the immediate parent bus. The project loader rejects group-routing cycles.
+Nesting leaves the schema at version 4. Earlier builds that support only flat
+groups reject a project containing nested buses. Arrangement folding is view
+state and is reset on project load.
+
 Fixtures in `crates/daw-core/tests/fixtures/projects/`: `v1-current` (every saved field: groups, mute/solo, effects with sidechain, input routing and channels, live plug-in state, drum rack, sampler, LNF-1, native params, automation, controller lanes, clip groove, Session slots, loop, tempo change, scale) and version 0 shapes derived from it: `v0-pre-group`, `v0-pre-input-channels`, `v0-pre-plugin-state`, `v0-wave1` (no loop, Session, groove or controller lanes) and `v0-blank-input-no-name`. `v2-current` (plug-in inserts without a `uid`), `v3-current` (launch 06: a Return track, sends and a master chain, inserts still without a `uid`) and `v4-current` (adds insert uids and plug-in parameter lanes, including one on a Return track) record each later version. They were generated from the model, not saved by old app builds.
 
 ## Saving, autosave and recovery

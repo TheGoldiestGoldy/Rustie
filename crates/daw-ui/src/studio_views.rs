@@ -860,8 +860,20 @@ impl Studio {
         let beats = (self.tick_at_frame((end_seconds * f64::from(self.sample_rate)) as u64)
             .div_euclid(PPQ) as usize + 24).clamp(64, 3000);
         let width = TRACK_HEADER_W + beats as f32 * self.zoom + 12.0;
-        let track_count = self.project.tracks.len();
-        let track_height = self.project.tracks.iter().map(arrangement_row_total_height).sum::<f32>();
+        let visible_tracks: Vec<_> = self.project.tracks.iter().enumerate()
+            .filter_map(|(index, track)| {
+                let mut depth = 0;
+                for group in self.project.group_ancestors(track) {
+                    if self.folded_arrangement_groups.contains(&group.id) {
+                        return None;
+                    }
+                    depth += 1;
+                }
+                Some((index, depth))
+            }).collect();
+        let track_height = visible_tracks.iter()
+            .map(|&(index, _)| arrangement_row_total_height(&self.project.tracks[index]))
+            .sum::<f32>();
         let height = (TIMELINE_TOP + track_height.max(TRACK_ROW_H) + TRACK_ROW_H)
             .max(ui.available_height() - 4.0);
         let mut clip_click = None;
@@ -890,6 +902,7 @@ impl Studio {
         let mut clip_rects: Vec<(u64, u64, Rect)> = Vec::new();
         let mut header_click: Option<(u64, bool)> = None;
         let mut header_drag: Option<u64> = None;
+        let mut fold_toggle = None;
         let mut band_start: Option<Pos2> = None;
         let mut gesture_done: Option<GestureDone> = None;
         let gesture = self.arrange_gesture.clone();
@@ -909,9 +922,7 @@ impl Studio {
             primary == Some(id)
                 || (selected_ids.last().copied() == primary && selected_ids.contains(&id))
         };
-        let groups = self.project.tracks.iter()
-            .filter(|track| track.kind == TrackKind::Group)
-            .map(|track| (track.id, track.name.clone())).collect::<Vec<_>>();
+        let groups = group_menu_entries(&self.project);
         let can_paste = self.channel_clipboard.is_some();
         let mut open_channel = None;
         let mut seek_to = None;
@@ -1005,7 +1016,8 @@ impl Studio {
                 }
 
                 let mut next_row_y = canvas.top() + TIMELINE_TOP;
-                for (track_idx, track) in self.project.tracks.iter_mut().enumerate() {
+                for &(track_idx, depth) in &visible_tracks {
+                    let track = &mut self.project.tracks[track_idx];
                     let row_y = next_row_y;
                     let row_h = arrangement_track_height(track);
                     next_row_y += row_h + automation_lanes_height(track);
@@ -1158,9 +1170,23 @@ impl Studio {
                         if self.selected_track == Some(track.id) { EG_EMBER } else { EG_ASH });
                     painter.text(Pos2::new(row_rect.left() + 12.0, row_y + 25.0),
                         egui::Align2::LEFT_CENTER, track_tag, eg_mono(7.5), EG_SMOKE);
-                    let track_name = if track.group_id.is_some() {
-                        format!("· {}", track.name)
-                    } else { track.name.clone() };
+                    let indent = depth.min(3) as f32 * 6.0;
+                    let group_button_width = if track.kind == TrackKind::Group { 19.0 } else { 0.0 };
+                    if track.kind == TrackKind::Group {
+                        let folded = self.folded_arrangement_groups.contains(&track.id);
+                        let rect = Rect::from_min_size(
+                            row_rect.min + Vec2::new(37.0 + indent, 8.0), Vec2::new(17.0, 20.0)
+                        );
+                        let fold_button = ui.put(rect, |ui: &mut egui::Ui| {
+                            ui.spacing_mut().button_padding = Vec2::new(2.0, 0.0);
+                            ui.add(egui::Button::new(if folded { "+" } else { "-" }).small())
+                        });
+                        if fold_button.help("GROUP FOLD", "Show or hide this group’s tracks in Arrangement.")
+                            .clicked() {
+                            fold_toggle = Some(track.id);
+                        }
+                    }
+                    let track_name = track.name.clone();
                     let recordable = matches!(track.kind, TrackKind::Audio | TrackKind::Midi);
                     let title_width = match track.kind {
                         TrackKind::Audio => 62.0,
@@ -1168,8 +1194,8 @@ impl Studio {
                         _ => 121.0,
                     };
                     let title_rect = Rect::from_min_size(
-                        row_rect.min + Vec2::new(38.0, 7.0),
-                        Vec2::new(title_width, 24.0)
+                        row_rect.min + Vec2::new(38.0 + indent + group_button_width, 7.0),
+                        Vec2::new(title_width - indent - group_button_width, 24.0)
                     );
                     let title_response = ui.put(title_rect, |ui: &mut egui::Ui| {
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -1538,7 +1564,8 @@ impl Studio {
 
                 // Automation lanes sit under their track's clip row.
                 let mut lane_y = canvas.top() + TIMELINE_TOP;
-                for (track_at, track) in self.project.tracks.iter().enumerate() {
+                for &(track_at, _) in &visible_tracks {
+                    let track = &self.project.tracks[track_at];
                     lane_y += arrangement_track_height(track);
                     for (lane_index, label) in lane_labels[track_at].iter().enumerate() {
                         let rect = Rect::from_min_size(Pos2::new(canvas.left(), lane_y),
@@ -1572,7 +1599,7 @@ impl Studio {
                     }
                 }
 
-                if track_count == 0 {
+                if visible_tracks.is_empty() {
                     painter.text(Pos2::new(canvas.left() + TRACK_HEADER_W + 50.0,
                         canvas.top() + TIMELINE_TOP + 42.0),
                         egui::Align2::LEFT_CENTER,
@@ -1590,7 +1617,9 @@ impl Studio {
                         painter.line_segment([Pos2::new(canvas.left(), y), Pos2::new(canvas.right(), y)],
                             Stroke::new(2.0_f32, EG_EMBER));
                         if released {
-                            gesture_done = Some(GestureDone::Move(ids.clone(), index));
+                            let insert_before = visible_tracks.get(index)
+                                .map_or(self.project.tracks.len(), |&(track_index, _)| track_index);
+                            gesture_done = Some(GestureDone::Move(ids.clone(), insert_before));
                         }
                     }
                     (Some(ArrangeGesture::Band(origin)), Some(pos)) => {
@@ -1737,6 +1766,12 @@ impl Studio {
         }
         if let Some((target, item)) = library_drop {
             self.apply_library_drop(target, item);
+        }
+        if let Some(id) = fold_toggle {
+            if !self.folded_arrangement_groups.remove(&id) {
+                self.folded_arrangement_groups.insert(id);
+            }
+            ui.ctx().request_repaint();
         }
         if let Some((id, add)) = header_click {
             self.click_track_header(id, add);
@@ -2297,6 +2332,50 @@ mod track_lane_context_tests {
 
     fn head_rect(ctx: &egui::Context, id: u64) -> Rect {
         ctx.read_response(egui::Id::new(("arrangement_track_head", id))).unwrap().rect
+    }
+
+    #[test]
+    fn arrangement_group_fold_hides_nested_rows_and_preserves_inner_fold() {
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        let outer = Track::new(1, "Beat", TrackKind::Group);
+        let mut inner = Track::new(2, "Drums", TrackKind::Group);
+        inner.group_id = Some(1);
+        let mut kick = Track::new(3, "Kick", TrackKind::Midi);
+        kick.group_id = Some(2);
+        let bass = Track::new(4, "Bass", TrackKind::Midi);
+        studio.project.tracks = vec![outer, inner, kick, bass];
+        for _ in 0..2 {
+            arrangement_frame(&ctx, &mut studio, vec![], egui::Modifiers::NONE);
+        }
+        let bass_open_y = head_rect(&ctx, 4).top() - head_rect(&ctx, 1).top();
+        let inner_button = head_rect(&ctx, 2).min + Vec2::new(51.0, 18.0);
+        let outer_button = head_rect(&ctx, 1).min + Vec2::new(45.0, 18.0);
+        let click = |studio: &mut Studio, pos| {
+            arrangement_frame(&ctx, studio, vec![egui::Event::PointerMoved(pos)], egui::Modifiers::NONE);
+            for pressed in [true, false] {
+                arrangement_frame(&ctx, studio, vec![egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }], egui::Modifiers::NONE);
+            }
+            for _ in 0..3 {
+                arrangement_frame(&ctx, studio, vec![], egui::Modifiers::NONE);
+            }
+        };
+        let before = studio.project.clone();
+        click(&mut studio, inner_button);
+        assert_eq!(studio.folded_arrangement_groups, HashSet::from([2]));
+        let bass_inner_folded_y = head_rect(&ctx, 4).top() - head_rect(&ctx, 1).top();
+        assert!(bass_inner_folded_y < bass_open_y, "Bass row offset: {bass_open_y} → {bass_inner_folded_y}");
+
+        click(&mut studio, outer_button);
+        assert_eq!(studio.folded_arrangement_groups, HashSet::from([1, 2]));
+        assert!(head_rect(&ctx, 4).top() - head_rect(&ctx, 1).top() < bass_inner_folded_y);
+        click(&mut studio, outer_button);
+        assert_eq!(head_rect(&ctx, 4).top() - head_rect(&ctx, 1).top(), bass_inner_folded_y);
+        assert_eq!(studio.folded_arrangement_groups, HashSet::from([2]));
+        assert_eq!(studio.project, before);
     }
 
     #[test]

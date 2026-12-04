@@ -451,12 +451,7 @@ impl Studio {
                 let param = match lane.target {
                     AutomationTarget::Volume => {
                         // A muted (or soloed-out) track stays silent.
-                        let audible = if track.kind == TrackKind::Group {
-                            !track.muted
-                        } else {
-                            self.project.track_audible(track)
-                        };
-                        if !audible {
+                        if !self.project.track_audible(track) {
                             continue;
                         }
                         AutomationParam::Gain

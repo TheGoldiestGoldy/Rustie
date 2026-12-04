@@ -153,7 +153,7 @@ impl Project {
     }
 
     /// Reject malformed group and return routing before a project is played.
-    /// The current UI supports flat group buses and no return feedback loops.
+    /// Group buses form an acyclic hierarchy, and returns cannot feed back.
     pub fn validate_groups(&self) -> Result<(), &'static str> {
         if self
             .tracks
@@ -166,25 +166,28 @@ impl Project {
         }
         for track in &self.tracks {
             if track.kind == TrackKind::Group
-                && (track.group_id.is_some() || !track.clips.is_empty())
+                && (!track.clips.is_empty() || !track.session_slots.is_empty())
             {
-                return Err("group buses cannot be nested or contain clips");
+                return Err("group buses cannot contain clips");
             }
-            if let Some(group) = track.group_id
-                && (track.kind == TrackKind::Group
-                    || !self
-                        .tracks
-                        .iter()
-                        .any(|parent| parent.id == group && parent.kind == TrackKind::Group))
-            {
+            if track.group_id.is_some() && self.group_of(track).is_none() {
                 return Err("track references a missing or invalid group bus");
             }
-            if track.kind == TrackKind::Return
-                && (track.group_id.is_some()
-                    || !track.clips.is_empty()
-                    || !track.session_slots.is_empty())
+            if track.kind == TrackKind::Group
+                && self
+                    .group_ancestors(track)
+                    .any(|parent| parent.id == track.id)
             {
-                return Err("return channels cannot contain clips or belong to groups");
+                return Err("group routing contains a cycle");
+            }
+            if (track.kind == TrackKind::Return
+                && (!track.clips.is_empty() || !track.session_slots.is_empty()))
+                || (matches!(track.kind, TrackKind::Return | TrackKind::Master)
+                    && track.group_id.is_some())
+            {
+                return Err(
+                    "return channels cannot contain clips, and returns and master cannot belong to groups",
+                );
             }
             if matches!(track.kind, TrackKind::Return | TrackKind::Master)
                 && !track.sends.is_empty()
@@ -206,12 +209,19 @@ impl Project {
         Ok(())
     }
 
-    /// A group bus is allowed to own MIDI/audio tracks, never another group.
+    /// The immediate parent bus of an audio, MIDI, or group track.
     pub fn group_of(&self, track: &Track) -> Option<&Track> {
         let id = track.group_id?;
         self.tracks
             .iter()
             .find(|candidate| candidate.id == id && candidate.kind == TrackKind::Group)
+    }
+
+    /// Walk from the immediate parent to the outermost bus. Bound the walk
+    /// so invalid, not-yet-validated project data cannot loop indefinitely.
+    pub fn group_ancestors(&self, track: &Track) -> impl Iterator<Item = &Track> {
+        std::iter::successors(self.group_of(track), |group| self.group_of(group))
+            .take(self.tracks.len())
     }
 
     /// Ctrl-click toggles one channel in the solo set. A plain click isolates
@@ -246,15 +256,25 @@ impl Project {
                 .any(|t| t.kind == TrackKind::Return && t.solo);
             return !track.muted && (!any_return_solo || track.solo);
         }
-        let parent = self.group_of(track);
-        if track.muted || parent.is_some_and(|group| group.muted) {
+        if track.muted || self.group_ancestors(track).any(|group| group.muted) {
             return false;
         }
         let any_solo = self
             .tracks
             .iter()
             .any(|t| t.solo && t.kind != TrackKind::Return);
-        !any_solo || track.solo || parent.is_some_and(|group| group.solo)
+        !any_solo
+            || track.solo
+            || self.group_ancestors(track).any(|group| group.solo)
+            || (track.kind == TrackKind::Group
+                && self
+                    .tracks
+                    .iter()
+                    .filter(|source| source.solo)
+                    .any(|source| {
+                        self.group_ancestors(source)
+                            .any(|group| group.id == track.id)
+                    }))
     }
 
     /// A return is soloed and no other track is: tracks and groups stop
@@ -293,12 +313,7 @@ impl Project {
     /// already carries the track's fader (and its mute and solo) in the
     /// graph; a pre-fader send skips the fader, so mute and solo apply here.
     pub fn send_gain(&self, track: &Track, send: &TrackSend) -> f32 {
-        let audible = if track.kind == TrackKind::Group {
-            !track.muted
-        } else {
-            self.track_audible(track)
-        };
-        if send.pre_fader && !audible {
+        if send.pre_fader && !self.track_audible(track) {
             0.0
         } else {
             send.clamped_level()
@@ -401,7 +416,7 @@ pub struct Track {
     pub session_slots: std::collections::BTreeMap<u64, Clip>,
     pub volume: f32,
     pub pan: f32,
-    /// Optional routing to a non-nested group bus; old projects omit this.
+    /// Optional routing to a group bus; old projects omit this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_id: Option<u64>,
     /// Session mixer state. Defaults preserve pre-mute/solo JSON projects.
@@ -1151,6 +1166,57 @@ mod tests {
         p.tracks[1].group_id = Some(1);
         p.tracks[0].group_id = Some(2);
         assert!(p.validate_groups().is_err());
+    }
+
+    #[test]
+    fn nested_groups_validate_and_keep_only_the_selected_solo_path() {
+        let mut project = Project::new("Nested groups", Tempo::default());
+        let outer = Track::new(1, "Beat", TrackKind::Group);
+        let mut inner = Track::new(2, "Drums", TrackKind::Group);
+        inner.group_id = Some(1);
+        let mut kick = Track::new(3, "Kick", TrackKind::Midi);
+        kick.group_id = Some(2);
+        let mut snare = Track::new(4, "Snare", TrackKind::Audio);
+        snare.group_id = Some(2);
+        let bass = Track::new(5, "Bass", TrackKind::Midi);
+        let reverb = Track::new(6, "A Return", TrackKind::Return);
+        inner.sends.push(TrackSend {
+            return_id: 6,
+            level: 0.5,
+            pre_fader: true,
+        });
+        project.tracks = vec![outer, inner, kick, snare, bass, reverb];
+
+        assert!(project.validate_groups().is_ok());
+        let saved = serde_json::to_string(&project).unwrap();
+        assert_eq!(serde_json::from_str::<Project>(&saved).unwrap(), project);
+        let audible = |p: &Project| {
+            p.tracks
+                .iter()
+                .map(|t| p.track_audible(t))
+                .collect::<Vec<_>>()
+        };
+        project.toggle_track_solo(3, false);
+        assert_eq!(audible(&project), [true, true, true, false, false, true]);
+        project.toggle_track_solo(1, false);
+        assert_eq!(audible(&project), [true, true, true, true, false, true]);
+        project.tracks[0].muted = true;
+        assert_eq!(audible(&project), [false, false, false, false, false, true]);
+        assert_eq!(
+            project.send_gain(&project.tracks[1], &project.tracks[1].sends[0]),
+            0.0
+        );
+
+        project.tracks[0].group_id = Some(2);
+        assert_eq!(
+            project.validate_groups(),
+            Err("group routing contains a cycle")
+        );
+        project.tracks[0].group_id = Some(1);
+        assert_eq!(
+            project.validate_groups(),
+            Err("group routing contains a cycle")
+        );
     }
 
     #[test]

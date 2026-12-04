@@ -288,9 +288,7 @@ impl Studio {
         let mut input_pick: Option<(u64, InputChoice)> = None;
         let mut clip_action = None;
         let mut library_drop: Option<(u64, Option<u64>, LibraryItem)> = None;
-        let groups = self.project.tracks.iter()
-            .filter(|t| t.kind == TrackKind::Group)
-            .map(|t| (t.id, t.name.clone())).collect::<Vec<_>>();
+        let groups = group_menu_entries(&self.project);
         let can_paste = self.channel_clipboard.is_some();
         let mut header_click = None;
         let mut open_channel = None;
