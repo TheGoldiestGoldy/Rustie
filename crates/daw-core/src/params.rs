@@ -565,7 +565,10 @@ mod tests {
             let values = effect.param_values();
             for &(index, _, min, max) in effect_params(kind) {
                 let value = values[index as usize];
-                assert!((min..=max).contains(&value), "{kind:?} {index} = {value}");
+                assert!(
+                    (min..=max).contains(&value),
+                    "{kind:?} parameter {index} outside [{min}, {max}]"
+                );
             }
         }
         let mut comp = BuiltinEffect::new(BuiltinEffectKind::Compressor);
