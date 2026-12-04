@@ -895,6 +895,8 @@ impl Studio {
         let mut clip_action: Option<ClipAction> = None;
         let mut input_pick: Option<(u64, InputChoice)> = None;
         let input_devices = self.input_devices_snapshot();
+        let tap_sources = input_tap_sources(&self.project);
+        let input_editable = self.recorder.is_none();
         let mut arm_toggle: Option<u64> = None;
         let mut grid_choice: Option<GridChoice> = None;
         let mut library_drop: Option<(Option<u64>, LibraryItem)> = None;
@@ -1222,8 +1224,6 @@ impl Studio {
                     if track.kind == TrackKind::Audio {
                         // Small input drop-down right on the track (1.A).
                         let view = TrackInputView::of(track);
-                        let recording_this = self.recorder.as_ref()
-                            .is_some_and(|recording| recording.track_id == track.id);
                         let id = track.id;
                         let picked = ui.put(
                             Rect::from_min_size(
@@ -1232,7 +1232,7 @@ impl Studio {
                             ),
                             |ui: &mut egui::Ui| {
                                 let picked = input_dropdown(ui, ("arrange-input", id), &view,
-                                    input_devices.as_ref(), !recording_this);
+                                    input_devices.as_ref(), &tap_sources, input_editable);
                                 if let Some(choice) = picked {
                                     input_pick = Some((id, choice));
                                 }

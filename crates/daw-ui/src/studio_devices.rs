@@ -139,6 +139,13 @@ impl Studio {
                 .map_or("Select an Audio track", |(_, name)| name.as_str()));
         });
 
+        if let Some(track_id) = target_track
+            && self.project.tracks.iter().any(|track| track.id == track_id && track.input_tap.is_some())
+        {
+            self.track_input_dropdown(ui, track_id);
+            return;
+        }
+
         if !recording_active {
             self.capture_device_cache();
             ui.ctx().request_repaint_after(Duration::from_secs(2));

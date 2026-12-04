@@ -206,6 +206,60 @@ impl Project {
                 }
             }
         }
+        self.validate_input_taps()
+    }
+
+    /// Includes every return edge, even if its send gain is zero. Master
+    /// capture never feeds a track monitor, so it adds no dependency.
+    pub fn routing_reaches(&self, from: u64, to: u64, extra: &[(u64, u64)]) -> bool {
+        let mut pending = vec![from];
+        let mut visited = std::collections::HashSet::new();
+        while let Some(id) = pending.pop() {
+            if id == to {
+                return true;
+            }
+            if !visited.insert(id) {
+                continue;
+            }
+            if let Some(track) = self.tracks.iter().find(|track| track.id == id) {
+                pending.extend(track.group_id);
+                if matches!(
+                    track.kind,
+                    TrackKind::Audio | TrackKind::Midi | TrackKind::Group
+                ) {
+                    pending.extend(self.returns().map(|track| track.id));
+                }
+            }
+            pending.extend(
+                self.tracks
+                    .iter()
+                    .filter_map(|track| match track.input_tap {
+                        Some(AudioInputTap::Track { track_id, .. }) if track_id == id => {
+                            Some(track.id)
+                        }
+                        _ => None,
+                    }),
+            );
+            pending.extend(
+                extra
+                    .iter()
+                    .filter_map(|&(source, target)| (source == id).then_some(target)),
+            );
+        }
+        false
+    }
+
+    pub fn validate_input_taps(&self) -> Result<(), &'static str> {
+        for track in &self.tracks {
+            if track.input_tap.is_some() && track.kind != TrackKind::Audio {
+                return Err("only audio tracks can select a track input");
+            }
+            if let Some(AudioInputTap::Track { track_id, .. }) = track.input_tap
+                && self.routing_reaches(track.id, track_id, &[])
+            {
+                return Err("track input routing contains a cycle");
+            }
+        }
         Ok(())
     }
 
@@ -437,6 +491,9 @@ pub struct Track {
     pub record_input_id: Option<String>,
     #[serde(default, skip_serializing_if = "RecordInputChannels::is_default")]
     pub record_input_channels: RecordInputChannels,
+    /// Stereo graph source. When set, physical input settings are dormant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tap: Option<AudioInputTap>,
     /// Isolated CLAP/VST3 inserts, in signal order. Bundle/class and optional
     /// opaque native state survive save/reopen, subject to plugin format
     /// support. On a MIDI track the first insert is the instrument and any
@@ -473,6 +530,20 @@ pub struct Track {
     /// `pre_fader` is persisted for the dedicated tap slice.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sends: Vec<TrackSend>,
+}
+
+/// The position of a track's recording source in its signal chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrackTapStage {
+    PreFx,
+    PostFx,
+    PostMixer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioInputTap {
+    Track { track_id: u64, stage: TrackTapStage },
+    Master,
 }
 
 /// One track's feed into a shared return channel.
@@ -752,6 +823,7 @@ impl Track {
             record_input: None,
             record_input_id: None,
             record_input_channels: RecordInputChannels::default(),
+            input_tap: None,
             live_inserts: Vec::new(),
             instrument: None,
             automation: Vec::new(),
@@ -987,6 +1059,10 @@ pub struct AudioClip {
     /// Defaults to zero for projects saved before the beta editor.
     #[serde(default)]
     pub source_offset_frames: u64,
+    /// Sub-tick placement relative to the Arrangement clip start. A time
+    /// offset keeps the placement when the project's output rate changes.
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub placement_offset_ns: i64,
     /// Linear non-destructive clip gain. 1.0 = source unchanged.
     #[serde(default = "audio_unity_gain")]
     pub gain: f32,
@@ -1012,6 +1088,10 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+fn is_zero_i64(value: &i64) -> bool {
+    *value == 0
+}
+
 impl AudioClip {
     pub const PITCH_RANGE_ST: f32 = 24.0;
     pub const FINE_RANGE_CENTS: f32 = 50.0;
@@ -1022,6 +1102,7 @@ impl AudioClip {
             source,
             warped: false,
             source_offset_frames: 0,
+            placement_offset_ns: 0,
             gain: 1.0,
             fade_in_ms: 0,
             fade_out_ms: 0,
@@ -1217,6 +1298,34 @@ mod tests {
             project.validate_groups(),
             Err("group routing contains a cycle")
         );
+    }
+
+    #[test]
+    fn tap_input_rejects_group_and_return_feedback_and_reserves_missing_source_ids() {
+        let mut project = Project::new("Track taps", Tempo::default());
+        let mut input = Track::new(1, "Input", TrackKind::Audio);
+        input.group_id = Some(2);
+        let group = Track::new(2, "Bus", TrackKind::Group);
+        let ret = Track::new(3, "Return", TrackKind::Return);
+        let tap = |track_id| {
+            Some(AudioInputTap::Track {
+                track_id,
+                stage: TrackTapStage::PostMixer,
+            })
+        };
+        project.tracks = vec![input, group, ret];
+        for source in [1, 2, 3] {
+            project.tracks[0].input_tap = tap(source);
+            assert_eq!(
+                project.validate_groups(),
+                Err("track input routing contains a cycle")
+            );
+        }
+        project.tracks[0].input_tap = Some(AudioInputTap::Master);
+        assert!(project.validate_groups().is_ok());
+        project.tracks[0].input_tap = tap(99);
+        assert!(project.validate_groups().is_ok());
+        assert_eq!(project.next_object_id(), Some(100));
     }
 
     #[test]

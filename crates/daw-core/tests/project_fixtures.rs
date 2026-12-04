@@ -184,6 +184,7 @@ fn full_project() -> Project {
             source: PathBuf::from("Recordings/take-1.wav"),
             warped: false,
             source_offset_frames: 4410,
+            placement_offset_ns: 0,
             gain: 0.9,
             fade_in_ms: 10,
             fade_out_ms: 25,

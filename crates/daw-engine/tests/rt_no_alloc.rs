@@ -972,6 +972,7 @@ fn session_audio_loop_reanchors_at_absolute_ticks_across_tempo_change() {
             source: "synthetic".into(),
             warped: false,
             source_offset_frames: 1,
+            placement_offset_ns: 0,
             gain: 1.0,
             fade_in_ms: 0,
             fade_out_ms: 0,
@@ -1926,4 +1927,32 @@ fn gain_and_pan_ramps_on_64_nodes_render_in_blocks_on_workers_without_allocation
         }
     });
     assert!(output.iter().any(|sample| *sample != 0.0));
+}
+
+#[test]
+fn track_input_capture_arm_write_stop_and_retire_are_allocation_free() {
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(NodeSpec::audio(
+            1,
+            Source::Tone {
+                frequency_hz: 440.0,
+                phase: 0.0,
+            },
+        ))
+        .add_node(NodeSpec::returns(2))
+        .add_node(NodeSpec::master(3));
+    builder.route_pre_fx(1, 2).route(1, 3, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    let (take, mut captured, status) = daw_engine::track_capture::TrackCapture::new(2, false, 1024);
+    controller.start_track_capture(take).unwrap();
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut output = [0.0; 514];
+    assert_no_alloc(|| engine.process_interleaved(&mut output, 2));
+    status.stop();
+    assert_no_alloc(|| engine.process_interleaved(&mut output, 2));
+    assert!(status.producer_stopped());
+    assert_eq!(status.frames(), 257);
+    assert_eq!(status.first_frame(), Some(0));
+    assert_eq!((0..257).filter(|_| captured.pop().is_ok()).count(), 257);
 }

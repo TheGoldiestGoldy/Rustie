@@ -119,6 +119,7 @@ impl Studio {
                 source: path,
                 warped: false,
                 source_offset_frames: 0,
+                placement_offset_ns: 0,
                 gain: 1.0,
                 fade_in_ms: 0,
                 fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
@@ -284,7 +285,8 @@ impl Studio {
         let mut append_audio = None;
         let mut track_action = None;
         let input_devices = self.input_devices_snapshot();
-        let recording_track = self.recorder.as_ref().map(|take| take.track_id);
+        let tap_sources = input_tap_sources(&self.project);
+        let input_editable = self.recorder.is_none();
         let mut input_pick: Option<(u64, InputChoice)> = None;
         let mut clip_action = None;
         let mut library_drop: Option<(u64, Option<u64>, LibraryItem)> = None;
@@ -447,7 +449,7 @@ impl Studio {
                             header.min + Vec2::new(track_w - 106.0, 25.0), Vec2::new(33.0, 22.0)),
                             |ui: &mut egui::Ui| {
                                 if let Some(choice) = input_dropdown(ui, ("session-input", track_id),
-                                    &view, input_devices.as_ref(), recording_track != Some(track_id)) {
+                                    &view, input_devices.as_ref(), &tap_sources, input_editable) {
                                     input_pick = Some((track_id, choice));
                                 }
                                 ui.allocate_response(Vec2::ZERO, Sense::hover())

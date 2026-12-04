@@ -437,6 +437,8 @@ impl Studio {
     fn automation_nodes(track: &Track) -> Vec<u32> {
         match track.kind {
             TrackKind::Midi => Self::track_midi_node(track.id).ok().into_iter().collect(),
+            TrackKind::Audio if Self::audio_uses_insert_bus(track) =>
+                Self::live_audio_bus_node(track.id).ok().into_iter().collect(),
             TrackKind::Audio => Self::track_audio_node(track.id).ok().into_iter().collect(),
             TrackKind::Group => Self::group_node(track.id).ok().into_iter().collect(),
             TrackKind::Return => Self::return_node(track.id).ok().into_iter().collect(),

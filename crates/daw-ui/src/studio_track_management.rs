@@ -308,15 +308,20 @@ impl Studio {
             }
         }
 
+        let previous_group = track.group_id;
+        self.project.track_mut(track_id).unwrap().group_id = group_id;
+        if let Err(error) = self.project.validate_input_taps() {
+            self.project.track_mut(track_id).unwrap().group_id = previous_group;
+            self.error = Some(error.into());
+            return;
+        }
+
         let moving: HashSet<_> = self.project.tracks.iter().filter(|track| {
             track.id == track_id || self.project.group_ancestors(track).any(|group| group.id == track_id)
         }).map(|track| track.id).collect();
         let mut subtree = Vec::new();
-        for mut track in std::mem::take(&mut self.project.tracks) {
+        for track in std::mem::take(&mut self.project.tracks) {
             if moving.contains(&track.id) {
-                if track.id == track_id {
-                    track.group_id = group_id;
-                }
                 subtree.push(track);
             } else {
                 self.project.tracks.push(track);
@@ -405,7 +410,8 @@ impl Studio {
         // the strips scroll horizontally *without* squeezing their contents.
         let mut strip_drop: Option<(u64, LibraryItem)> = None;
         let input_devices = self.input_devices_snapshot();
-        let recording_track = self.recorder.as_ref().map(|take| take.track_id);
+        let tap_sources = input_tap_sources(&self.project);
+        let input_editable = self.recorder.is_none();
         let mut input_pick: Option<(u64, InputChoice)> = None;
         // One send knob per return on every channel that can send.
         let returns: Vec<(u64, String)> = self.project.returns().enumerate()
@@ -485,7 +491,7 @@ impl Studio {
                                     if kind == TrackKind::Audio {
                                         let view = TrackInputView::of(track);
                                         if let Some(choice) = input_dropdown(ui, ("mixer-input", id),
-                                            &view, input_devices.as_ref(), recording_track != Some(id)) {
+                                            &view, input_devices.as_ref(), &tap_sources, input_editable) {
                                             input_pick = Some((id, choice));
                                         }
                                         let (meter_rect, _) = ui.allocate_exact_size(Vec2::new(109.0, 20.0), Sense::hover());

@@ -1,5 +1,11 @@
 # Changelog
 
+## 4 December 2026: Stereo track-input recording (launch 08A)
+
+- Audio tracks can monitor and record another track at Pre FX, Post FX, or
+  Post Mixer, or capture the master mix. WAV takes use the graph's latency
+  compensation and retain their sample-aligned position when reopened.
+
 ## 4 December 2026: Nested mixer groups (launch 08A)
 
 - Group buses can route into other groups. Arrangement fold arrows hide or

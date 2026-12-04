@@ -45,6 +45,13 @@ Nesting leaves the schema at version 4. Earlier builds that support only flat
 groups reject a project containing nested buses. Arrangement folding is view
 state and is reset on project load.
 
+Audio tracks can save an optional `input_tap`, either `"Master"` or a
+`Track` source with a track ID and `PreFx`, `PostFx` or `PostMixer` stage.
+The field is omitted for physical inputs. An unresolved source stays silent
+until an input is selected. An Audio clip can save `placement_offset_ns`
+for a recorded start between musical ticks. Both fields are optional under
+version 4. Earlier builds ignore them.
+
 Fixtures in `crates/daw-core/tests/fixtures/projects/`: `v1-current` (every saved field: groups, mute/solo, effects with sidechain, input routing and channels, live plug-in state, drum rack, sampler, LNF-1, native params, automation, controller lanes, clip groove, Session slots, loop, tempo change, scale) and version 0 shapes derived from it: `v0-pre-group`, `v0-pre-input-channels`, `v0-pre-plugin-state`, `v0-wave1` (no loop, Session, groove or controller lanes) and `v0-blank-input-no-name`. `v2-current` (plug-in inserts without a `uid`), `v3-current` (launch 06: a Return track, sends and a master chain, inserts still without a `uid`) and `v4-current` (adds insert uids and plug-in parameter lanes, including one on a Return track) record each later version. They were generated from the model, not saved by old app builds.
 
 ## Saving, autosave and recovery
