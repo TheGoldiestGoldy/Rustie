@@ -1,4 +1,54 @@
-# Cube 24B media cache — recovery checkpoint
+# Cube 24B media cache
+
+## Cache implementation and validation — 4 December 2026
+
+Source checkpoint `cbbb9f68622857a91411d11e42ede00fcefa60a3` on `cube/24B`
+adds a control-thread loader, streamed asset handles, shared prepared windows,
+a blocking reader, and persisted waveform peaks. The loader keys session-rate
+stereo f32 files on source SHA-256 and sample rate. It checks the source again
+after conversion and uses a per-key lock, unique temporary files, digest-bound
+metadata and a final marker rename. The cache keeps open descriptors so a
+later atomic replacement does not switch the data underneath a reader.
+
+Final source logs, command records, exit codes and SHA-256 manifest are under
+`target/cube-24b-validation/cache-candidate/`. Checks used Rust 1.97.0 and this
+worktree's Cargo target. Strict Clippy and the release and workspace suites used
+one build job. The workspace run used process-local Mesa EGL under Xvfb.
+
+| Check | Result |
+| --- | --- |
+| `cargo +1.97.0 fmt --all -- --check` and base-to-head whitespace | Passed |
+| `cargo +1.97.0 clippy --workspace --all-targets --locked -- -D warnings` | Passed |
+| `cargo +1.97.0 test -p daw-engine --locked media --lib` | 7 passed, 1 ignored |
+| `cargo +1.97.0 test -p daw-engine --locked --test media_cache` | 8 passed, 1 ignored |
+| Release `media_cache` 20-minute test, explicitly selected with `--ignored` | Passed |
+| Chunked 96 kHz decode past the resident frame cap, explicitly selected with `--ignored` | Passed |
+| `cargo +1.97.0 test -p daw-engine --release --locked --test rt_no_alloc` | 37 passed |
+| `cargo +1.97.0 test --workspace --locked` | 724 passed, 0 failed, 19 ignored. The 24A base had 713 passes. |
+
+For 20 minutes of 48 kHz stereo, the head and midpoint window each retained
+768,000 bytes. Peak data on disk used 4,800,044 bytes. The classification
+buffer peaked at 18,874,368 bytes of capacity before streaming began. These
+figures track PCM buffers and the peak file separately from codec, SRC, I/O
+workspaces and allocator overhead.
+
+On the same synthetic 60-minute, 48 kHz stereo WAV, the resident decoder in
+`684762ff0695` retained 1,382,400,000 PCM bytes. The cache loader retained
+1,536,000 with a two-second head and two-second midpoint window. Both probes
+verified known PCM at the beginning, midpoint and end. The resident decode
+took 1.74 s, cold cache build 13.44 s and warm load 9.18 s on these runs. The
+warm loader invoked the decoder zero times. It still hashes the source, PCM
+and peaks to validate reuse. These are isolated loader timings. Playback and
+seek latency, the 32-track paced run and physical audio acceptance remain open.
+
+Upstream `af92d2d` contains the separate 25A driver and realtime-test changes.
+The synthetic merge with this cache source was conflict-free. Keep the 24B
+review commit scoped to its original owned paths, and verify and test the exact
+GitHub merge candidate against current main before integrating. The local
+source candidate is ready for independent review. There is no 24B pull request
+or installation from this branch.
+
+## Historical recovery records
 
 ## 1. What I implemented
 
