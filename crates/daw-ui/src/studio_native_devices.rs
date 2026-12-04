@@ -122,14 +122,15 @@ impl Studio {
         self.dirty = true;
     }
 
-    /// Library rows for the native devices. Clicking a row (or one of its
-    /// presets) loads it; dragging carries it onto a track.
+    /// Library rows for the native devices. Clicking a row or preset auditions
+    /// its generated preview; dragging carries the device onto a track.
     fn native_instrument_browser(
         &self,
         ui: &mut egui::Ui,
         query: &str,
         selected: Option<&str>,
         select: &mut Option<String>,
+        preview: &mut Option<(BuiltinKind, usize)>,
     ) {
         let query = query.to_lowercase();
         let idle = self.recorder.is_none() && self.midi_take.is_none();
@@ -161,7 +162,7 @@ impl Studio {
                 idle,
             )
             .on_hover_text(format!(
-                "{} · {} presets · Select it, then drag it onto a MIDI track or empty space to load it",
+                "{} · {} presets · Click to audition, or drag it onto a MIDI track or empty space to load it",
                 device.summary,
                 kind.presets().len()
             ))
@@ -169,6 +170,7 @@ impl Studio {
             row.dnd_set_drag_payload(LibraryItem::Device(kind, 0));
             if row.clicked() {
                 *select = Some(device_id);
+                *preview = Some((kind, 0));
             }
             // Searching opens the preset list so matching patches show.
             let open = (!query.is_empty()).then_some(true);
@@ -191,11 +193,11 @@ impl Studio {
                                 .frame(false)
                                 .sense(Sense::click_and_drag()),
                         )
-                        .on_hover_text(format!(
-                            "Select it, then drag it onto a MIDI track to load {} {name}", device.name));
+                        .on_hover_text(format!("Preview {} {name}; drag onto a MIDI track to load it", device.name));
                     button.dnd_set_drag_payload(LibraryItem::Device(kind, index));
                     if button.clicked() {
                         *select = Some(preset_id);
+                        *preview = Some((kind, index));
                     }
                 }
             });

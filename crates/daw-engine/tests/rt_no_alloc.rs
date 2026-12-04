@@ -1723,6 +1723,25 @@ fn live_graph_swap_adoption_crossfade_and_retirement_do_not_allocate() {
 }
 
 #[test]
+fn startup_timing_first_and_subsequent_callbacks_do_not_allocate() {
+    use daw_engine::driver::StartupTiming;
+    use std::time::Duration;
+
+    let timing = StartupTiming::new(1_000);
+    let mut first_callback = true;
+    assert_eq!(timing.elapsed(), None);
+    assert_no_alloc(|| timing.on_callback(&mut first_callback, 1_250));
+    assert!(!first_callback);
+    assert_eq!(timing.elapsed(), Some(Duration::from_nanos(250)));
+    assert_no_alloc(|| {
+        for now_ns in 1_251..2_251 {
+            timing.on_callback(&mut first_callback, now_ns);
+        }
+    });
+    assert_eq!(timing.elapsed(), Some(Duration::from_nanos(250)));
+}
+
+#[test]
 fn guarded_callbacks_xrun_accounting_and_the_silent_panic_path_do_not_allocate() {
     use daw_engine::{StreamHealth, XrunDetector};
     let mut builder = GraphBuilder::new(48_000);

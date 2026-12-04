@@ -1,5 +1,13 @@
 # Actual application screenshots
 
+## 2 December 2026 — factory previews and player (launch 22a)
+
+Debug build under Xvfb/X11 with the fixture content root. No usable audio output, so the player shows the real stream error instead of pretending to play.
+
+- [`screenshots/2026-12-02-previews/factory-preview-1280x800.png`](../docs/screenshots/2026-12-02-previews/factory-preview-1280x800.png) — Factory list, sample detail, credits button and pinned player at 1280x800.
+- [`screenshots/2026-12-02-previews/factory-preview-1540x940.png`](../docs/screenshots/2026-12-02-previews/factory-preview-1540x940.png) — same state at the default window size.
+
+
 These are captures of compiled native Rusty windows. No generated concept art is presented as working UI. Images demonstrate appearance and visible state, not audio quality, measured latency or interaction correctness.
 
 ## 2 December: approved layout phase 2 (launch 01a)

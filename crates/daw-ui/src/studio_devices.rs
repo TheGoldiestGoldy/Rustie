@@ -103,12 +103,12 @@ impl Studio {
     fn draw_hardware_controls(&mut self, ui: &mut egui::Ui) {
         self.audio_output_controls(ui);
         ui.add_space(8.0);
-        self.draw_hardware_inputs(ui);
+        self.draw_hardware_inputs(ui, false);
     }
 
     /// Recording input of the armed or selected Audio track and the MIDI
     /// input device. Also shown in Settings > DEVICES.
-    fn draw_hardware_inputs(&mut self, ui: &mut egui::Ui) {
+    fn draw_hardware_inputs(&mut self, ui: &mut egui::Ui, in_settings: bool) {
         let recording_active = self.recorder.is_some();
         ui.label(
             egui::RichText::new("AUDIO RECORDING")
@@ -172,7 +172,7 @@ impl Studio {
                 .unwrap_or_else(|| "Selected input unavailable".into())
         };
         let mut changed = false;
-        ui.horizontal_wrapped(|ui| {
+        let input = ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("INPUT").size(10.0).color(STUDIO_DIM));
             ui.add_enabled_ui(!recording_active && target_track.is_some(), |ui| {
                 egui::ComboBox::from_id_salt("mic_input_choice")
@@ -225,7 +225,7 @@ impl Studio {
         {
             channels = first;
         }
-        ui.horizontal_wrapped(|ui| {
+        let channel_row = ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("CHANNELS").size(10.0).color(STUDIO_DIM));
             ui.add_enabled_ui(
                 !recording_active && target_track.is_some() && !choices.is_empty(),
@@ -313,8 +313,12 @@ impl Studio {
                 format!("Recording MIDI · {} completed notes", take.notes.len()),
             );
         }
+        if in_settings {
+            self.settings_anchor(ui, "Audio input", input.response.rect);
+            self.settings_anchor(ui, "Channels", channel_row.response.rect);
+        }
         ui.separator();
-        self.midi_device_editor(ui);
+        self.midi_device_editor(ui, in_settings);
     }
 
     fn device_track_selector(&mut self, ui: &mut egui::Ui) {
