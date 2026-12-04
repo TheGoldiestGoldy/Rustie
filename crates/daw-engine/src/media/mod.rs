@@ -5,9 +5,11 @@
 //! Graph integration and release of retired assets belong to the caller.
 
 mod cache;
+mod pcm;
 mod peaks;
 
-pub use cache::{AudioAsset, BlockingReader, MediaLoader, StreamedAsset};
+pub use cache::{AudioAsset, MediaLoader, SampleWindow, StreamedAsset};
+pub use pcm::BlockingReader;
 pub use peaks::{Peak, PeakFile};
 
 use std::collections::HashMap;

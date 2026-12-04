@@ -8,20 +8,20 @@ use std::num::NonZeroU32;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use daw_core::preview::Sha256;
 
 use crate::audio_file::{AudioLoadError, decode_open_file_to_chunks, decode_to_source};
 use crate::graph::{Source, StereoFrame};
 
+use super::pcm::{BlockingReader, CheckedPcm, FRAME_BYTES, decode_frame};
 use super::{AssetId, PeakFile, ResidentAsset, peaks};
 
 const HEAD_SECONDS: u64 = 2;
 const RESIDENT_SECONDS: u32 = 30;
-const FRAME_BYTES: usize = 8;
 pub(super) const IO_BYTES: usize = 64 * 1024;
-const MANIFEST_MAGIC: &[u8; 4] = b"RMC1";
+const MANIFEST_MAGIC: &[u8; 4] = b"RMC2";
 const MANIFEST_BYTES: usize = 112;
 
 #[derive(Debug)]
@@ -59,27 +59,67 @@ impl AudioAsset {
 pub struct StreamedAsset {
     pub id: AssetId,
     frames: u64,
-    pcm: File,
-    head: Arc<[StereoFrame]>,
-    windows: Mutex<HashMap<u64, Weak<[StereoFrame]>>>,
+    pcm: Arc<CheckedPcm>,
+    prepared: Arc<PreparedWindows>,
     peaks: PeakFile,
 }
 
+#[derive(Debug)]
+struct PreparedWindows {
+    head: Arc<SampleWindow>,
+    windows: Mutex<HashMap<u64, Weak<SampleWindow>>>,
+}
+
+/// A prepared immutable span of stereo PCM. The buffer drops with the last
+/// strong handle even when a sharing table still retains a weak entry.
+#[derive(Debug)]
+pub struct SampleWindow(Box<[StereoFrame]>);
+
+impl SampleWindow {
+    pub fn frames(&self) -> &[StereoFrame] {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for SampleWindow {
+    type Target = [StereoFrame];
+
+    fn deref(&self) -> &[StereoFrame] {
+        self.frames()
+    }
+}
+
 impl StreamedAsset {
-    fn new(id: AssetId, frames: u64, pcm: File, peaks: PeakFile) -> io::Result<Self> {
-        let head = read_window(&pcm, frames, 0, id.sample_rate)?;
+    fn new(id: AssetId, frames: u64, pcm: CheckedPcm, peaks: PeakFile) -> io::Result<Self> {
+        static PREPARED: OnceLock<Mutex<HashMap<AssetId, Weak<PreparedWindows>>>> = OnceLock::new();
+        let pcm = Arc::new(pcm);
+        let mut prepared = PREPARED
+            .get_or_init(Mutex::default)
+            .lock()
+            .map_err(|_| io::Error::other("poisoned shared media windows"))?;
+        let windows = if let Some(windows) = prepared.get(&id).and_then(Weak::upgrade) {
+            windows
+        } else {
+            let head = read_window(&pcm, frames, 0, id.sample_rate)?;
+            let windows = Arc::new(PreparedWindows {
+                head,
+                windows: Mutex::default(),
+            });
+            prepared.retain(|_, entry| entry.strong_count() > 0);
+            prepared.insert(id, Arc::downgrade(&windows));
+            windows
+        };
         Ok(Self {
             id,
             frames,
             pcm,
-            head,
-            windows: Mutex::default(),
+            prepared: windows,
             peaks,
         })
     }
 
-    pub fn head(&self) -> &Arc<[StereoFrame]> {
-        &self.head
+    pub fn head(&self) -> &Arc<SampleWindow> {
+        &self.prepared.head
     }
 
     pub fn peaks(&self) -> &PeakFile {
@@ -88,14 +128,16 @@ impl StreamedAsset {
 
     /// Prepare a window for a source offset or loop start. Requests at or
     /// beyond EOF return `None`. Share the buffer for repeated live requests.
-    pub fn prepare_window(&self, start: u64) -> io::Result<Option<Arc<[StereoFrame]>>> {
+    pub fn prepare_window(&self, start: u64) -> io::Result<Option<Arc<SampleWindow>>> {
         if start >= self.frames {
             return Ok(None);
         }
+        self.pcm.verify_version()?;
         if start == 0 {
-            return Ok(Some(Arc::clone(&self.head)));
+            return Ok(Some(Arc::clone(self.head())));
         }
         let mut windows = self
+            .prepared
             .windows
             .lock()
             .map_err(|_| io::Error::other("poisoned media windows"))?;
@@ -110,14 +152,15 @@ impl StreamedAsset {
 
     fn retained_pcm_bytes(&self) -> io::Result<usize> {
         let windows = self
+            .prepared
             .windows
             .lock()
             .map_err(|_| io::Error::other("poisoned media windows"))?;
         windows.values().filter_map(Weak::upgrade).try_fold(
-            std::mem::size_of_val(self.head.as_ref()),
+            std::mem::size_of_val(self.head().frames()),
             |total, window| {
                 total
-                    .checked_add(std::mem::size_of_val(window.as_ref()))
+                    .checked_add(std::mem::size_of_val(window.frames()))
                     .ok_or_else(|| io::Error::other("media window size overflow"))
             },
         )
@@ -126,43 +169,25 @@ impl StreamedAsset {
     /// Open an independent blocking reader for offline/control use. The file
     /// descriptor continues to refer to the validated PCM after cache replacement.
     pub fn blocking_reader(&self) -> io::Result<BlockingReader> {
-        Ok(BlockingReader {
-            pcm: self.pcm.try_clone()?,
-            frames: self.frames,
-            scratch: vec![0; IO_BYTES],
-        })
-    }
-}
-
-#[derive(Debug)]
-pub struct BlockingReader {
-    pcm: File,
-    frames: u64,
-    scratch: Vec<u8>,
-}
-
-impl BlockingReader {
-    /// Read up to `output.len()` frames. A normal EOF returns a short count.
-    /// Unexpected truncation is an I/O error. Callers must discard failed reads.
-    pub fn read_at(&mut self, start: u64, output: &mut [StereoFrame]) -> io::Result<usize> {
-        read_pcm(&self.pcm, self.frames, start, output, &mut self.scratch)
+        self.pcm.verify_version()?;
+        Ok(BlockingReader::new(Arc::clone(&self.pcm)))
     }
 }
 
 fn read_window(
-    pcm: &File,
+    pcm: &Arc<CheckedPcm>,
     frames: u64,
     start: u64,
     sample_rate: NonZeroU32,
-) -> io::Result<Arc<[StereoFrame]>> {
+) -> io::Result<Arc<SampleWindow>> {
     let count = frames
         .saturating_sub(start)
         .min(HEAD_SECONDS * u64::from(sample_rate.get()));
     let count =
         usize::try_from(count).map_err(|_| invalid_cache("media window exceeds address space"))?;
     let mut window = vec![StereoFrame::ZERO; count];
-    read_pcm(pcm, frames, start, &mut window, &mut vec![0; IO_BYTES])?;
-    Ok(window.into())
+    BlockingReader::new(Arc::clone(pcm)).read_at(start, &mut window)?;
+    Ok(Arc::new(SampleWindow(window.into_boxed_slice())))
 }
 
 pub(super) fn read_pcm(
@@ -181,8 +206,7 @@ pub(super) fn read_pcm(
         let encoded = &mut scratch[..batch.len() * FRAME_BYTES];
         pcm.read_exact_at(encoded, offset)?;
         for (frame, bytes) in batch.iter_mut().zip(encoded.chunks_exact(FRAME_BYTES)) {
-            frame.left = f32::from_le_bytes(bytes[..4].try_into().expect("four-byte channel"));
-            frame.right = f32::from_le_bytes(bytes[4..].try_into().expect("four-byte channel"));
+            *frame = decode_frame(bytes);
         }
         offset += encoded.len() as u64;
     }
@@ -264,10 +288,7 @@ impl MediaLoader {
                 unreachable!("legacy decoder only returns resident samples");
             };
             source.verify(path)?;
-            AudioAsset::Resident(Arc::new(ResidentAsset {
-                id: source.id,
-                frames,
-            }))
+            AudioAsset::Resident(share_resident(source.id, frames)?)
         };
         let asset = Arc::new(asset);
         self.assets.retain(|_, asset| asset.strong_count() > 0);
@@ -311,7 +332,7 @@ impl MediaLoader {
                 if pending.is_none()
                     && (candidate.len() as u64).saturating_add(chunk.len() as u64) >= threshold
                 {
-                    let mut writer = CacheWriter::new(&files.pcm)?;
+                    let mut writer = CacheWriter::new(&files)?;
                     writer.write(&candidate)?;
                     drop(std::mem::take(&mut candidate));
                     pending = Some(writer);
@@ -329,15 +350,30 @@ impl MediaLoader {
         )?;
         source.verify(path)?;
         let Some(pending) = pending else {
-            return Ok(AudioAsset::Resident(Arc::new(ResidentAsset {
-                id: source.id,
-                frames: candidate.into(),
-            })));
+            return Ok(AudioAsset::Resident(share_resident(
+                source.id,
+                candidate.into(),
+            )?));
         };
         Ok(AudioAsset::Streamed(Arc::new(
             pending.finish(frames, source, path, &files)?,
         )))
     }
+}
+
+fn share_resident(id: AssetId, frames: Arc<[StereoFrame]>) -> io::Result<Arc<ResidentAsset>> {
+    static RESIDENT: OnceLock<Mutex<HashMap<AssetId, Weak<ResidentAsset>>>> = OnceLock::new();
+    let mut assets = RESIDENT
+        .get_or_init(Mutex::default)
+        .lock()
+        .map_err(|_| io::Error::other("poisoned shared resident media"))?;
+    if let Some(existing) = assets.get(&id).and_then(Weak::upgrade) {
+        return Ok(existing);
+    }
+    let asset = Arc::new(ResidentAsset { id, frames });
+    assets.retain(|_, entry| entry.strong_count() > 0);
+    assets.insert(id, Arc::downgrade(&asset));
+    Ok(asset)
 }
 
 struct SourceFile {
@@ -420,6 +456,7 @@ fn digest(file: &mut File) -> io::Result<[u8; 32]> {
 struct CachePaths {
     root: PathBuf,
     pcm: PathBuf,
+    checksums: PathBuf,
     peaks: PathBuf,
     manifest: PathBuf,
     lock: PathBuf,
@@ -436,6 +473,7 @@ impl CachePaths {
         Self {
             root: root.to_owned(),
             pcm: base.with_extension("f32"),
+            checksums: base.with_extension("blocks"),
             peaks: base.with_extension("peaks"),
             manifest: base.with_extension("meta"),
             lock: base.with_extension("lock"),
@@ -474,12 +512,15 @@ impl CachePaths {
         if frames < threshold {
             return Ok(None);
         }
-        let mut pcm = File::open(&self.pcm)?;
-        if pcm.metadata()?.len() != pcm_bytes(frames)? || digest(&mut pcm)? != bytes[48..80] {
+        let pcm = File::open(&self.pcm)?;
+        let mut checksums = File::open(&self.checksums)?;
+        if digest(&mut checksums)? != bytes[48..80] {
             return Err(invalid_cache(
-                "media cache payload is incomplete or corrupt",
+                "media checksum payload is incomplete or corrupt",
             ));
         }
+        let pcm = CheckedPcm::new(pcm, checksums, frames)?;
+        pcm.verify_all()?;
         let mut peaks = File::open(&self.peaks)?;
         if digest(&mut peaks)? != bytes[80..] {
             return Err(invalid_cache("media peak payload is incomplete or corrupt"));
@@ -491,16 +532,20 @@ impl CachePaths {
 
 struct CacheWriter {
     pcm: TempFile,
+    checksums: TempFile,
     scratch: Vec<u8>,
     hash: Sha256,
+    block_bytes: usize,
 }
 
 impl CacheWriter {
-    fn new(pcm: &Path) -> io::Result<Self> {
+    fn new(files: &CachePaths) -> io::Result<Self> {
         Ok(Self {
-            pcm: TempFile::new(pcm)?,
+            pcm: TempFile::new(&files.pcm)?,
+            checksums: TempFile::new(&files.checksums)?,
             scratch: vec![0; IO_BYTES],
             hash: Sha256::new(),
+            block_bytes: 0,
         })
     }
 
@@ -512,13 +557,25 @@ impl CacheWriter {
                 bytes[4..].copy_from_slice(&frame.right.to_le_bytes());
             }
             self.pcm.file.write_all(encoded)?;
-            self.hash.update(encoded);
+            let mut remaining = &encoded[..];
+            while !remaining.is_empty() {
+                let count = (IO_BYTES - self.block_bytes).min(remaining.len());
+                self.hash.update(&remaining[..count]);
+                self.block_bytes += count;
+                if self.block_bytes == IO_BYTES {
+                    self.checksums
+                        .file
+                        .write_all(&std::mem::take(&mut self.hash).finish())?;
+                    self.block_bytes = 0;
+                }
+                remaining = &remaining[count..];
+            }
         }
         Ok(())
     }
 
     fn finish(
-        self,
+        mut self,
         frames: u64,
         source: &SourceFile,
         path: &Path,
@@ -527,12 +584,17 @@ impl CacheWriter {
         if self.pcm.file.metadata()?.len() != pcm_bytes(frames)? {
             return Err(invalid_cache("decoder frame count differs from PCM length"));
         }
+        if self.block_bytes != 0 {
+            self.checksums.file.write_all(&self.hash.finish())?;
+        }
+        let checksum_digest = digest(&mut self.checksums.file)?;
         let mut peaks = TempFile::new(&files.peaks)?;
         peaks::build(&self.pcm.file, frames, &peaks.file)?;
         let peak_digest = digest(&mut peaks.file)?;
         let id = source.id;
         let peak_file = PeakFile::open(peaks.file.try_clone()?, frames)?;
-        let asset = StreamedAsset::new(id, frames, self.pcm.file.try_clone()?, peak_file)?;
+        let pcm_file = self.pcm.file.try_clone()?;
+        let checksum_file = self.checksums.file.try_clone()?;
 
         let mut manifest = TempFile::new(&files.manifest)?;
         manifest.file.write_all(MANIFEST_MAGIC)?;
@@ -541,17 +603,23 @@ impl CacheWriter {
             .write_all(&id.sample_rate.get().to_le_bytes())?;
         manifest.file.write_all(&frames.to_le_bytes())?;
         manifest.file.write_all(&id.content_digest)?;
-        manifest.file.write_all(&self.hash.finish())?;
+        manifest.file.write_all(&checksum_digest)?;
         manifest.file.write_all(&peak_digest)?;
 
         // The per-key lock covers validation and publication. If interrupted,
         // a missing marker or a payload with another digest cannot open.
         source.verify_metadata(path)?;
         self.pcm.publish(&files.pcm)?;
+        self.checksums.publish(&files.checksums)?;
         peaks.publish(&files.peaks)?;
         manifest.publish(&files.manifest)?;
         File::open(&files.root)?.sync_all()?;
-        Ok(asset)
+        StreamedAsset::new(
+            id,
+            frames,
+            CheckedPcm::new(pcm_file, checksum_file, frames)?,
+            peak_file,
+        )
     }
 }
 
@@ -607,7 +675,7 @@ impl Drop for TempFile {
     }
 }
 
-fn pcm_bytes(frames: u64) -> io::Result<u64> {
+pub(super) fn pcm_bytes(frames: u64) -> io::Result<u64> {
     frames
         .checked_mul(FRAME_BYTES as u64)
         .ok_or_else(|| invalid_cache("PCM length overflow"))
@@ -630,7 +698,7 @@ mod tests {
         fs::write(&path, b"original bytes").unwrap();
         let source = SourceFile::open(&path, NonZeroU32::new(48_000).unwrap()).unwrap();
         let paths = CachePaths::new(&root, source.id);
-        let mut writer = CacheWriter::new(&paths.pcm).unwrap();
+        let mut writer = CacheWriter::new(&paths).unwrap();
         writer.write(&[StereoFrame::ZERO; 257]).unwrap();
 
         let replacement = root.join("replacement.wav");

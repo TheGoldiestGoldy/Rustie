@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 
+use daw_engine::audio_file::AudioLoadError;
 use daw_engine::media::{AudioAsset, MediaLoader, Peak, StreamedAsset};
 use daw_engine::{Source, StereoFrame, decode_to_source};
 
@@ -108,6 +109,18 @@ fn cached_pcm_matches_legacy_in_both_rate_directions_and_at_original_rate() {
 }
 
 #[test]
+fn extreme_resampling_ratio_is_rejected_before_fft_allocation() {
+    let fixture = Fixture::new();
+    let source = fixture.0.join("extreme-rate.wav");
+    wave(&source, 1, 2, 4);
+    let mut loader = MediaLoader::new(fixture.cache(), true).with_resident_threshold(0);
+    assert!(matches!(
+        loader.load(&source, 48_000),
+        Err(AudioLoadError::InvalidSampleRate)
+    ));
+}
+
+#[test]
 fn short_assets_and_disabled_streaming_use_resident_frames() {
     let fixture = Fixture::new();
     let source = fixture.0.join("short.wav");
@@ -118,6 +131,14 @@ fn short_assets_and_disabled_streaming_use_resident_frames() {
         panic!("short file streamed")
     };
     assert_pcm_eq(&short.frames, &legacy(&source, 8_000));
+    let another = MediaLoader::new(fixture.cache(), true)
+        .with_resident_threshold(1)
+        .load(&source, 8_000)
+        .unwrap();
+    let AudioAsset::Resident(another) = another.as_ref() else {
+        panic!("short file streamed")
+    };
+    assert!(Arc::ptr_eq(&short.frames, &another.frames));
     wave(&source, 8_000, 2, 8_000);
     let boundary = loader.load(&source, 8_000).unwrap();
     assert_eq!(stream(&boundary).head().len(), 8_000);
@@ -262,20 +283,88 @@ fn simultaneous_loaders_publish_one_complete_cache() {
     let source = fixture.0.join("race.wav");
     wave(&source, 8_000, 2, 60_000);
     let ready = Barrier::new(2);
-    let counts = std::thread::scope(|scope| {
-        let start = || {
-            let mut loader = MediaLoader::new(fixture.cache(), true).with_resident_threshold(0);
-            ready.wait();
-            let asset = loader.load(&source, 8_000).unwrap();
-            assert_eq!(asset.frame_count(), 60_000);
-            assert_pcm_eq(stream(&asset).head(), &legacy(&source, 8_000)[..16_000]);
-            loader.decoder_calls()
-        };
-        let first = scope.spawn(start);
-        let second = scope.spawn(start);
-        first.join().unwrap() + second.join().unwrap()
-    });
-    assert_eq!(counts, 1);
+    let ((first_decodes, first_asset), (second_decodes, second_asset)) =
+        std::thread::scope(|scope| {
+            let start = || {
+                let mut loader = MediaLoader::new(fixture.cache(), true).with_resident_threshold(0);
+                ready.wait();
+                let asset = loader.load(&source, 8_000).unwrap();
+                assert_eq!(asset.frame_count(), 60_000);
+                assert_pcm_eq(stream(&asset).head(), &legacy(&source, 8_000)[..16_000]);
+                (loader.decoder_calls(), asset)
+            };
+            let first = scope.spawn(start);
+            let second = scope.spawn(start);
+            (first.join().unwrap(), second.join().unwrap())
+        });
+    assert_eq!(first_decodes + second_decodes, 1);
+    let first = stream(&first_asset);
+    let second = stream(&second_asset);
+    assert!(Arc::ptr_eq(first.head(), second.head()));
+    let first_window = first.prepare_window(10_000).unwrap().unwrap();
+    let second_window = second.prepare_window(10_000).unwrap().unwrap();
+    assert!(Arc::ptr_eq(&first_window, &second_window));
+    assert_eq!(
+        first_asset.retained_pcm_bytes().unwrap(),
+        (16_000 + 16_000) * 8
+    );
+    assert_eq!(
+        second_asset.retained_pcm_bytes().unwrap(),
+        first_asset.retained_pcm_bytes().unwrap()
+    );
+}
+
+#[test]
+fn open_reader_rejects_same_length_corruption_in_cached_and_unread_blocks() {
+    let fixture = Fixture::new();
+    let source = fixture.0.join("same-length.wav");
+    wave(&source, 8_000, 2, 20_001);
+    let mut loader = MediaLoader::new(fixture.cache(), true).with_resident_threshold(0);
+    let asset = loader.load(&source, 8_000).unwrap();
+    let opened = stream(&asset);
+    let mut reader = opened.blocking_reader().unwrap();
+    let mut sample = [StereoFrame::ZERO];
+    assert_eq!(reader.read_at(0, &mut sample).unwrap(), 1);
+    let mut raw = OpenOptions::new()
+        .write(true)
+        .open(cache_file(&fixture.cache(), "f32"))
+        .unwrap();
+    raw.seek(SeekFrom::Start(18_000 * 8)).unwrap();
+    raw.write_all(&[0xAA]).unwrap();
+    raw.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1))
+        .unwrap();
+    for offset in [0, 18_000] {
+        assert_eq!(
+            reader.read_at(offset, &mut sample).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            opened.prepare_window(offset).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+    let mut rebuilt = MediaLoader::new(fixture.cache(), true).with_resident_threshold(0);
+    let refreshed = rebuilt.load(&source, 8_000).unwrap();
+    assert_eq!(rebuilt.decoder_calls(), 1);
+    assert_pcm_eq(stream(&refreshed).head(), &legacy(&source, 8_000)[..16_000]);
+}
+
+#[test]
+fn replacing_complete_files_keeps_existing_reader_on_its_valid_inode() {
+    let fixture = Fixture::new();
+    let source = fixture.0.join("replace.wav");
+    wave(&source, 8_000, 2, 20_001);
+    let mut first = MediaLoader::new(fixture.cache(), true).with_resident_threshold(0);
+    let old = first.load(&source, 8_000).unwrap();
+    let mut reader = stream(&old).blocking_reader().unwrap();
+    fs::remove_file(cache_file(&fixture.cache(), "meta")).unwrap();
+    let mut second = MediaLoader::new(fixture.cache(), true).with_resident_threshold(0);
+    let replaced = second.load(&source, 8_000).unwrap();
+    assert_eq!(second.decoder_calls(), 1);
+    assert!(Arc::ptr_eq(stream(&old).head(), stream(&replaced).head()));
+    let mut sample = [StereoFrame::ZERO];
+    assert_eq!(reader.read_at(20_000, &mut sample).unwrap(), 1);
+    assert_pcm_eq(&sample, &legacy(&source, 8_000)[20_000..]);
 }
 
 #[test]
@@ -404,13 +493,13 @@ fn twenty_minute_stream_retains_under_fifty_mb_beyond_heads() {
         .prepare_window(u64::from(frames / 2))
         .unwrap()
         .unwrap();
-    let head_bytes = std::mem::size_of_val(stream.head().as_ref());
+    let head_bytes = std::mem::size_of_val(stream.head().frames());
     let retained = asset.retained_pcm_bytes().unwrap();
     let candidate = loader.largest_candidate_pcm();
     assert_eq!(asset.frame_count(), u64::from(frames));
     assert_eq!(
         retained - head_bytes,
-        std::mem::size_of_val(midpoint.as_ref())
+        std::mem::size_of_val(midpoint.frames())
     );
     assert!(retained - head_bytes < 50_000_000);
     assert!(candidate < 50_000_000);

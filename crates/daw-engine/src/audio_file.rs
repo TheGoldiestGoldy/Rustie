@@ -196,6 +196,7 @@ pub(crate) fn decode_open_file_to_chunks(
     let mut resampler = if input_rate == project_sample_rate {
         None
     } else {
+        check_chunked_resampler_workspace(input_rate, project_sample_rate)?;
         Some(
             rubato::FftFixedInOut::<f32>::new(
                 input_rate as usize,
@@ -333,6 +334,26 @@ pub(crate) fn decode_open_file_to_chunks(
         }
     }
     Ok(output_frames)
+}
+
+// Rubato rounds its chunk up to complete input/output rate-ratio units. A
+// small input packet can therefore request a huge FFT for a malformed rate.
+fn check_chunked_resampler_workspace(
+    input_rate: u32,
+    output_rate: u32,
+) -> Result<(), AudioLoadError> {
+    const MAX_FFT_FRAMES: u64 = 262_144;
+    let (mut divisor, mut remainder) = (u64::from(input_rate), u64::from(output_rate));
+    while remainder != 0 {
+        (divisor, remainder) = (remainder, divisor % remainder);
+    }
+    let input_unit = u64::from(input_rate) / divisor;
+    let output_unit = u64::from(output_rate) / divisor;
+    let chunks = 4096_u64.div_ceil(input_unit);
+    if chunks * input_unit.max(output_unit) > MAX_FFT_FRAMES {
+        return Err(AudioLoadError::InvalidSampleRate);
+    }
+    Ok(())
 }
 
 // Chunked decoding has no resident-allocation frame cap. Bound the total only
