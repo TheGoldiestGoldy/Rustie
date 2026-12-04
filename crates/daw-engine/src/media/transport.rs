@@ -33,6 +33,7 @@
 //! Arrangement, Session, export, recording and the graph itself are later
 //! integration stages; nothing in the product calls this module yet.
 
+use std::cmp::Reverse;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -100,8 +101,8 @@ pub enum FrameStatus {
     /// A PCM frame; source-boundary brackets read as zero, matching
     /// `graph.rs::read_clip_frame`.
     Valid(StereoFrame),
-    /// The position is outside the source: intentional silence.
-    OutOfRange,
+    /// Intentional boundary. Render the returned recovery tail or silence.
+    OutOfRange(StereoFrame),
     /// The source frame is missing. Render the returned fade-out or silence.
     Unavailable(StereoFrame),
 }
@@ -283,6 +284,7 @@ pub struct VoiceReader {
     // segments and reading the second segment reclaims the first.
     bracket: [Option<(i64, StereoFrame)>; 4],
     starving: bool,
+    at_boundary: bool,
     episodes: u64,
     output: Recovery,
 }
@@ -412,8 +414,12 @@ impl VoiceReader {
         self.shared
             .publish_seek(self.generation, self.retention_boundary(), direction);
         self.bracket = [None; 4];
-        self.starving = false;
-        if self.output.last.is_some() {
+        // A seek during a gap changes its position without ending it.
+        // Preserve the episode and fade until PCM or a boundary arrives.
+        if self.output.last.is_some()
+            && !self.starving
+            && (!self.at_boundary || position < self.frames)
+        {
             self.output.start();
         }
     }
@@ -443,8 +449,7 @@ impl VoiceReader {
             } else {
                 report.eof = true;
                 report.silent += 1;
-                self.intentional_silence();
-                StereoFrame::ZERO
+                self.render_boundary()
             };
             self.play_cursor = self
                 .play_cursor
@@ -465,22 +470,17 @@ impl VoiceReader {
     }
 
     /// Render one source position within the block started by `advance_to`.
-    /// Integer positions use a direct read. Fractional brackets use zero
-    /// outside the source and the shared playback Hermite interpolation.
+    /// Varispeed uses the playback Hermite calculation at every position,
+    /// with zero outside the source. Use `fill` for direct unit-rate reads.
     pub fn frame_at(&mut self, play_pos: f64) -> FrameStatus {
         if !play_pos.is_finite() || play_pos < 0.0 || play_pos as u64 >= self.frames {
-            self.intentional_silence();
-            return FrameStatus::OutOfRange;
+            return FrameStatus::OutOfRange(self.render_boundary());
         }
         let floor = play_pos.floor();
         let index = floor as i64;
         self.play_cursor = index;
         let t = (play_pos - floor) as f32;
-        let frame = if t == 0.0 {
-            self.bracket_sample(index)
-        } else {
-            self.interpolate(index, t)
-        };
+        let frame = self.interpolate(index, t);
         let output = self.render_frame(frame);
         if frame.is_some() {
             FrameStatus::Valid(output)
@@ -510,8 +510,13 @@ impl VoiceReader {
             return Some(frame);
         }
         let frame = self.sample(index)?;
-        self.bracket[slot] = Some((index, frame));
+        self.remember_frame(index, frame);
         Some(frame)
+    }
+
+    fn remember_frame(&mut self, index: i64, frame: StereoFrame) {
+        let slot = (index as usize) % self.bracket.len();
+        self.bracket[slot] = Some((index, frame));
     }
 
     fn in_source(&self, index: i64) -> bool {
@@ -520,20 +525,24 @@ impl VoiceReader {
 
     fn render_frame(&mut self, frame: Option<StereoFrame>) -> StereoFrame {
         let missing = frame.is_none();
-        if missing != self.starving {
+        if missing != self.starving || (self.at_boundary && self.output.blend.is_some()) {
             self.output.start();
-            self.episodes += u64::from(missing);
-            self.starving = missing;
         }
+        self.episodes += u64::from(missing && !self.starving);
+        self.starving = missing;
+        self.at_boundary = false;
         self.output.render(frame.unwrap_or(StereoFrame::ZERO))
     }
 
-    fn intentional_silence(&mut self) {
+    fn render_boundary(&mut self) -> StereoFrame {
+        if !self.at_boundary && !self.starving && self.output.blend.is_some() {
+            // A recovery toward valid PCM must switch targets at EOF.
+            // A starving voice is already recovering toward silence.
+            self.output.start();
+        }
         self.starving = false;
-        self.output = Recovery {
-            last: Some(StereoFrame::ZERO),
-            blend: None,
-        };
+        self.at_boundary = true;
+        self.output.render(StereoFrame::ZERO)
     }
 
     fn reset_budget(&mut self) {
@@ -561,9 +570,12 @@ impl VoiceReader {
         if offset < 0 || offset >= segment.remaining as i64 {
             return None;
         }
+        self.peek_frame(offset as usize)
+    }
+
+    fn peek_frame(&mut self, offset: usize) -> Option<StereoFrame> {
         let mut bytes = [0; 8];
-        ring_bytes(&mut self.consumer, offset as usize * 8, &mut bytes)
-            .then(|| decode_frame(&bytes))
+        ring_bytes(&mut self.consumer, offset * 8, &mut bytes).then(|| decode_frame(&bytes))
     }
 
     fn distance(&self, from: i64, to: i64) -> i64 {
@@ -583,10 +595,28 @@ impl VoiceReader {
             let take = (obsolete as usize)
                 .min(segment.remaining)
                 .min(self.reclaim_bytes / 8);
-            if take == 0 || !self.commit(take * 8) {
+            if take == 0 {
                 return Some(segment);
             }
             let direction = if self.reversed { -1 } else { 1 };
+            if !partial && take == segment.remaining {
+                // An integer read can step into the next segment without
+                // having read the overlap a subsequent bracket will need.
+                let margin = if self.reversed {
+                    BRACKET_AHEAD
+                } else {
+                    BRACKET_BEHIND
+                };
+                let begin = segment.remaining.saturating_sub(margin as usize);
+                for offset in begin..segment.remaining {
+                    if let Some(frame) = self.peek_frame(offset) {
+                        self.remember_frame(segment.start + direction * offset as i64, frame);
+                    }
+                }
+            }
+            if !self.commit(take * 8) {
+                return Some(segment);
+            }
             self.head = (take < segment.remaining).then_some(Segment {
                 start: segment.start + direction * take as i64,
                 remaining: segment.remaining - take,
@@ -674,6 +704,7 @@ struct VoiceSlot {
     reader: super::BlockingReader,
     frames: u64,
     fill: FillCursor,
+    ready_rounds: usize,
 }
 
 #[derive(Debug)]
@@ -690,6 +721,22 @@ struct ReadPlan {
     start: u64,
     take: usize,
     coverage: i64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ReadPriority {
+    Overdue(Reverse<usize>),
+    Coverage(i64),
+}
+
+impl ReadPlan {
+    fn priority(self, ready_rounds: usize, voice_count: usize) -> ReadPriority {
+        if ready_rounds >= voice_count {
+            ReadPriority::Overdue(Reverse(ready_rounds))
+        } else {
+            ReadPriority::Coverage(self.coverage)
+        }
+    }
 }
 
 impl FillCursor {
@@ -753,16 +800,20 @@ struct TransportInner {
 
 impl std::fmt::Debug for TransportInner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let voices = self
-            .voices
-            .lock()
-            .map(|voices| voices.len())
-            .unwrap_or_default();
         f.debug_struct("TransportInner")
-            .field("voices", &voices)
+            .field("voices", &self.voice_count())
             .field("fill_frames", &self.fill_frames)
             .field("ring_bytes", &self.ring_bytes)
             .finish()
+    }
+}
+
+impl TransportInner {
+    fn voice_count(&self) -> usize {
+        self.voices
+            .lock()
+            .map(|voices| voices.len())
+            .unwrap_or_default()
     }
 }
 
@@ -811,6 +862,12 @@ impl MediaTransport {
         self.inner.fill_frames
     }
 
+    /// Count registered reader slots, including retirement pending cleanup.
+    /// This diagnostic acquires the registry lock on the control thread.
+    pub fn registered_voice_count(&self) -> usize {
+        self.inner.voice_count()
+    }
+
     /// Create a voice for a streamed asset on the control thread. The voice
     /// keeps the immutable head and a direction-aware window for its offset.
     /// The worker takes the producer and blocking reader; the callback only
@@ -844,6 +901,7 @@ impl MediaTransport {
                 next: boundary,
                 failed: false,
             },
+            ready_rounds: 0,
         };
         self.inner.voices.lock().map_err(poison)?.push(slot);
         Ok((control, voice))
@@ -887,6 +945,7 @@ impl MediaTransport {
             reclaim_bytes: 0,
             bracket: [None; 4],
             starving: false,
+            at_boundary: false,
             episodes: 0,
             output: Recovery::default(),
         };
@@ -925,10 +984,8 @@ fn poison<T>(_: std::sync::PoisonError<T>) -> io::Error {
     io::Error::other("media transport registry poisoned")
 }
 
-/// The single reader thread: services the emptiest active voice first in its
-/// playback direction, verifies before and after each read through the
-/// blocking reader, and backs off when no ring needs data or a voice stops
-/// making progress.
+/// The single reader thread favors low coverage while bounding the wait
+/// for other ready voices. It backs off when no read advances a ring.
 fn reader_loop(inner: Arc<TransportInner>) {
     let mut scratch = vec![StereoFrame::ZERO; SEGMENT_FRAMES];
     let mut rotation = 0;
@@ -958,30 +1015,36 @@ fn service_voice(
     scratch: &mut [StereoFrame],
 ) -> bool {
     let count = voices.len();
-    let mut best: Option<(usize, ReadPlan)> = None;
+    let mut best: Option<(usize, ReadPlan, ReadPriority)> = None;
     for offset in 0..count {
         let index = (*rotation + offset) % count;
         let slot = &mut voices[index];
-        let Some(request) = slot.shared.request() else {
+        let plan = slot.shared.request().and_then(|request| {
+            slot.fill.plan(
+                request,
+                slot.frames as i64,
+                horizon,
+                slot.producer.producer.slots(),
+            )
+        });
+        let Some(plan) = plan else {
+            slot.ready_rounds = 0;
             continue;
         };
-        let Some(plan) = slot.fill.plan(
-            request,
-            slot.frames as i64,
-            horizon,
-            slot.producer.producer.slots(),
-        ) else {
-            continue;
-        };
-        if best.is_none_or(|(_, current)| plan.coverage < current.coverage) {
-            best = Some((index, plan));
+        // A voice seeking repeatedly can stay at zero coverage. A peer
+        // that has waited a round gets service even in that case.
+        slot.ready_rounds = slot.ready_rounds.saturating_add(1);
+        let priority = plan.priority(slot.ready_rounds, count);
+        if best.is_none_or(|(_, _, current)| priority < current) {
+            best = Some((index, plan, priority));
         }
     }
-    let Some((index, plan)) = best else {
+    let Some((index, plan, _)) = best else {
         return false;
     };
     *rotation = (index + 1) % count;
     let slot = &mut voices[index];
+    slot.ready_rounds = 0;
     let scratch = &mut scratch[..plan.take];
     let count = match slot.reader.read_at(plan.start, scratch) {
         Ok(count) if count == plan.take => count,
@@ -1000,7 +1063,7 @@ fn service_voice(
             generation == plan.generation && reverse == plan.reverse
         })
     {
-        return true;
+        return false;
     }
     let start = if plan.reverse {
         scratch.reverse();
@@ -1042,17 +1105,22 @@ impl SeamReader {
         lookback_frames: u64,
     ) -> io::Result<Self> {
         let frames = asset.source_frame_count();
-        let lookback = lookback_frames.max(1);
+        if loop_start >= frames {
+            return Err(io::Error::other(
+                "seam starts at or after the end of the source",
+            ));
+        }
         let base = loop_start
-            .saturating_sub(lookback)
+            .saturating_sub(lookback_frames.max(1))
             .saturating_sub(BRACKET_BEHIND as u64);
         let window = asset
             .prepare_window(base)?
             .ok_or_else(|| io::Error::other("seam window starts at the end of the source"))?;
         let span = window.len() as u64;
-        if span < lookback + (BRACKET_BEHIND + BRACKET_AHEAD) as u64 {
+        let last_bracket_frame = (loop_start + BRACKET_AHEAD as u64).min(frames - 1);
+        if last_bracket_frame - base >= span {
             return Err(io::Error::other(
-                "seam look-back exceeds the two-second window",
+                "seam look-back and post-wrap bracket exceed the prepared window",
             ));
         }
         Ok(Self {
@@ -1063,35 +1131,43 @@ impl SeamReader {
         })
     }
 
-    /// Sample one source frame. Out-of-range positions are intentional
-    /// silence; in-range positions outside the prepared window are
-    /// unavailable rather than wrong data.
-    pub fn sample(&self, position: f64) -> (StereoFrame, SeamStatus) {
+    /// Read one PCM frame for unit-rate playback.
+    pub fn sample_direct(&self, position: u64) -> (StereoFrame, SeamStatus) {
+        if position >= self.frames {
+            return (StereoFrame::ZERO, SeamStatus::OutOfRange);
+        }
+        self.window_frame(position as i64)
+            .map_or((StereoFrame::ZERO, SeamStatus::Unavailable), |frame| {
+                (frame, SeamStatus::Valid)
+            })
+    }
+
+    /// Use the same Hermite calculation as resident varispeed playback,
+    /// including when varispeed lands on an integer source position.
+    pub fn sample_interpolated(&self, position: f64) -> (StereoFrame, SeamStatus) {
         if !position.is_finite() || position < 0.0 || position as u64 >= self.frames {
             return (StereoFrame::ZERO, SeamStatus::OutOfRange);
         }
         let floor = position.floor();
         let fraction = (position - floor) as f32;
         let index = floor as i64;
-        let at = |frame: i64| {
-            if frame < 0 || frame as u64 >= self.frames {
-                Some(StereoFrame::ZERO)
-            } else {
-                let offset = usize::try_from(frame - self.base).ok()?;
-                self.window.get(offset).copied()
-            }
-        };
-        let sampled = if fraction == 0.0 {
-            at(index)
-        } else {
-            at(index - 1)
-                .zip(at(index))
-                .zip(at(index + 1).zip(at(index + 2)))
-                .map(|((a, b), (c, d))| hermite_frame(a, b, c, d, fraction))
-        };
+        let at = |frame| self.window_frame(frame);
+        let sampled = at(index - 1)
+            .zip(at(index))
+            .zip(at(index + 1).zip(at(index + 2)))
+            .map(|((a, b), (c, d))| hermite_frame(a, b, c, d, fraction));
         sampled.map_or((StereoFrame::ZERO, SeamStatus::Unavailable), |frame| {
             (frame, SeamStatus::Valid)
         })
+    }
+
+    fn window_frame(&self, frame: i64) -> Option<StereoFrame> {
+        if frame < 0 || frame as u64 >= self.frames {
+            Some(StereoFrame::ZERO)
+        } else {
+            let offset = usize::try_from(frame - self.base).ok()?;
+            self.window.get(offset).copied()
+        }
     }
 
     /// First source frame covered by the prepared window.
@@ -1108,6 +1184,26 @@ impl SeamReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn continually_low_coverage_cannot_outrank_an_overdue_voice() {
+        let empty = ReadPlan {
+            generation: 1,
+            reverse: false,
+            start: 0,
+            take: 16,
+            coverage: 0,
+        };
+        let covered = ReadPlan {
+            coverage: 8,
+            ..empty
+        };
+        assert!(empty.priority(1, 2) < covered.priority(1, 2));
+        // The empty voice takes one read and seeks again before it can
+        // publish. Its ready counter starts over; its peer is now overdue.
+        assert!(covered.priority(2, 2) < empty.priority(1, 2));
+        assert!(covered.priority(4, 3) < empty.priority(3, 3));
+    }
 
     #[test]
     fn seek_snapshot_rejects_partially_published_direction_change() {
