@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Private-server lifecycle probe; it does not yet verify duplex routing.
+//! Private-server regressions for duplex routing, startup and teardown.
 #![cfg(feature = "native-pipewire")]
 
 use daw_engine::{EngineCommand, GraphBuilder, NodeSpec, Source, driver_pipewire::NativeDuplex};
@@ -53,19 +53,21 @@ fn open_once(remote: &str) -> Result<(u64, Duration), String> {
     Err("no callback before deadline".into())
 }
 
-#[test]
-#[ignore = "starts a private PipeWire server; routing signal checks remain to be implemented"]
-fn private_filter_lifecycle() {
-    pipewire::init();
-    let path = std::env::temp_dir().join(format!("rusty-25b-{}", std::process::id()));
+fn private_daemon(label: &str, client_node_module: &str) -> (Daemon, std::path::PathBuf) {
+    let path = std::env::temp_dir().join(format!("rusty-25b-{}-{label}", std::process::id()));
     std::fs::create_dir(&path).unwrap();
     let config = path.join("pipewire.conf");
-    std::fs::write(&config, r#"
+    let config_text = r#"
 context.properties = { core.daemon = true core.name = rusty-private-pipewire support.dbus = false default.clock.rate = 48000 default.clock.quantum = 128 }
 context.spa-libs = { support.* = support/libspa-support }
-context.modules = [ { name = libpipewire-module-protocol-native } { name = libpipewire-module-access } { name = libpipewire-module-spa-node-factory } { name = libpipewire-module-client-node } { name = libpipewire-module-link-factory } ]
+context.modules = [ { name = libpipewire-module-protocol-native } { name = libpipewire-module-access } { name = libpipewire-module-spa-node-factory } CLIENT_NODE { name = libpipewire-module-link-factory } ]
 context.objects = [ { factory = spa-node-factory args = { factory.name = support.node.driver node.name = Dummy-Driver node.group = pipewire.dummy priority.driver = 200000 } } ]
-"#).unwrap();
+"#;
+    std::fs::write(
+        &config,
+        config_text.replace("CLIENT_NODE", client_node_module),
+    )
+    .unwrap();
     let child = Command::new("pipewire")
         .arg("-c")
         .arg(&config)
@@ -75,16 +77,61 @@ context.objects = [ { factory = spa-node-factory args = { factory.name = support
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let _daemon = Daemon(child, path.clone());
+    let daemon = Daemon(child, path.clone());
     let socket = path.join("rusty-private-pipewire");
     let deadline = Instant::now() + Duration::from_secs(3);
     while !socket.exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(socket.exists(), "private PipeWire socket did not appear");
+    (daemon, socket)
+}
+
+fn check_rejected_startup() {
+    // The core accepts clients, but cannot create the exported client node.
+    let (_daemon, socket) = private_daemon("reject", "");
+    let fd_count = || std::fs::read_dir("/proc/self/fd").unwrap().count();
+    let before = fd_count();
+    for _ in 0..3 {
+        let event_loop = MainLoopRc::new(None).unwrap();
+        let mut builder = GraphBuilder::new(48_000);
+        builder.add_node(NodeSpec::master(1));
+        let (filter, _controller, _capture, timing) = NativeDuplex::open(
+            event_loop.clone(),
+            socket.to_str().unwrap(),
+            builder.build().unwrap(),
+            128,
+            true,
+        )
+        .expect("connected remote must accept the initial asynchronous open");
+        let stop = event_loop.clone();
+        let timer = event_loop.loop_().add_timer(move |_| stop.quit());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !filter.startup_error() && Instant::now() < deadline {
+            timer
+                .update_timer(Some(Duration::from_millis(5)), None)
+                .into_result()
+                .unwrap();
+            event_loop.run();
+        }
+        assert!(filter.startup_error(), "no asynchronous filter rejection");
+        assert_eq!(filter.quantum(), 0);
+        drop(filter);
+        assert!(timing.elapsed().is_none());
+    }
+    assert_eq!(fd_count(), before);
+}
+
+#[test]
+#[ignore = "starts private PipeWire daemons"]
+fn private_filter_lifecycle() {
+    pipewire::init();
+    let (_daemon, socket) = private_daemon("duplex", "{ name = libpipewire-module-client-node }");
+    let path = socket.parent().unwrap();
     let remote = socket.to_str().unwrap();
     assert!(open_once(path.join("missing").to_str().unwrap()).is_err());
     let warmup = open_once(remote).expect("warm-up filter");
+    check_rejected_startup();
     {
         let event_loop = MainLoopRc::new(None).unwrap();
         let context = ContextRc::new(&event_loop, None).unwrap();

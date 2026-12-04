@@ -1,8 +1,35 @@
 # Rusty agent report: 2026-12-04 / Cube 25B rejected-review repairs
 
-> **Status:** Partial; stop for independent review after resolving the startup-failure fixture gap. Changes are uncommitted because this sandbox exposes `.git` read-only.
+> **Status:** The private fixture now exercises a connected remote rejecting filter startup. Independent review is pending.
 > **Workspace:** `/home/johnny/Projects/Rustie-wt/cube-25B`
 > **Agent:** Codex; provider allowance counters unavailable.
+
+## Connected-remote regression from `ee34c53`
+
+The private daemon accepts the normal protocol connection. Its configuration omits `libpipewire-module-client-node`, so it cannot create the exported client node. Three times on the same daemon, Rusty’s normal open returned a filter. Dispatching the main loop then raised `startup_error()` within the two-second deadline. Each attempt observed zero callback frames and no first-callback timestamp through filter destruction. The client file-descriptor count matched its baseline after all three attempts. The healthy daemon in the same fixture still routes stereo and supports 50 open/close cycles.
+
+The change is in the feature-gated fixture only. Retained author commands, logs, exit codes and file hashes are under `target/25b-startup-reject/`. The previous entries below describe earlier commits.
+
+## Resume entry — 2026-12-04 23:18 Lisbon
+
+Starting state verified: branch `cube/25B`, clean worktree, HEAD `ee34c53d565f2636b89ab1aa6bd71f2447acadb1`. No implementation source was changed in this continuation. The fixture still has only the missing-remote case, which fails during core connection, plus a successful connected duplex case.
+
+The exact remaining review acceptance was not achieved. I inspected the installed PipeWire 1.6.12 implementation at `/tmp/opencode/filter-1.6.12.c` and public header `/usr/include/pipewire-0.3/pipewire/filter.h`: asynchronous `pw_filter` ERROR state notification is emitted by `proxy_error`; a core `-EPIPE` instead maps to UNCONNECTED; `pw_filter_set_error` can set ERROR locally but does not demonstrate a remote-origin startup rejection. No deterministic connected-remote rejection was found that exercises the real proxy error path while this filter is before its first callback. Treat the acceptance test as unresolved rather than equating missing remote, local error injection, or teardown with it. Smallest next action: develop a private-daemon mechanism that makes the exported node's proxy receive an asynchronous error before processing starts, assert startup error/no first callback/zero quantum, and verify drop quiescence. If that cannot be induced, seek narrowly scoped independent review of the error callback semantics.
+
+Fresh requested validation on unchanged source, all exit 0:
+
+| Check | Result |
+| --- | --- |
+| Rust 1.97.0 fmt check | Passed |
+| Workspace strict Clippy, locked | Passed |
+| Xvfb workspace tests, locked | 717 passed, 0 failed, 17 ignored |
+| PipeWire feature-on strict Clippy | Passed |
+| Release `rt_no_alloc`, PipeWire enabled | 40 passed, including PipeWire buffer path |
+| Ignored private PipeWire duplex test | 1 passed; duplex, requested metadata, fixed quantum and 50-cycle lifecycle assertions; this still does not test startup ERROR |
+| Third-party notices check | Passed |
+| Base-to-HEAD `git diff --check` | Passed |
+
+No physical hardware, round-trip latency or speaker/listening acceptance was run. Since no source test closed the required gap, this candidate is not review-ready. Git metadata remains outside writable roots; no Git write was retried after the prior index-lock denial. Current post-report worktree contains only this owned report modification, and there is no new commit, push, review or integration.
 
 ## 1. What I implemented
 
