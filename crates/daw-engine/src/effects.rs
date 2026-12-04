@@ -63,6 +63,7 @@ impl KeyInputs {
 #[derive(Debug, Default)]
 pub struct EffectRack {
     units: Vec<RackUnit>,
+    input_instrument_latency: Option<usize>,
     /// Song position (frames) of the next frame, for tempo-synced LFOs.
     /// Set by [`Self::begin_block_at`], advanced by every processed frame.
     position: u64,
@@ -157,7 +158,11 @@ impl EffectRack {
                 }
             })
             .collect();
-        Self { units, position: 0 }
+        Self {
+            units,
+            position: 0,
+            input_instrument_latency: None,
+        }
     }
 
     /// Frames of delay the rack's built-in units add (LIMITER lookahead,
@@ -175,6 +180,49 @@ impl EffectRack {
             seen: 0,
             unit: EffectUnit::Live(Box::new(effect)),
         });
+    }
+
+    /// Put the instrument before all its channel effects, where Pre FX can
+    /// read the sound it produces. The compiler declares its bridge delay.
+    pub fn set_input_instrument(&mut self, effect: LivePluginEffect, latency: usize) {
+        self.add_live(effect);
+        self.units.rotate_right(1);
+        self.input_instrument_latency = Some(latency);
+    }
+
+    pub(crate) fn input_instrument_latency(&self) -> usize {
+        self.input_instrument_latency.unwrap_or(0)
+    }
+
+    /// The pre-insert signal and the processed signal, with one DSP pass.
+    #[inline]
+    pub(crate) fn process_tapped(
+        &mut self,
+        input: StereoFrame,
+        keys: &KeyInputs,
+    ) -> (StereoFrame, StereoFrame) {
+        let position = self.position;
+        self.position = position.wrapping_add(1);
+        let (pre_fx, inserts) = if self.input_instrument_latency.is_some()
+            && let Some((instrument, inserts)) = self.units.split_first_mut()
+        {
+            (instrument.unit.process(input, position), inserts)
+        } else {
+            (input, self.units.as_mut_slice())
+        };
+        let output = if keys.connected == 0 {
+            inserts
+                .iter_mut()
+                .fold(pre_fx, |frame, unit| unit.unit.process(frame, position))
+        } else {
+            inserts
+                .iter_mut()
+                .fold(pre_fx, |frame, unit| match &mut unit.unit {
+                    EffectUnit::Compressor(comp) => comp.process_keyed(frame, keys),
+                    other => other.process(frame, position),
+                })
+        };
+        (pre_fx, output)
     }
 
     /// Pick up knob edits: once per block (or per frame on the frame path).
@@ -204,26 +252,13 @@ impl EffectRack {
 
     #[inline]
     pub fn process(&mut self, input: StereoFrame) -> StereoFrame {
-        let position = self.position;
-        self.position = position.wrapping_add(1);
-        self.units
-            .iter_mut()
-            .fold(input, |frame, unit| unit.unit.process(frame, position))
+        self.process_tapped(input, &KeyInputs::default()).1
     }
 
-    /// Like [`Self::process`], but a compressor with a sidechain config whose
-    /// slot is connected detects from that key instead of its own input.
-    /// Compressors without a key, or whose source is missing, self-key.
+    /// Process this frame with external compressor keys.
     #[inline]
     pub fn process_keyed(&mut self, input: StereoFrame, keys: &KeyInputs) -> StereoFrame {
-        let position = self.position;
-        self.position = position.wrapping_add(1);
-        self.units
-            .iter_mut()
-            .fold(input, |frame, unit| match &mut unit.unit {
-                EffectUnit::Compressor(comp) => comp.process_keyed(frame, keys),
-                other => other.process(frame, position),
-            })
+        self.process_tapped(input, keys).1
     }
 
     /// Effect-list positions of compressors that want an external key.

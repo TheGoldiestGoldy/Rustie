@@ -517,6 +517,8 @@ impl Studio {
     fn automation_nodes(track: &Track) -> Vec<u32> {
         match track.kind {
             TrackKind::Midi => Self::track_midi_node(track.id).ok().into_iter().collect(),
+            TrackKind::Audio if Self::audio_uses_insert_bus(track) =>
+                Self::live_audio_bus_node(track.id).ok().into_iter().collect(),
             TrackKind::Audio => Self::track_audio_node(track.id).ok().into_iter().collect(),
             TrackKind::Group => Self::group_node(track.id).ok().into_iter().collect(),
             TrackKind::Return => Self::return_node(track.id).ok().into_iter().collect(),
@@ -547,12 +549,7 @@ impl Studio {
                 let param = match lane.target {
                     AutomationTarget::Volume => {
                         // A muted (or soloed-out) track stays silent.
-                        let audible = if track.kind == TrackKind::Group {
-                            !track.muted
-                        } else {
-                            self.project.track_audible(track)
-                        };
-                        if !audible {
+                        if !self.project.track_audible(track) {
                             continue;
                         }
                         AutomationParam::Gain
@@ -576,15 +573,14 @@ impl Studio {
                         continue;
                     }
                     AutomationTarget::DeviceParam { .. } => {
-                        let monitor = (track.kind == TrackKind::Audio)
-                            .then(|| Self::monitor_node(track.id).ok())
-                            .flatten();
+                        let nodes = if track.kind == TrackKind::Audio {
+                            [Self::track_audio_node(track.id), Self::monitor_node(track.id)]
+                                .into_iter().filter_map(Result::ok).collect()
+                        } else {
+                            Self::automation_nodes(track)
+                        };
                         self.compile_native_effect_lane(
-                            lane,
-                            Some(track.id),
-                            &track.effects,
-                            Self::automation_nodes(track).into_iter().chain(monitor),
-                            &mut curves,
+                            lane, Some(track.id), &track.effects, nodes, &mut curves,
                         );
                         continue;
                     }

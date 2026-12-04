@@ -262,7 +262,7 @@ impl Project {
     }
 
     /// Reject malformed group and return routing before a project is played.
-    /// The current UI supports flat group buses and no return feedback loops.
+    /// Group buses form an acyclic hierarchy, and returns cannot feed back.
     pub fn validate_groups(&self) -> Result<(), &'static str> {
         if self
             .tracks
@@ -275,25 +275,28 @@ impl Project {
         }
         for track in &self.tracks {
             if track.kind == TrackKind::Group
-                && (track.group_id.is_some() || !track.clips.is_empty())
+                && (!track.clips.is_empty() || !track.session_slots.is_empty())
             {
-                return Err("group buses cannot be nested or contain clips");
+                return Err("group buses cannot contain clips");
             }
-            if let Some(group) = track.group_id
-                && (track.kind == TrackKind::Group
-                    || !self
-                        .tracks
-                        .iter()
-                        .any(|parent| parent.id == group && parent.kind == TrackKind::Group))
-            {
+            if track.group_id.is_some() && self.group_of(track).is_none() {
                 return Err("track references a missing or invalid group bus");
             }
-            if track.kind == TrackKind::Return
-                && (track.group_id.is_some()
-                    || !track.clips.is_empty()
-                    || !track.session_slots.is_empty())
+            if track.kind == TrackKind::Group
+                && self
+                    .group_ancestors(track)
+                    .any(|parent| parent.id == track.id)
             {
-                return Err("return channels cannot contain clips or belong to groups");
+                return Err("group routing contains a cycle");
+            }
+            if (track.kind == TrackKind::Return
+                && (!track.clips.is_empty() || !track.session_slots.is_empty()))
+                || (matches!(track.kind, TrackKind::Return | TrackKind::Master)
+                    && track.group_id.is_some())
+            {
+                return Err(
+                    "return channels cannot contain clips, and returns and master cannot belong to groups",
+                );
             }
             if matches!(track.kind, TrackKind::Return | TrackKind::Master)
                 && !track.sends.is_empty()
@@ -312,15 +315,92 @@ impl Project {
                 }
             }
         }
+        self.validate_input_taps()
+    }
+
+    /// Includes every return edge, even if its send gain is zero. Master
+    /// capture never feeds a track monitor, so it adds no dependency.
+    pub fn routing_reaches(&self, from: u64, to: u64, extra: &[(u64, u64)]) -> bool {
+        let mut pending = vec![from];
+        let mut visited = std::collections::HashSet::new();
+        while let Some(id) = pending.pop() {
+            if id == to {
+                return true;
+            }
+            if !visited.insert(id) {
+                continue;
+            }
+            if let Some(track) = self.tracks.iter().find(|track| track.id == id) {
+                pending.extend(track.group_id);
+                if matches!(
+                    track.kind,
+                    TrackKind::Audio | TrackKind::Midi | TrackKind::Group
+                ) {
+                    pending.extend(self.returns().map(|track| track.id));
+                }
+            }
+            pending.extend(
+                self.tracks
+                    .iter()
+                    .filter_map(|track| match track.input_tap {
+                        Some(AudioInputTap::Track { track_id, .. }) if track_id == id => {
+                            Some(track.id)
+                        }
+                        _ => None,
+                    }),
+            );
+            pending.extend(
+                extra
+                    .iter()
+                    .filter_map(|&(source, target)| (source == id).then_some(target)),
+            );
+        }
+        false
+    }
+
+    pub fn validate_input_taps(&self) -> Result<(), &'static str> {
+        for track in &self.tracks {
+            if track.input_tap.is_some() && track.kind != TrackKind::Audio {
+                return Err("only audio tracks can select a track input");
+            }
+            if let Some(AudioInputTap::Track { track_id, .. }) = track.input_tap
+                && self.routing_reaches(track.id, track_id, &[])
+            {
+                return Err("track input routing contains a cycle");
+            }
+        }
         Ok(())
     }
 
-    /// A group bus is allowed to own MIDI/audio tracks, never another group.
+    /// The immediate parent bus of an audio, MIDI, or group track.
     pub fn group_of(&self, track: &Track) -> Option<&Track> {
         let id = track.group_id?;
         self.tracks
             .iter()
             .find(|candidate| candidate.id == id && candidate.kind == TrackKind::Group)
+    }
+
+    /// Walk from the immediate parent to the outermost bus. Bound the walk
+    /// so invalid, not-yet-validated project data cannot loop indefinitely.
+    pub fn group_ancestors(&self, track: &Track) -> impl Iterator<Item = &Track> {
+        std::iter::successors(self.group_of(track), |group| self.group_of(group))
+            .take(self.tracks.len())
+    }
+
+    /// Ctrl-click toggles one channel in the solo set. A plain click isolates
+    /// that channel, or clears solo when it is already the only soloed channel.
+    pub fn toggle_track_solo(&mut self, id: u64, additive: bool) {
+        let Some(track) = self.tracks.iter().find(|track| track.id == id) else {
+            return;
+        };
+        let enable = !track.solo || (!additive && self.tracks.iter().any(|t| t.id != id && t.solo));
+        for track in &mut self.tracks {
+            if track.id == id {
+                track.solo = enable;
+            } else if !additive {
+                track.solo = false;
+            }
+        }
     }
 
     /// Children of a soloed group are audible; soloing one child suppresses
@@ -339,15 +419,25 @@ impl Project {
                 .any(|t| t.kind == TrackKind::Return && t.solo);
             return !track.muted && (!any_return_solo || track.solo);
         }
-        let parent = self.group_of(track);
-        if track.muted || parent.is_some_and(|group| group.muted) {
+        if track.muted || self.group_ancestors(track).any(|group| group.muted) {
             return false;
         }
         let any_solo = self
             .tracks
             .iter()
             .any(|t| t.solo && t.kind != TrackKind::Return);
-        !any_solo || track.solo || parent.is_some_and(|group| group.solo)
+        !any_solo
+            || track.solo
+            || self.group_ancestors(track).any(|group| group.solo)
+            || (track.kind == TrackKind::Group
+                && self
+                    .tracks
+                    .iter()
+                    .filter(|source| source.solo)
+                    .any(|source| {
+                        self.group_ancestors(source)
+                            .any(|group| group.id == track.id)
+                    }))
     }
 
     /// A return is soloed and no other track is: tracks and groups stop
@@ -394,11 +484,7 @@ impl Project {
     }
 
     pub fn pre_fader_send_audible(&self, track: &Track) -> bool {
-        if track.kind == TrackKind::Group {
-            !track.muted
-        } else {
-            self.track_audible(track)
-        }
+        self.track_audible(track)
     }
 
     /// Keep return channels below every other track (the Arrangement shows
@@ -497,7 +583,7 @@ pub struct Track {
     pub session_slots: std::collections::BTreeMap<u64, Clip>,
     pub volume: f32,
     pub pan: f32,
-    /// Optional routing to a non-nested group bus; old projects omit this.
+    /// Optional routing to a group bus; old projects omit this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_id: Option<u64>,
     /// Session mixer state. Defaults preserve pre-mute/solo JSON projects.
@@ -518,6 +604,9 @@ pub struct Track {
     pub record_input_id: Option<String>,
     #[serde(default, skip_serializing_if = "RecordInputChannels::is_default")]
     pub record_input_channels: RecordInputChannels,
+    /// Stereo graph source. When set, physical input settings are dormant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tap: Option<AudioInputTap>,
     /// Isolated CLAP/VST3 inserts, in signal order. Bundle/class and optional
     /// opaque native state survive save/reopen, subject to plugin format
     /// support. On a MIDI track the first insert is the instrument and any
@@ -554,6 +643,20 @@ pub struct Track {
     /// `pre_fader` is persisted for the dedicated tap slice.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sends: Vec<TrackSend>,
+}
+
+/// The position of a track's recording source in its signal chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrackTapStage {
+    PreFx,
+    PostFx,
+    PostMixer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioInputTap {
+    Track { track_id: u64, stage: TrackTapStage },
+    Master,
 }
 
 /// One track's feed into a shared return channel.
@@ -867,6 +970,7 @@ impl Track {
             record_input: None,
             record_input_id: None,
             record_input_channels: RecordInputChannels::default(),
+            input_tap: None,
             live_inserts: Vec::new(),
             instrument: None,
             automation: Vec::new(),
@@ -1115,6 +1219,10 @@ pub struct AudioClip {
     /// Defaults to zero for projects saved before the beta editor.
     #[serde(default)]
     pub source_offset_frames: u64,
+    /// Sub-tick placement relative to the Arrangement clip start. A time
+    /// offset keeps the placement when the project's output rate changes.
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub placement_offset_ns: i64,
     /// Linear non-destructive clip gain. 1.0 = source unchanged.
     #[serde(default = "audio_unity_gain")]
     pub gain: f32,
@@ -1140,6 +1248,10 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+fn is_zero_i64(value: &i64) -> bool {
+    *value == 0
+}
+
 impl AudioClip {
     pub const PITCH_RANGE_ST: f32 = 24.0;
     pub const FINE_RANGE_CENTS: f32 = 50.0;
@@ -1150,6 +1262,7 @@ impl AudioClip {
             source,
             warped: false,
             source_offset_frames: 0,
+            placement_offset_ns: 0,
             gain: 1.0,
             fade_in_ms: 0,
             fade_out_ms: 0,
@@ -1294,6 +1407,117 @@ mod tests {
         p.tracks[1].group_id = Some(1);
         p.tracks[0].group_id = Some(2);
         assert!(p.validate_groups().is_err());
+    }
+
+    #[test]
+    fn nested_groups_validate_and_keep_only_the_selected_solo_path() {
+        let mut project = Project::new("Nested groups", Tempo::default());
+        let outer = Track::new(1, "Beat", TrackKind::Group);
+        let mut inner = Track::new(2, "Drums", TrackKind::Group);
+        inner.group_id = Some(1);
+        let mut kick = Track::new(3, "Kick", TrackKind::Midi);
+        kick.group_id = Some(2);
+        let mut snare = Track::new(4, "Snare", TrackKind::Audio);
+        snare.group_id = Some(2);
+        let bass = Track::new(5, "Bass", TrackKind::Midi);
+        let reverb = Track::new(6, "A Return", TrackKind::Return);
+        inner.sends.push(TrackSend {
+            return_id: 6,
+            level: 0.5,
+            pre_fader: true,
+        });
+        project.tracks = vec![outer, inner, kick, snare, bass, reverb];
+
+        assert!(project.validate_groups().is_ok());
+        let saved = serde_json::to_string(&project).unwrap();
+        assert_eq!(serde_json::from_str::<Project>(&saved).unwrap(), project);
+        let audible = |p: &Project| {
+            p.tracks
+                .iter()
+                .map(|t| p.track_audible(t))
+                .collect::<Vec<_>>()
+        };
+        project.toggle_track_solo(3, false);
+        assert_eq!(audible(&project), [true, true, true, false, false, true]);
+        project.toggle_track_solo(1, false);
+        assert_eq!(audible(&project), [true, true, true, true, false, true]);
+        project.tracks[0].muted = true;
+        assert_eq!(audible(&project), [false, false, false, false, false, true]);
+        assert_eq!(
+            project.send_gain(&project.tracks[1], &project.tracks[1].sends[0]),
+            0.0
+        );
+
+        project.tracks[0].group_id = Some(2);
+        assert_eq!(
+            project.validate_groups(),
+            Err("group routing contains a cycle")
+        );
+        project.tracks[0].group_id = Some(1);
+        assert_eq!(
+            project.validate_groups(),
+            Err("group routing contains a cycle")
+        );
+    }
+
+    #[test]
+    fn tap_input_rejects_group_and_return_feedback_and_reserves_missing_source_ids() {
+        let mut project = Project::new("Track taps", Tempo::default());
+        let mut input = Track::new(1, "Input", TrackKind::Audio);
+        input.group_id = Some(2);
+        let group = Track::new(2, "Bus", TrackKind::Group);
+        let ret = Track::new(3, "Return", TrackKind::Return);
+        let tap = |track_id| {
+            Some(AudioInputTap::Track {
+                track_id,
+                stage: TrackTapStage::PostMixer,
+            })
+        };
+        project.tracks = vec![input, group, ret];
+        for source in [1, 2, 3] {
+            project.tracks[0].input_tap = tap(source);
+            assert_eq!(
+                project.validate_groups(),
+                Err("track input routing contains a cycle")
+            );
+        }
+        project.tracks[0].input_tap = Some(AudioInputTap::Master);
+        assert!(project.validate_groups().is_ok());
+        project.tracks[0].input_tap = tap(99);
+        assert!(project.validate_groups().is_ok());
+        assert_eq!(project.next_object_id(), Some(100));
+    }
+
+    #[test]
+    fn exclusive_and_additive_solo_share_the_same_channel_set() {
+        let mut project = Project::new("Solo", Tempo::default());
+        project.tracks = vec![
+            Track::new(1, "Bass", TrackKind::Midi),
+            Track::new(2, "Drums", TrackKind::Audio),
+            Track::new(3, "Verb", TrackKind::Return),
+        ];
+        let solos = |p: &Project| {
+            p.tracks
+                .iter()
+                .filter(|t| t.solo)
+                .map(|t| t.id)
+                .collect::<Vec<_>>()
+        };
+        project.toggle_track_solo(1, false);
+        assert!(project.track_audible(&project.tracks[2]));
+        project.toggle_track_solo(3, true);
+        assert_eq!(solos(&project), vec![1, 3]);
+        project.toggle_track_solo(1, true);
+        assert_eq!(solos(&project), vec![3]);
+        assert!(project.direct_outputs_cut());
+        project.toggle_track_solo(2, true);
+        project.toggle_track_solo(2, false);
+        assert_eq!(solos(&project), vec![2]);
+        project.toggle_track_solo(1, false);
+        project.toggle_track_solo(99, false);
+        assert_eq!(solos(&project), vec![1]);
+        project.toggle_track_solo(1, false);
+        assert!(solos(&project).is_empty());
     }
 
     #[test]

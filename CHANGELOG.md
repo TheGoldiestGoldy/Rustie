@@ -1,5 +1,17 @@
 # Changelog
 
+## 4 December 2026: Stereo track-input recording (launch 08A)
+
+- Audio tracks can monitor and record another track at Pre FX, Post FX, or
+  Post Mixer, or capture the master mix. WAV takes use the graph's latency
+  compensation and retain their sample-aligned position when reopened.
+
+## 4 December 2026: Nested mixer groups (launch 08A)
+
+- Group buses can route into other groups. Arrangement fold arrows hide or
+  reveal descendants without changing playback. Group moves reject routing
+  cycles, and solo follows the selected channel through its parent buses.
+
 - Launch 07A: Arrangement lanes for FILTER resonance and BITCRUSHER wet, with graph-local ramps and manual fallback.
 
 ## 3 December 2026: Stable native device IDs (launch 07A checkpoint)
