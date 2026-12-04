@@ -49,3 +49,38 @@ Read the current policy, 25A restart task and preserved audit. Preserve this wor
 ## Resume handoff
 
 Blocked at Git staging, Codex, 2026-12-04 00:31 WET. Subscription usage and reset times unknown. Worktree, branch, starting/current SHA, dirty paths, checks, failure and next action are above. The external brief and ledger are outside assigned writable paths; coordinator must copy this checkpoint. Initial independent review predates this continuation; no fresh review, merge, push, installation, or device acceptance occurred. No tests remain running. Preserve source, commit through authorized writable Git metadata, verify clean status and base-to-HEAD diff, then arrange independent review. Owner hardware/listening and later integration gates remain open.
+
+### Reconciled checkpoint — 2026-12-04 00:37 WET
+
+The preceding report records the original attempt, not the current Git state. The supervisor preserved its four files in commit `a421d96725d6643d8448a8fbb128bfd0ba53ad09` on `cube/25A`; the worktree was clean at this continuation's start. `sha256sum -c target/25a-tested-source.sha256` passed for both source files and `Cargo.lock`. The original attempt's execution records confirm exit 0 for focused tests (3 passed), fmt, strict Clippy, release allocation tests (38 passed), and the Mesa EGL-selected workspace run (714 passed, 17 ignored). These checks were run on the matching source; no new source edits were made here.
+
+`git diff --check d514f0f7a5e2978269291fa7417e00b32e06c4ae HEAD` now exits 0. The exact requested workspace command was rerun on this checkpoint and again exited 1: the test binaries reported 714 passed, 0 failed, 17 ignored, but `xvfb-run` reported `kill: (13) - No such process`. The log is `target/25a-reconciled-workspace.log`; the original failed run, diagnostics and successful process-local Mesa EGL run remain in the logs listed above. The exact unmodified workspace command is therefore still a failed gate, not a passing one.
+
+Next: resolve the Xvfb environment and rerun the exact requested workspace command; preserve both failures and the successful EGL-selected result. Commit this reconciliation report only where the existing Git metadata is writable, verify clean status and the base-to-final-HEAD whitespace check, then stop for fresh independent review. The callback measurement is not audible onset; native PipeWire, durable identity, hardware and listening acceptance remain open. No push, merge, installation, hardware probe, or independent review occurred during this continuation. Subscription usage and reset are unknown; the coordinator owns the external brief and ledger.
+
+Staging this report with `git add -- docs/agent-reports/2026-12-04-cube-25a-validation.md` exited 128: `/home/johnny/Projects/Rustie/.git/worktrees/cube-25A/index.lock` is on a read-only file system. The report remains the sole modified path; HEAD remains the preserved checkpoint. No commit was possible in this sandbox.
+
+### Supervisor recovery — 2026-12-04 01:40 WET
+
+The owner assigned the parent brief to OpenCode GPT-6 Astra. Both prior 25A
+wrapper/child identities were verified dead and a fresh scoped process scan
+found no remaining writer. The coordinator retains 25A's blocked ownership;
+24B is active and prevents the idle-only checkpoint-resume transition.
+
+At `a421d96725d6643d8448a8fbb128bfd0ba53ad09`,
+`sha256sum -c target/25a-tested-source.sha256` independently matched the driver,
+allocation test and lockfile. Original `item.completed` execution records in
+`25A-5bfe9b4cefd44ae0a16348f46b8ebe7c/stdout.log` confirm exit 0 for focused tests
+(3), fmt, strict Clippy, release allocation tests (38) and the Mesa EGL-selected
+workspace command (714 passed, 17 ignored). These are inspected prior results,
+not fresh test runs. The base-to-working-tree whitespace check also passed.
+
+The accepted workspace environment uses the already successful process-local
+Mesa EGL selection; the failed unmodified Xvfb runs above remain historical
+failures, not passing gates. The current task handoff now explicitly records this
+replacement and source-bound evidence reuse. No test was weakened and no system
+graphics configuration changed. This report is the only changed file during
+supervisor recovery. Preserve it in a clean commit, then recover through the
+existing coordinator after its active attempt finishes and obtain independent
+exact-commit review. Source integration and all full native-backend,
+hardware/listening acceptance remain pending. Subscription counters/reset unknown.
