@@ -46,6 +46,23 @@ UI / control thread
   Arrangement, Session, waveform drawing, recording and export still use the
   existing application paths until the later integration stages.
 
+- Launch 24C adds the per-voice read-ahead transport. `MediaTransport` owns one
+  normal-priority reader thread and each voice's SPSC ring (two seconds of
+  source frames, allocated on the control thread). Segments carry a
+  generation tag and first-frame index; a voice publishes its retention
+  boundary and seek generation, so data from an in-flight read that finished
+  after a seek is discarded instead of played. Forward voices buffer ascending
+  frames, reverse voices descending ones, so the frames a voice finishes with
+  always sit at the reclaimable front. The reader services the emptiest voice
+  first through the checksummed blocking reader and backs a voice off until it
+  seeks again when its cache fails validation. Starvation counts one episode
+  per gap, recovers through a fade whose adjacent-sample step stays within
+  -40 dBFS (64 frames minimum, longer only when full-scale recovery requires
+  it), and intentional silence at true source boundaries never counts. The
+  audio-thread consumer is lock-free and allocation-free; cleanup per render
+  block is bounded. Loop seams sample a prepared two-second window (look-back
+  plus post-wrap) without disturbing a live cursor. Playback wiring, Settings
+  budget, recording/export and the paced 32-track run are later stages.
 - Lock-free `rtrb` single producer/single consumer command queue capacity **1,024**.
 - Fixed pending staging capacity **1,024** commands (UI actions, live MIDI and Session events; Arrangement events use the sequencer instead), **64** simultaneous linear gain ramps. Overflow of either queue shows as DROPPED in the status bar.
 - Node routing graph with up to **64** nodes and declared latency delay buffers; calculated PDC does **not** prove correct external plugin latency handling.
