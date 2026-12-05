@@ -122,6 +122,9 @@ mod native {
         bad_rate: AtomicU64,
         callback_observed: AtomicBool,
         startup_error: AtomicU64,
+        invalid_output: AtomicBool,
+        #[cfg(feature = "rt-guard")]
+        allocation_violation: AtomicBool,
     }
 
     /// Preallocated processing used by the PipeWire callback.
@@ -280,14 +283,16 @@ mod native {
         unsafe fn dequeue_output(
             port: *mut c_void,
             bytes: u32,
-        ) -> Option<(Self, ptr::NonNull<f32>)> {
+        ) -> Result<Option<(Self, ptr::NonNull<f32>)>, ()> {
             // SAFETY: the caller supplies the live output port on its RT thread.
-            let buffer = unsafe { Self::dequeue(port)? };
+            let Some(buffer) = (unsafe { Self::dequeue(port) }) else {
+                return Ok(None);
+            };
             if let Some(samples) = buffer.output(bytes) {
-                Some((buffer, samples))
+                Ok(Some((buffer, samples)))
             } else {
                 std::mem::forget(buffer);
-                None
+                Err(())
             }
         }
 
@@ -340,6 +345,23 @@ mod native {
     }
 
     unsafe extern "C" fn process(data: *mut c_void, position: *mut spa::sys::spa_io_position) {
+        // SAFETY: the event table receives live filter userdata and its current clock.
+        let run = || unsafe { process_callback(data, position) };
+        #[cfg(feature = "rt-guard")]
+        {
+            let before = assert_no_alloc::violation_count();
+            assert_no_alloc::assert_no_alloc(run);
+            if !data.is_null() && assert_no_alloc::violation_count() != before {
+                // SAFETY: PipeWire retains the userdata until the callback returns.
+                let state = unsafe { &*data.cast::<CallbackData>() };
+                state.allocation_violation.store(true, Ordering::Release);
+            }
+        }
+        #[cfg(not(feature = "rt-guard"))]
+        run();
+    }
+
+    unsafe fn process_callback(data: *mut c_void, position: *mut spa::sys::spa_io_position) {
         if data.is_null() || position.is_null() {
             return;
         }
@@ -371,6 +393,9 @@ mod native {
             // SAFETY: all ports belong to the live filter on its RT thread.
             unsafe { PortBuffer::dequeue(port) }
         });
+        if state.invalid_output.load(Ordering::Relaxed) {
+            return;
+        }
         let Some(size) = usize::try_from(clock.duration)
             .ok()
             .filter(|size| (1..=MAX_DUPLEX_FRAMES).contains(size))
@@ -382,7 +407,15 @@ mod native {
         let bytes = (size * size_of::<f32>()) as u32;
         let output = [left_out, right_out].map(|port| {
             // SAFETY: these are live output ports on the filter's RT thread.
-            unsafe { PortBuffer::dequeue_output(port, bytes) }
+            match unsafe { PortBuffer::dequeue_output(port, bytes) } {
+                Ok(buffer) => buffer,
+                Err(()) => {
+                    // Report the invalid mapping to the control thread. Later
+                    // callbacks leave the output pool alone until the filter is closed.
+                    state.invalid_output.store(true, Ordering::Release);
+                    None
+                }
+            }
         });
         let input_samples = input.each_ref().map(|buffer| {
             buffer
@@ -499,6 +532,9 @@ mod native {
                 bad_rate: AtomicU64::new(0),
                 callback_observed: AtomicBool::new(false),
                 startup_error: AtomicU64::new(0),
+                invalid_output: AtomicBool::new(false),
+                #[cfg(feature = "rt-guard")]
+                allocation_violation: AtomicBool::new(false),
             });
             let socket = UnixStream::connect(remote)
                 .map_err(|e| format!("PipeWire remote connection failed: {e}"))?;
@@ -595,6 +631,17 @@ mod native {
         /// True when PipeWire reports an asynchronous filter startup error.
         pub fn startup_error(&self) -> bool {
             unsafe { (*self.data).startup_error.load(Ordering::Acquire) != 0 }
+        }
+        /// A mapped output was invalid. The control thread should close the filter.
+        pub fn invalid_output(&self) -> bool {
+            // SAFETY: the filter retains its callback data until destruction.
+            unsafe { (*self.data).invalid_output.load(Ordering::Acquire) }
+        }
+        #[cfg(feature = "rt-guard")]
+        #[doc(hidden)]
+        pub fn allocation_violation(&self) -> bool {
+            // SAFETY: the filter retains its callback data until destruction.
+            unsafe { (*self.data).allocation_violation.load(Ordering::Acquire) }
         }
         /// Current PipeWire filter state, queried on the owning control thread.
         pub fn state(&self) -> i32 {

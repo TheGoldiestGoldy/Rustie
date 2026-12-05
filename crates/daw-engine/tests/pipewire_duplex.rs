@@ -11,6 +11,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "rt-guard")]
+#[global_allocator]
+static ALLOCATOR: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
+
+fn check_filter_buffer_health(filter: &NativeDuplex) {
+    assert!(!filter.invalid_output(), "invalid PipeWire output mapping");
+    #[cfg(feature = "rt-guard")]
+    assert!(
+        !filter.allocation_violation(),
+        "allocation or deallocation in the PipeWire process trampoline"
+    );
+}
+
 struct Daemon(Child, std::path::PathBuf);
 impl Drop for Daemon {
     fn drop(&mut self) {
@@ -55,6 +68,7 @@ fn open_once(
                     filter.quantum()
                 ));
             }
+            check_filter_buffer_health(&filter);
             return Ok((filter.quantum(), first));
         }
     }
@@ -127,6 +141,7 @@ fn check_rejected_startup() {
         assert!(filter.startup_error(), "no asynchronous filter rejection");
         assert!(!filter.callback_observed());
         assert_eq!(filter.quantum(), 0);
+        check_filter_buffer_health(&filter);
         drop(filter);
         assert!(timing.elapsed().is_none());
     }
@@ -203,6 +218,7 @@ fn check_oversized_quantum() {
     }
     assert!(sink_data.oversized_callbacks.load(Relaxed) >= before + 3);
     assert_eq!(sink_data.oversized_nonzero.load(Relaxed), 0);
+    check_filter_buffer_health(&filter);
     println!("oversized fixture: 4096-frame callbacks, no nonzero output reached the sink");
 }
 
@@ -379,6 +395,7 @@ fn private_filter_lifecycle() {
         };
         assert!(blocks >= 3, "only {blocks} nonzero stereo output blocks");
         assert!(!filter.incompatible_rate());
+        check_filter_buffer_health(&filter);
         println!("private duplex: distinct stereo captured; {blocks} nonzero stereo output blocks");
         drop(filter);
         drop(sink);
