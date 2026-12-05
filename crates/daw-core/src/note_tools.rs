@@ -135,7 +135,7 @@ fn selected_indices(notes: &[MidiNote], selection: Option<&BTreeSet<usize>>) -> 
         .collect()
 }
 
-fn quantize_target(tick: i64, grid: i64, swing_percent: u8) -> i64 {
+fn quantize_target(tick: i64, grid: i64, swing_percent: u8, earliest: i64) -> i64 {
     let grid = grid.max(1);
     let tick = tick.max(0);
     let cell = tick / grid;
@@ -145,11 +145,17 @@ fn quantize_target(tick: i64, grid: i64, swing_percent: u8) -> i64 {
         let shift = if index % 2 == 1 { offset } else { 0 };
         index.saturating_mul(grid).saturating_add(shift).max(0)
     };
-    [cell.saturating_sub(1).max(0), cell, cell.saturating_add(1)]
-        .map(target_at)
-        .into_iter()
-        .min_by_key(|target| tick.abs_diff(*target))
-        .unwrap_or(tick)
+    [
+        cell.saturating_sub(1).max(0),
+        cell,
+        cell.saturating_add(1),
+        cell.saturating_add(2),
+    ]
+    .map(target_at)
+    .into_iter()
+    .filter(|&target| target >= earliest)
+    .min_by_key(|target| tick.abs_diff(*target))
+    .unwrap_or(tick)
 }
 
 pub fn ticks_for_ms(ms: f32, bpm: f64) -> i64 {
@@ -285,10 +291,29 @@ pub fn quantize_at_tempo(
     settings: QuantizeSettings,
     tempo_at: impl Fn(i64) -> f64,
 ) {
+    quantize_on_grid(notes, selection, settings, 0, tempo_at);
+}
+
+/// Quantize clip-local notes against a shared grid. `clip_offset` is the
+/// clip's start on that grid, and the tempo lookup takes a clip-local tick.
+pub fn quantize_on_grid(
+    notes: &mut [MidiNote],
+    selection: Option<&BTreeSet<usize>>,
+    settings: QuantizeSettings,
+    clip_offset: i64,
+    tempo_at: impl Fn(i64) -> f64,
+) {
+    let clip_offset = clip_offset.max(0);
     let strength = f64::from(settings.strength_percent.min(100)) / 100.0;
     let mut rng = settings.seed;
     let mut quantized = |tick: i64| {
-        let target = quantize_target(tick, settings.grid_ticks, settings.swing_percent);
+        let target = quantize_target(
+            tick.saturating_add(clip_offset),
+            settings.grid_ticks,
+            settings.swing_percent,
+            clip_offset,
+        )
+        .saturating_sub(clip_offset);
         let displacement = (target.saturating_sub(tick) as f64 * strength).round() as i64;
         let approached = tick.saturating_add(displacement);
         let humanize = ticks_for_ms(settings.humanize_after_ms.abs(), tempo_at(approached));
@@ -812,6 +837,20 @@ mod tests {
             },
         );
         assert_eq!(swung[0].start.ticks(), 1_200);
+    }
+
+    #[test]
+    fn shared_grid_respects_swing_phase_and_the_clip_start() {
+        let mut notes = [note(60, 109, 1_100)];
+        let settings = QuantizeSettings {
+            grid_ticks: PPQ,
+            swing_percent: 75,
+            part: QuantizePart::Both,
+            ..Default::default()
+        };
+        quantize_on_grid(&mut notes, None, settings, PPQ / 2, |_| 120.0);
+        assert_eq!(notes[0].start.ticks(), 3 * PPQ / 4);
+        assert_eq!(note_end(&notes[0]) + PPQ / 2, 2 * PPQ);
     }
 
     #[test]

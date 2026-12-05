@@ -260,15 +260,19 @@ impl Studio {
                 if !roll.notes.contains_key(&id) {
                     return false;
                 }
-                let other_starts: BTreeSet<_> = roll
-                    .notes_of(id.clip)
-                    .filter(|(other, _)| *other != id)
-                    .map(|(_, note)| {
-                        (
-                            note.start.ticks().saturating_sub(roll.clip_offset(id.clip)),
-                            note.pitch,
-                        )
-                    })
+                let Some(Clip {
+                    kind: ClipKind::Midi(midi),
+                    ..
+                }) = self.piano_clip(id.clip)
+                else {
+                    return false;
+                };
+                let other_starts: BTreeSet<_> = midi
+                    .notes
+                    .iter()
+                    .enumerate()
+                    .filter(|&(index, _)| index != id.index)
+                    .map(|(_, note)| (note.start, note.pitch))
                     .collect();
                 patches.insert(
                     id.clip,
@@ -276,9 +280,7 @@ impl Studio {
                         indices: vec![id.index],
                         output: output
                             .into_iter()
-                            .filter(|note| {
-                                !other_starts.contains(&(note.start.ticks(), note.pitch))
-                            })
+                            .filter(|note| !other_starts.contains(&(note.start, note.pitch)))
                             .collect(),
                     },
                 );
@@ -427,7 +429,7 @@ impl Studio {
             );
             let notes = &mut patch.output;
             match tool {
-                PianoTool::Quantize(prefs) => note_tools::quantize_at_tempo(
+                PianoTool::Quantize(prefs) => note_tools::quantize_on_grid(
                     notes,
                     None,
                     QuantizeSettings {
@@ -439,6 +441,7 @@ impl Studio {
                         tempo_bpm: tempo,
                         seed: id,
                     },
+                    roll.clip_offset(id),
                     tempo_at,
                 ),
                 PianoTool::Legato => note_tools::legato(notes, None),
@@ -1193,6 +1196,25 @@ mod piano_tool_tests {
     }
 
     #[test]
+    fn drawing_and_quantize_share_the_grid_when_a_clip_starts_off_grid() {
+        let mut studio = studio_with_open_clips();
+        studio.piano_grid = PianoGrid::Quarter;
+        studio.project.tracks[1].clips[0].start = MusicalTime::from_ticks(PPQ / 2);
+        let roll = open_roll(&studio);
+        assert_eq!(roll.placement_tick(PPQ / 4, PPQ), None);
+        assert_eq!(roll.placement_tick(3 * PPQ / 4, PPQ), Some(PPQ / 2));
+        assert_eq!(roll.placement_tick(5 * PPQ / 4, PPQ), Some(PPQ / 2));
+        studio.select_note(FIRST, false);
+        studio.select_note(SECOND, true);
+        assert!(studio.apply_piano_edit(
+            &roll,
+            PianoEdit::Transform(PianoTool::Quantize(PianoQuantizePrefs::default()))
+        ));
+        assert_eq!(studio.piano_note(FIRST).unwrap().start.ticks(), 0);
+        assert_eq!(studio.piano_note(SECOND).unwrap().start.ticks(), PPQ / 2);
+    }
+
+    #[test]
     fn ghost_notes_are_visible_context_without_editable_ids() {
         let mut studio = studio_with_open_clips();
         let roll = open_roll(&studio);
@@ -1218,6 +1240,31 @@ mod piano_tool_tests {
         assert_eq!(studio.project, before);
         observe_frame(&mut studio);
         assert!(!studio.history.can_undo());
+    }
+
+    #[test]
+    fn session_ghosts_align_at_slot_zero_and_exclude_arrangement_clips() {
+        let mut studio = studio_with_open_clips();
+        studio.view = View::Session;
+        let track = &mut studio.project.tracks[0];
+        let mut active = track.clips[0].clone();
+        active.id = 40;
+        active.start = MusicalTime::from_ticks(3 * PPQ);
+        let mut ghost = active.clone();
+        ghost.id = 41;
+        ghost.start = MusicalTime::from_ticks(7 * PPQ);
+        track.session_slots.insert(1, active.clone());
+        track.session_slots.insert(2, ghost);
+        studio.piano_show_ghosts = true;
+        let roll = studio.piano_roll(&active);
+        let ghosts = studio.piano_ghost_notes(&roll, roll.span);
+        assert_eq!(ghosts.len(), 3);
+        assert_eq!(ghosts[0].start.ticks(), 109);
+        assert_eq!(roll.clip_ids(), BTreeSet::from([40]));
+        assert!(!studio.apply_piano_edit(
+            &roll,
+            PianoEdit::Delete(BTreeSet::from([PianoNoteId { clip: 41, index: 0 },]))
+        ));
     }
 
     #[test]

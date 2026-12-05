@@ -98,6 +98,22 @@ impl PianoRoll {
         self.clip_offset(self.active)
     }
 
+    fn placement_tick(&self, roll_tick: i64, grid: i64) -> Option<i64> {
+        let offset = self.active_offset();
+        if roll_tick < offset {
+            return None;
+        }
+        let snapped = (roll_tick / grid) * grid;
+        // A clip may start between grid lines. The first usable line is
+        // ahead of its boundary if snapping down would go before it.
+        let snapped = if snapped < offset {
+            snapped.saturating_add(grid)
+        } else {
+            snapped
+        };
+        Some(snapped.saturating_sub(offset))
+    }
+
     fn clip_ids(&self) -> BTreeSet<u64> {
         self.clips.iter().map(|clip| clip.id).collect()
     }
@@ -267,10 +283,10 @@ impl Studio {
         daw_core::chord_name(&notes)
     }
 
-    /// Context from other Arrangement clips, plotted in song time. This
-    /// list never supplies note IDs, widgets, velocity stems or edit targets.
+    /// Arrangement ghosts follow song time. Session ghosts share the active
+    /// slot's local tick zero. Neither view creates editable note IDs here.
     fn piano_ghost_notes(&self, roll: &PianoRoll, through: i64) -> Vec<MidiNote> {
-        if !self.piano_show_ghosts || self.view != View::Arrangement {
+        if !self.piano_show_ghosts {
             return Vec::new();
         }
         let active_track = self.clip_track_id(roll.active);
@@ -286,8 +302,18 @@ impl Studio {
             if !visible {
                 continue;
             }
-            for clip in &track.clips {
-                let offset = clip.start.ticks().saturating_sub(roll.origin);
+            let arrangement = self.view == View::Arrangement;
+            let clips = track
+                .clips
+                .iter()
+                .filter(|_| arrangement)
+                .chain(track.session_slots.values().filter(|_| !arrangement));
+            for clip in clips {
+                let offset = if arrangement {
+                    clip.start.ticks().saturating_sub(roll.origin)
+                } else {
+                    0
+                };
                 if editing.contains(&clip.id)
                     || offset >= through
                     || offset.saturating_add(clip.duration.ticks()) <= 0
@@ -326,62 +352,60 @@ impl Studio {
                     "VELOCITY COLOR",
                     "Use brighter, warmer note colors for higher velocities.",
                 );
-            if self.view == View::Arrangement {
-                ui.separator();
-                ui.checkbox(&mut self.piano_show_ghosts, "Ghost notes")
-                    .help(
-                        "GHOST NOTES",
-                        "Show other MIDI clips in gray. Ghost notes cannot be selected or edited.",
-                    );
-                if ui
-                    .selectable_label(self.piano_ghost_tracks.is_none(), "Follow active track")
-                    .help(
-                        "ACTIVE TRACK",
-                        "Show other clips on the active clip's track.",
-                    )
-                    .clicked()
-                {
-                    self.piano_ghost_tracks = None;
-                }
-                ui.menu_button("Choose tracks", |ui| {
-                    let active = self.selected_clip.and_then(|clip| self.clip_track_id(clip));
-                    let tracks: BTreeSet<_> = self
-                        .piano_ghost_tracks
-                        .clone()
-                        .unwrap_or_else(|| active.into_iter().collect());
-                    for track in self
-                        .project
-                        .tracks
-                        .iter()
-                        .filter(|track| track.kind == TrackKind::Midi)
-                    {
-                        let mut on = tracks.contains(&track.id);
-                        if ui
-                            .checkbox(&mut on, &track.name)
-                            .help(
-                                "GHOST TRACK",
-                                "Show this track's other MIDI clips in the background.",
-                            )
-                            .changed()
-                        {
-                            let selected = self
-                                .piano_ghost_tracks
-                                .get_or_insert_with(|| tracks.clone());
-                            if on {
-                                selected.insert(track.id);
-                            } else {
-                                selected.remove(&track.id);
-                            }
-                            self.piano_show_ghosts = true;
-                        }
-                    }
-                })
-                .response
+            ui.separator();
+            ui.checkbox(&mut self.piano_show_ghosts, "Ghost notes")
                 .help(
-                    "GHOST TRACKS",
-                    "Choose which MIDI tracks provide ghost notes.",
+                    "GHOST NOTES",
+                    "Show other MIDI clips in gray. Ghost notes cannot be selected or edited.",
                 );
+            if ui
+                .selectable_label(self.piano_ghost_tracks.is_none(), "Follow active track")
+                .help(
+                    "ACTIVE TRACK",
+                    "Show other clips on the active clip's track.",
+                )
+                .clicked()
+            {
+                self.piano_ghost_tracks = None;
             }
+            ui.menu_button("Choose tracks", |ui| {
+                let active = self.selected_clip.and_then(|clip| self.clip_track_id(clip));
+                let tracks: BTreeSet<_> = self
+                    .piano_ghost_tracks
+                    .clone()
+                    .unwrap_or_else(|| active.into_iter().collect());
+                for track in self
+                    .project
+                    .tracks
+                    .iter()
+                    .filter(|track| track.kind == TrackKind::Midi)
+                {
+                    let mut on = tracks.contains(&track.id);
+                    if ui
+                        .checkbox(&mut on, &track.name)
+                        .help(
+                            "GHOST TRACK",
+                            "Show this track's other MIDI clips in the background.",
+                        )
+                        .changed()
+                    {
+                        let selected = self
+                            .piano_ghost_tracks
+                            .get_or_insert_with(|| tracks.clone());
+                        if on {
+                            selected.insert(track.id);
+                        } else {
+                            selected.remove(&track.id);
+                        }
+                        self.piano_show_ghosts = true;
+                    }
+                }
+            })
+            .response
+            .help(
+                "GHOST TRACKS",
+                "Choose which MIDI tracks provide ghost notes.",
+            );
         })
         .response
         .help(
@@ -554,7 +578,7 @@ impl Studio {
                      for grid in PIANO_GRIDS {
                         ui.selectable_value(&mut self.piano_grid, grid, grid.label());
                     }
-                }).response.help("GRID", "Notes snap to this step when you draw or move them.");
+                }).response.help("GRID", "Draw on this grid or use it as the move increment.");
             ui.label(egui::RichText::new("LENGTH").font(eg_mono(9.0)).color(EG_ASH));
             egui::ComboBox::from_id_salt("piano_length")
                 .selected_text(egui::RichText::new(self.piano_note_length.label()).font(eg_mono(11.0)))
@@ -1090,16 +1114,15 @@ impl Studio {
                 }
                 if canvas_response.clicked()
                     && let Some(pos) = canvas_response.interact_pointer_pos() {
-                         let x = pos.x - x_of(roll.active_offset());
+                        let raw = ((pos.x - origin) / px_beat * PPQ as f32).floor() as i64;
                         let row = ((pos.y - rect.top() - PIANO_RULER_H) / PIANO_ROW_H).floor() as usize;
-                        if x >= 0.0 && pos.y >= pinned_top + PIANO_RULER_H
+                        if pos.y >= pinned_top + PIANO_RULER_H
                             && pos.y >= rect.top() + PIANO_RULER_H
                             && let Some(&pitch) = rows.get(row)
-                             && (self.piano_stamp.is_some() || !self.scale_lock || scale.contains_midi_note(pitch))
+                            && let Some(tick) = roll.placement_tick(raw, quantum)
+                            && (self.piano_stamp.is_some() || !self.scale_lock || scale.contains_midi_note(pitch))
                         {
-                            let raw = (x / px_beat * PPQ as f32).floor() as i64;
-                            let tick = (raw.max(0) / quantum) * quantum;
-                             action = Some(self.draw_or_stamp_note(clip, scale, pitch, tick));
+                            action = Some(self.draw_or_stamp_note(clip, scale, pitch, tick));
                         }
                     }
             });
