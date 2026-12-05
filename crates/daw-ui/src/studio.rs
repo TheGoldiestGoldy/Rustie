@@ -10,12 +10,13 @@ use std::{
 
 use daw_core::model::{AudioInputTap, TrackTapStage};
 use daw_core::{
-    AudioClip, BuiltinEffect, BuiltinEffectKind, BuiltinInstrument, COMMON_CONTROLLERS, Clip,
-    ClipKind, ControllerLane, ControllerPoint, ControllerTarget, DEFAULT_PRESET, DRUM_PADS,
-    DRUM_RACK_BANK, DrumPad, DrumRackState, InstrumentCategory, InstrumentPreset, MidiClip,
-    MidiNote, MusicalTime, PPQ, PRESETS, PitchClass, Project, ProjectSnapshot, SAMPLER_BANK,
-    SampleRef, SamplerState, ScaleDefinition, ScaleMode, Tempo, TimeSignature, Track, TrackKind,
-    load_project_bytes, resolve_preset,
+    ArpeggioPattern, AudioClip, BuiltinEffect, BuiltinEffectKind, BuiltinInstrument,
+    COMMON_CONTROLLERS, Clip, ClipKind, ControllerLane, ControllerPoint, ControllerTarget,
+    DEFAULT_PRESET, DRUM_PADS, DRUM_RACK_BANK, DrumPad, DrumRackState, FlamDirection,
+    InstrumentCategory, InstrumentPreset, MidiClip, MidiNote, MusicalTime, PPQ, PRESETS,
+    PitchClass, Project, ProjectSnapshot, QuantizePart, QuantizeSettings, RandomizeOptions,
+    SAMPLER_BANK, SampleRef, SamplerState, ScaleDefinition, ScaleMode, StrumDirection, Tempo,
+    TimeSignature, Track, TrackKind, load_project_bytes, resolve_preset,
 };
 use daw_engine::{
     ArrangementSchedule, ArrangementSequencer, AudioDriver, DriverConfig, DrumRackHandle,

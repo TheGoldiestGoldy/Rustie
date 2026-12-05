@@ -299,7 +299,11 @@ impl Studio {
         let ClipKind::Midi(midi) = &clip.kind else { return None };
         let mut edit: Option<PianoEdit> = None;
         let lane_kind = self.piano_lane;
-        let tools_inline = ui.available_width() >= LANE_TOOLS_INLINE_MIN_WIDTH;
+        // The lane can be inside a horizontally scrollable editor, so its
+        // local available width may exceed the actual window. Use the content
+        // viewport for the inline/menu decision or narrow windows get the
+        // supposedly compact layout only after scrolling.
+        let tools_inline = ui.ctx().content_rect().width() >= LANE_TOOLS_INLINE_MIN_WIDTH;
 
         // ---- resize grip
         let (grip, grip_response) = ui.allocate_exact_size(

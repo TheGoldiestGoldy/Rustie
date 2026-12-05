@@ -50,6 +50,18 @@ enum PianoEdit {
     /// Replace (or, when empty, remove) one controller lane.
     Controller(ControllerLane),
     Duplicate(usize),
+    Quantize(QuantizeSettings),
+    Legato,
+    ScaleLength(i64, i64),
+    Strum(i64, StrumDirection, f32),
+    Flam(usize, i64, u8, FlamDirection),
+    Arpeggiate(i64, u8, ArpeggioPattern),
+    Chop(usize),
+    Reverse,
+    Invert(u8),
+    Transpose(i32, ScaleDefinition),
+    Randomize(RandomizeOptions),
+    Glue,
 }
 
 /// Notes whose rectangles a rubber band touches.
@@ -113,6 +125,23 @@ impl Studio {
             ui.label(egui::RichText::new(format!("{:02} NOTES", (0..notes.len()).filter(|&index| shown(index)).count()))
                 .font(eg_mono(9.5)).color(EG_ASH))
                 .help("NOTES", "Number of notes in this clip.");
+            let chord_notes = if self.piano_selection.is_empty() {
+                let first_start = notes.iter().map(|note| note.start).min();
+                notes.iter()
+                    .filter(|note| Some(note.start) == first_start)
+                    .copied()
+                    .collect::<Vec<_>>()
+            } else {
+                self.piano_selection
+                    .iter()
+                    .filter_map(|&index| notes.get(index).copied())
+                    .collect::<Vec<_>>()
+            };
+            if let Some(name) = daw_core::chord_name(&chord_notes) {
+                ui.label(egui::RichText::new(format!("CHORD {name}"))
+                    .font(eg_mono(9.5)).color(EG_EMBER))
+                    .help("CHORD", "Detected from selected notes, or notes at the first event time.");
+            }
             ui.add_space(EG_GRID);
             ui.label(egui::RichText::new("SCALE").font(eg_mono(9.0)).color(EG_ASH));
             egui::ComboBox::from_id_salt("piano_root")
@@ -166,6 +195,75 @@ impl Studio {
                         ui.selectable_value(&mut self.piano_note_length, grid, grid.label());
                     }
                 }).response.help("NOTE LENGTH", "Length of new notes you draw.");
+            ui.add_space(EG_GRID);
+            ui.menu_button("NOTE TOOLS ▾", |ui| {
+                ui.set_min_width(220.0);
+                let tempo_bpm = self.project.tempo_map.tempo_at(MusicalTime::ZERO)
+                    .map(|tempo| tempo.bpm()).unwrap_or(120.0);
+                if ui.button("QUANTIZE SELECTION").help("QUANTIZE", "Move selected note starts to GRID with full strength.").clicked() {
+                    action = Some(PianoEdit::Quantize(QuantizeSettings {
+                        grid_ticks: self.piano_grid.ticks(),
+                        part: QuantizePart::Both,
+                        tempo_bpm,
+                        ..Default::default()
+                    }));
+                    ui.close();
+                }
+                if ui.button("LEGATO").help("LEGATO", "Make each selected note end at the next selected note.").clicked() {
+                    action = Some(PianoEdit::Legato);
+                    ui.close();
+                }
+                if ui.button("LENGTH ×2").help("DOUBLE LENGTH", "Double the length of selected notes.").clicked() {
+                    action = Some(PianoEdit::ScaleLength(2, 1));
+                    ui.close();
+                }
+                if ui.button("LENGTH ×½").help("HALF LENGTH", "Halve the length of selected notes.").clicked() {
+                    action = Some(PianoEdit::ScaleLength(1, 2));
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("STRUM DOWN · 60 ms").help("STRUM", "Offset selected notes in pitch order.").clicked() {
+                    let ticks = (tempo_bpm * PPQ as f64 * 0.060 / 60.0).round() as i64;
+                    action = Some(PianoEdit::Strum(ticks, StrumDirection::Down, 1.0));
+                    ui.close();
+                }
+                if ui.button("FLAM · 2").help("FLAM", "Add two grace notes before each selected note.").clicked() {
+                    action = Some(PianoEdit::Flam(2, self.piano_grid.ticks() / 4, 50, FlamDirection::Before));
+                    ui.close();
+                }
+                if ui.button("ARPEGGIATE UP").help("ARPEGGIATE", "Rewrite selected notes as an ascending arpeggio.").clicked() {
+                    action = Some(PianoEdit::Arpeggiate(self.piano_grid.ticks(), 75, ArpeggioPattern::Up));
+                    ui.close();
+                }
+                if ui.button("CHOP ×4").help("CHOP", "Split selected notes into four equal pieces.").clicked() {
+                    action = Some(PianoEdit::Chop(4));
+                    ui.close();
+                }
+                if ui.button("REVERSE").help("REVERSE", "Reverse selected notes inside their time span.").clicked() {
+                    action = Some(PianoEdit::Reverse);
+                    ui.close();
+                }
+                if ui.button("INVERT AROUND C4").help("INVERT", "Mirror selected pitches around MIDI note 60.").clicked() {
+                    action = Some(PianoEdit::Invert(60));
+                    ui.close();
+                }
+                if ui.button("TRANSPOSE IN KEY · +1").help("SCALE TRANSPOSE", "Move selected notes up one degree in the active scale.").clicked() {
+                    action = Some(PianoEdit::Transpose(1, scale));
+                    ui.close();
+                }
+                if ui.button("RANDOMIZE VELOCITY · ±8").help("RANDOMIZE", "Apply seeded, bounded velocity variation to selected notes.").clicked() {
+                    action = Some(PianoEdit::Randomize(RandomizeOptions {
+                        velocity_amount: 8,
+                        seed: 0,
+                        ..Default::default()
+                    }));
+                    ui.close();
+                }
+                if ui.button("GLUE").help("GLUE", "Merge touching or overlapping selected notes of the same pitch.").clicked() {
+                    action = Some(PianoEdit::Glue);
+                    ui.close();
+                }
+            }).response.help("MIDI TOOLS", "Quantize, reshape and transform the selected MIDI notes.");
             ui.add_space(EG_GRID);
             self.clip_groove_section(ui, clip);
         });
@@ -646,6 +744,8 @@ impl Studio {
             });
         }
         if let Some(action) = action {
+            let selected = self.piano_selection.clone();
+            let selection = (!selected.is_empty()).then_some(selected);
             let Some(target) = self.project.tracks.iter_mut()
                 .flat_map(|track| track.all_clips_mut())
                 .find(|c| c.id == clip.id) else { return };
@@ -712,12 +812,40 @@ impl Studio {
                         self.piano_selection = [edited.notes.len() - 1].into_iter().collect();
                     }
                 }
+                PianoEdit::Quantize(settings) => daw_core::quantize(&mut edited.notes, selection.as_ref(), *settings),
+                PianoEdit::Legato => daw_core::legato(&mut edited.notes, selection.as_ref()),
+                PianoEdit::ScaleLength(numerator, denominator) => {
+                    daw_core::scale_length(&mut edited.notes, selection.as_ref(), *numerator, *denominator)
+                }
+                PianoEdit::Strum(delay, direction, curve) => {
+                    daw_core::strum(&mut edited.notes, selection.as_ref(), *delay, *direction, *curve)
+                }
+                PianoEdit::Flam(count, spacing, decay, direction) => {
+                    daw_core::flam(&mut edited.notes, selection.as_ref(), *count, *spacing, *decay, *direction)
+                }
+                PianoEdit::Arpeggiate(rate, gate, pattern) => {
+                    daw_core::arpeggiate(&mut edited.notes, selection.as_ref(), *rate, *gate, *pattern, 0)
+                }
+                PianoEdit::Chop(pieces) => daw_core::chop(&mut edited.notes, selection.as_ref(), *pieces),
+                PianoEdit::Reverse => daw_core::reverse(&mut edited.notes, selection.as_ref()),
+                PianoEdit::Invert(centre) => daw_core::invert(&mut edited.notes, selection.as_ref(), *centre),
+                PianoEdit::Transpose(degrees, scale) => {
+                    daw_core::transpose_in_scale(&mut edited.notes, selection.as_ref(), *degrees, *scale)
+                }
+                PianoEdit::Randomize(options) => {
+                    daw_core::randomize(&mut edited.notes, selection.as_ref(), *options)
+                }
+                PianoEdit::Glue => daw_core::glue_adjacent(&mut edited.notes, selection.as_ref()),
             }
             let touched = match action {
                 PianoEdit::Move(index, ..) | PianoEdit::Resize(index, _) => Some(index),
                 PianoEdit::Add(..) | PianoEdit::Duplicate(_) => self.piano_selected,
                 PianoEdit::Delete(_) | PianoEdit::DeleteMany(_) | PianoEdit::Velocity(..)
-                | PianoEdit::Velocities(_) | PianoEdit::Controller(_) => None,
+                | PianoEdit::Velocities(_) | PianoEdit::Controller(_) | PianoEdit::Quantize(_)
+                | PianoEdit::Legato | PianoEdit::ScaleLength(..) | PianoEdit::Strum(..)
+                | PianoEdit::Flam(..) | PianoEdit::Arpeggiate(..) | PianoEdit::Chop(_)
+                | PianoEdit::Reverse | PianoEdit::Invert(_) | PianoEdit::Transpose(..)
+                | PianoEdit::Randomize(_) | PianoEdit::Glue => None,
             };
             let end = clip_ticks_after_note_edit(target.duration.ticks(),
                 touched.and_then(|index| edited.notes.get(index)));
