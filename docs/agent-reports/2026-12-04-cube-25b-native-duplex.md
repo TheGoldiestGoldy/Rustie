@@ -21,7 +21,7 @@ This is an engine-only repair; no GUI changed and no screenshot was produced. Th
 
 ## 3. Verification
 
-All commands below used Rust `1.97.0` and the worktree-local target directory unless stated otherwise. The fresh workspace run passed 717 tests with 0 failures and 17 ignored tests.
+All commands below used Rust `1.97.0` and the worktree-local target directory unless stated otherwise. The fresh workspace run passed 717 tests with 0 failures and 17 ignored tests (authoritative count: 104+5+204+4+1+1+3+6+2+2+1+2+2+38+10+3+6+2+321 = 717 passed, 17 ignored).
 
 | Check | Exact command or procedure | Observed result |
 | --- | --- | --- |
@@ -45,20 +45,23 @@ No physical audio, speaker output, round-trip latency, hardware routing, or list
 - The private fixture is isolated from the session's default audio server, but it does not qualify physical-device behavior.
 - The independent review that rejected `d61141b` must be repeated against the repaired checkpoint. No independent review, merge, publish, installation, or CI result is claimed here.
 - PipeWire development headers/pkg-config files, `pipewire`, `pw-dump`, `pw-link`, and libclang remain feature-on Linux build/test prerequisites.
+- `docs/DEPENDENCIES.md` now documents the optional `pipewire` 0.10.1 / libspa 0.10.1 MIT dependency behind the `native-pipewire` feature flag (reviewer finding: previously absent from the dependency inventory).
+- The source manifest `target/25b-final-review/source.sha256` was regenerated to bind all owned source paths to `ffe9e68`.
 
 ## 5. What remains: next priorities
 
-1. Run a fresh exact-commit independent review of the repair, including the repeated unsupported-quantum lifecycle and existing invalid-output latch.
-2. If approved, integrate only after the current merge candidate is recreated and its gates rerun.
+1. Re-adopt clean `ffe9e68` through the coordinator's guarded `resume-checkpoint` workflow with the amended report and DEPENDENCIES.md, then obtain a fresh exact-commit independent review.
+2. If approved, recheck `gh pr view 74`, current `main`, checks and merge tree; push `cube/25B` normally, mark the draft PR ready, and merge only through the protected PR path.
 3. Keep application-driver wiring, stable device identity, multichannel routing, XRUN reporting, physical audio, and listening trials in their later owner-gated stages.
 
 ## 6. Git state and deliverables
 
-- Branch: `cube/25B`.
+- Branch: `cube/25B`, clean at `ffe9e68`.
 - Starting checkpoint: `50630f4123510adfd69034ec334f10c3b65ff4ba`.
-- Committed: Yes, source repair is in the starting checkpoint; this report correction is the only post-checkpoint change. Pushed: No. Merged: No. Installed: No.
-- Changed files in the repair checkpoint: `crates/daw-engine/src/driver_pipewire.rs`, `crates/daw-engine/tests/pipewire_duplex.rs`, and this report. The report correction is currently the sole dirty path; committing it is pending writable shared Git metadata.
+- Committed: No — `docs/DEPENDENCIES.md` and this report are uncommitted pending this handoff. Pushed: No. Merged: No. Installed: No.
+- Changed files (uncommitted): `docs/DEPENDENCIES.md` (added PipeWire/libspa MIT optional-dependency entry), `docs/agent-reports/2026-12-04-cube-25b-native-duplex.md` (authoritative test count, DEPENDENCIES.md fix, source manifest regeneration).
 - No Cargo.lock, dependency notice, feature manifest, or unrelated worktree path changed.
+- Source manifest `target/25b-final-review/source.sha256` regenerated for `ffe9e68` plus the two changed paths above.
 - No screenshots or external artifacts were produced. No secrets or private host paths were added to the report.
 
 ## 7. Next-agent handoff
