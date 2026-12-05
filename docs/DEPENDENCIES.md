@@ -327,4 +327,3 @@ System libraries are resolved dynamically from the Linux distribution and are no
 | OpenGL implementation (normally Mesa on Linux) | System implementation; Mesa is primarily MIT | System dynamic graphics library reached through eframe/glutin | https://www.mesa3d.org/ |
 | GNU C Library and math library (glibc: libc, libm, ld-linux) | LGPL-2.1-or-later | System dynamic C runtime used by Rust std and the libc crate | https://www.gnu.org/software/libc/ |
 | GNU Compiler Collection runtime (libgcc_s) | GPL-3.0-or-later WITH GCC-exception-3.1 | System dynamic unwinding runtime linked by the Rust toolchain | https://gcc.gnu.org/ |
-| PipeWire `pipewire` 0.10.1 / libspa 0.10.1 | MIT | Optional, feature-gated behind `native-pipewire`; not compiled into default binaries | https://pipewire.org/ |
