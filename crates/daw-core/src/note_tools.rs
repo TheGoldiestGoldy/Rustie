@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Deterministic, allocation-free-per-operation note editing primitives.
+//! Deterministic note editing on the control thread.
 //!
 //! The UI owns selection and undo state; this module owns the musical math so
 //! every piano-roll tool can be tested without constructing an egui context.
@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 
 use crate::{MidiNote, MusicalTime, PPQ, ScaleDefinition};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum QuantizePart {
     #[default]
     Starts,
@@ -75,6 +75,18 @@ pub enum ChordKind {
 }
 
 impl ChordKind {
+    pub const ALL: [Self; 9] = [
+        Self::Major,
+        Self::Minor,
+        Self::Diminished,
+        Self::Augmented,
+        Self::Sus2,
+        Self::Sus4,
+        Self::Major7,
+        Self::Minor7,
+        Self::Dominant7,
+    ];
+
     pub const fn intervals(self) -> &'static [u8] {
         match self {
             Self::Major => &[0, 4, 7],
@@ -89,7 +101,7 @@ impl ChordKind {
         }
     }
 
-    const fn label(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
             Self::Major => "major",
             Self::Minor => "minor",
@@ -125,35 +137,135 @@ fn selected_indices(notes: &[MidiNote], selection: Option<&BTreeSet<usize>>) -> 
 
 fn quantize_target(tick: i64, grid: i64, swing_percent: u8) -> i64 {
     let grid = grid.max(1);
-    let cell = tick.max(0).div_euclid(grid);
-    let swing = (i64::from(swing_percent.clamp(0, 100)) - 50) as f64 / 100.0;
-    let offset = if cell % 2 == 1 {
-        (grid as f64 * swing).round() as i64
-    } else {
-        0
+    let tick = tick.max(0);
+    let cell = tick / grid;
+    let swing = f64::from(i16::from(swing_percent.min(75)) - 50) / 100.0;
+    let offset = (grid as f64 * swing).round() as i64;
+    let target_at = |index: i64| {
+        let shift = if index % 2 == 1 { offset } else { 0 };
+        index.saturating_mul(grid).saturating_add(shift).max(0)
     };
-    let candidate = cell * grid + offset;
-    let next_cell = cell + 1;
-    let next_offset = if next_cell % 2 == 1 {
-        (grid as f64 * swing).round() as i64
+    [cell.saturating_sub(1).max(0), cell, cell.saturating_add(1)]
+        .map(target_at)
+        .into_iter()
+        .min_by_key(|target| tick.abs_diff(*target))
+        .unwrap_or(tick)
+}
+
+pub fn ticks_for_ms(ms: f32, bpm: f64) -> i64 {
+    (f64::from(ms.max(0.0)) * bpm.max(0.0) * PPQ as f64 / 60_000.0).round() as i64
+}
+
+pub fn note_end(note: &MidiNote) -> i64 {
+    note.start.ticks().saturating_add(note.duration.ticks())
+}
+
+pub fn shift_note(note: &mut MidiNote, ticks: i64, pitch: i16) {
+    note.start = MusicalTime::from_ticks(
+        note.start
+            .ticks()
+            .saturating_add(ticks)
+            .clamp(0, i64::MAX - 1),
+    );
+    note.pitch = pitch.clamp(0, 127) as u8;
+}
+
+pub fn duplicate_offset<'a>(notes: impl Iterator<Item = &'a MidiNote>) -> i64 {
+    let (start, end) = notes.fold((i64::MAX, 0), |(start, end), note| {
+        (start.min(note.start.ticks()), end.max(note_end(note)))
+    });
+    end.saturating_sub(start).max(0)
+}
+
+pub fn velocity_percent(percent: u8) -> u8 {
+    clamp_velocity(f32::from(percent.min(100)) * 127.0 / 100.0)
+}
+
+pub fn clamp_velocity(value: f32) -> u8 {
+    if value.is_finite() {
+        value.round().clamp(1.0, 127.0) as u8
     } else {
-        0
-    };
-    let next = next_cell * grid + next_offset;
-    if (tick - candidate).abs() <= (tick - next).abs() {
-        candidate.max(0)
-    } else {
-        next.max(0)
+        100
     }
+}
+
+/// Move every velocity by the same amount, each clamped on its own.
+pub fn velocities_offset<Id: Copy>(base: &[(Id, u8)], delta: f32) -> Vec<(Id, u8)> {
+    base.iter()
+        .map(|&(id, velocity)| (id, clamp_velocity(f32::from(velocity) + delta)))
+        .collect()
+}
+
+pub fn velocities_scaled<Id: Copy>(base: &[(Id, u8)], factor: f32) -> Vec<(Id, u8)> {
+    base.iter()
+        .map(|&(id, velocity)| (id, clamp_velocity(f32::from(velocity) * factor.max(0.0))))
+        .collect()
+}
+
+/// Straight line in time from `from` (earliest note) to `to` (latest).
+pub fn velocities_ramp<Id: Copy>(notes: &[(Id, i64)], from: u8, to: u8) -> Vec<(Id, u8)> {
+    let first = notes.iter().map(|note| note.1).min().unwrap_or(0);
+    let last = notes.iter().map(|note| note.1).max().unwrap_or(0);
+    let span = last.saturating_sub(first).max(1) as f32;
+    notes
+        .iter()
+        .map(|&(id, tick)| {
+            let fraction = tick.saturating_sub(first) as f32 / span;
+            (
+                id,
+                clamp_velocity(f32::from(from) + (f32::from(to) - f32::from(from)) * fraction),
+            )
+        })
+        .collect()
+}
+
+pub fn velocities_random<Id: Copy>(ids: &[Id], lo: u8, hi: u8, seed: u64) -> Vec<(Id, u8)> {
+    let (lo, hi) = (lo.min(hi).clamp(1, 127), lo.max(hi).clamp(1, 127));
+    let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
+    let span = u64::from(hi - lo) + 1;
+    ids.iter()
+        .map(|&id| {
+            // xorshift64*; the same seed gives the same values.
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let random = state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33;
+            (id, lo + (random % span) as u8)
+        })
+        .collect()
+}
+
+/// Compress (`factor < 1`) or expand (`factor > 1`) around the average.
+pub fn velocities_contrast<Id: Copy>(base: &[(Id, u8)], factor: f32) -> Vec<(Id, u8)> {
+    if base.is_empty() {
+        return Vec::new();
+    }
+    let average = base.iter().map(|pair| f32::from(pair.1)).sum::<f32>() / base.len() as f32;
+    base.iter()
+        .map(|&(id, velocity)| {
+            (
+                id,
+                clamp_velocity(average + (f32::from(velocity) - average) * factor),
+            )
+        })
+        .collect()
 }
 
 fn deterministic_offset(rng: &mut u64, amount: i64) -> i64 {
     if amount <= 0 {
         return 0;
     }
-    *rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
-    let span = amount.saturating_mul(2).saturating_add(1) as u64;
-    (*rng % span) as i64 - amount
+    let span = (amount as u64) * 2 + 1;
+    (i128::from(next_random(rng) % span) - i128::from(amount)) as i64
+}
+
+fn next_random(state: &mut u64) -> u64 {
+    // SplitMix64, including a well-defined stream for seed zero.
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut bits = *state;
+    bits = (bits ^ (bits >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    bits = (bits ^ (bits >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    bits ^ (bits >> 31)
 }
 
 /// Quantize selected note starts, ends, or both. The humanize value is in
@@ -163,50 +275,58 @@ pub fn quantize(
     selection: Option<&BTreeSet<usize>>,
     settings: QuantizeSettings,
 ) {
-    let strength = f64::from(settings.strength_percent.clamp(0, 100)) / 100.0;
-    let ticks_per_ms = settings.tempo_bpm.max(0.000_001) * PPQ as f64 / 60_000.0;
-    let humanize_ticks =
-        (f64::from(settings.humanize_after_ms.abs()) * ticks_per_ms).round() as i64;
+    quantize_at_tempo(notes, selection, settings, |_| settings.tempo_bpm);
+}
+
+/// Like [`quantize`], with the local tempo looked up at each note endpoint.
+pub fn quantize_at_tempo(
+    notes: &mut [MidiNote],
+    selection: Option<&BTreeSet<usize>>,
+    settings: QuantizeSettings,
+    tempo_at: impl Fn(i64) -> f64,
+) {
+    let strength = f64::from(settings.strength_percent.min(100)) / 100.0;
     let mut rng = settings.seed;
+    let mut quantized = |tick: i64| {
+        let target = quantize_target(tick, settings.grid_ticks, settings.swing_percent);
+        let displacement = (target.saturating_sub(tick) as f64 * strength).round() as i64;
+        let approached = tick.saturating_add(displacement);
+        let humanize = ticks_for_ms(settings.humanize_after_ms.abs(), tempo_at(approached));
+        approached.saturating_add(deterministic_offset(&mut rng, humanize))
+    };
     for (index, note) in notes.iter_mut().enumerate() {
         if !is_selected(selection, index) {
             continue;
         }
         let start = note.start.ticks();
-        let end = start.saturating_add(note.duration.ticks().max(1));
-        let start_target = quantize_target(start, settings.grid_ticks, settings.swing_percent);
-        let end_target = quantize_target(end, settings.grid_ticks, settings.swing_percent);
-        let start_delta = match settings.part {
-            QuantizePart::Ends => 0,
-            QuantizePart::Starts | QuantizePart::Both => {
-                ((start_target - start) as f64 * strength).round() as i64
-                    + deterministic_offset(&mut rng, humanize_ticks)
-            }
+        let new_start = match settings.part {
+            QuantizePart::Ends => start,
+            _ => quantized(start).clamp(0, i64::MAX - 1),
         };
-        let end_delta = match settings.part {
-            QuantizePart::Starts => 0,
-            QuantizePart::Ends | QuantizePart::Both => {
-                ((end_target - end) as f64 * strength).round() as i64
-                    + deterministic_offset(&mut rng, humanize_ticks)
-            }
+        let length = match settings.part {
+            QuantizePart::Starts => note.duration.ticks(),
+            _ => quantized(note_end(note)).saturating_sub(new_start).max(1),
         };
-        let new_start = start.saturating_add(start_delta).max(0);
-        let new_end = end
-            .saturating_add(end_delta)
-            .max(new_start.saturating_add(1));
         note.start = MusicalTime::from_ticks(new_start);
-        note.duration = MusicalTime::from_ticks(new_end - new_start);
+        note.duration = MusicalTime::from_ticks(length);
     }
 }
 
-/// Make each selected note end at the next selected note's start.
+/// Make each selected note end at the next distinct selected onset.
 pub fn legato(notes: &mut [MidiNote], selection: Option<&BTreeSet<usize>>) {
     let mut indices = selected_indices(notes, selection);
-    indices.sort_by_key(|&index| (notes[index].start, notes[index].pitch, index));
-    for pair in indices.windows(2) {
-        let start = notes[pair[0]].start.ticks();
-        let next = notes[pair[1]].start.ticks();
-        notes[pair[0]].duration = MusicalTime::from_ticks((next - start).max(1));
+    indices.sort_by_key(|&index| notes[index].start);
+    let mut next = None;
+    let mut onset = None;
+    for index in indices.into_iter().rev() {
+        let start = notes[index].start.ticks();
+        if onset != Some(start) {
+            next = onset;
+            onset = Some(start);
+        }
+        if let Some(end) = next {
+            notes[index].duration = MusicalTime::from_ticks(end.saturating_sub(start));
+        }
     }
 }
 
@@ -242,7 +362,7 @@ pub fn scale_length(
     }
 }
 
-/// Offset selected notes in pitch order. `curve` is an exponent where 1.0 is
+/// Offset each selected chord in pitch order. `curve` is an exponent where 1.0 is
 /// linear, values above 1 bunch the early notes, and values below 1 bunch the
 /// late notes.
 pub fn strum(
@@ -253,28 +373,37 @@ pub fn strum(
     curve: f32,
 ) {
     let mut indices = selected_indices(notes, selection);
-    indices.sort_by_key(|&index| (notes[index].pitch, notes[index].start, index));
-    if direction == StrumDirection::Down {
-        indices.reverse();
+    indices.sort_by_key(|&index| (notes[index].start, notes[index].pitch));
+    let mut groups = Vec::new();
+    for (position, &index) in indices.iter().enumerate() {
+        if position == 0 || notes[index].start != notes[indices[position - 1]].start {
+            groups.push(position);
+        }
     }
-    let exponent = f64::from(curve).clamp(0.1, 10.0);
-    let last = indices.len().saturating_sub(1) as f64;
-    for (position, index) in indices.into_iter().enumerate() {
-        let fraction = if last == 0.0 {
-            0.0
-        } else {
-            (position as f64 / last).powf(exponent)
-        };
-        let start = notes[index]
-            .start
-            .ticks()
-            .saturating_add((delay_ticks.max(0) as f64 * fraction).round() as i64);
-        notes[index].start = MusicalTime::from_ticks(start.max(0));
+    groups.push(indices.len());
+    let exponent = f64::from(curve.clamp(0.1, 10.0));
+    for range in groups.windows(2) {
+        let chord = &indices[range[0]..range[1]];
+        let last = chord.len() - 1;
+        if last == 0 {
+            continue;
+        }
+        for (position, &index) in chord.iter().enumerate() {
+            let step = match direction {
+                StrumDirection::Up => position,
+                StrumDirection::Down => last - position,
+            };
+            let fraction = (step as f64 / last as f64).powf(exponent);
+            let offset = (delay_ticks.max(0) as f64 * fraction).round() as i64;
+            let pitch = i16::from(notes[index].pitch);
+            shift_note(&mut notes[index], offset, pitch);
+        }
     }
 }
 
 /// Add grace notes around each selected note. The original note remains in
-/// place and each added note inherits its pitch, duration and mute state.
+/// place. Grace notes end by the next strike and those before tick zero are
+/// omitted.
 pub fn flam(
     notes: &mut Vec<MidiNote>,
     selection: Option<&BTreeSet<usize>>,
@@ -283,65 +412,66 @@ pub fn flam(
     velocity_decay_percent: u8,
     direction: FlamDirection,
 ) {
-    if count == 0 {
+    if count == 0 || spacing_ticks <= 0 {
         return;
     }
-    let originals = notes.clone();
     let mut additions = Vec::new();
-    for (index, note) in originals.iter().enumerate() {
+    for (index, note) in notes.iter().enumerate() {
         if !is_selected(selection, index) {
             continue;
         }
         for step in 1..=count {
-            let distance = spacing_ticks.max(0).saturating_mul(step as i64);
+            let distance = spacing_ticks.saturating_mul(step as i64);
             let start = match direction {
-                FlamDirection::Before => note.start.ticks().saturating_sub(distance).max(0),
+                FlamDirection::Before => note.start.ticks().saturating_sub(distance),
                 FlamDirection::After => note.start.ticks().saturating_add(distance),
             };
+            if !(0..i64::MAX).contains(&start) {
+                break;
+            }
             let velocity = (f32::from(note.velocity)
                 * (1.0 - f32::from(velocity_decay_percent.clamp(0, 100)) / 100.0).powi(step as i32))
             .round()
             .clamp(1.0, 127.0) as u8;
             additions.push(MidiNote {
                 start: MusicalTime::from_ticks(start),
+                duration: MusicalTime::from_ticks(note.duration.ticks().min(spacing_ticks).max(1)),
                 velocity,
                 ..*note
             });
         }
     }
     notes.extend(additions);
-    notes.sort_by_key(|note| (note.start, note.pitch));
 }
 
-/// Rewrite the selected notes into a pitch arpeggio beginning at their first
-/// start. This is intentionally deterministic; the UI decides whether the
-/// operation is a one-shot destructive edit and records one undo entry.
+/// Write a repeating arpeggio over the input phrase's time span. The caller
+/// supplies just the notes to replace. Extremely long results are rejected so
+/// editing malformed or very long clips cannot allocate unbounded note data.
 pub fn arpeggiate(
-    notes: &mut [MidiNote],
-    selection: Option<&BTreeSet<usize>>,
+    notes: &[MidiNote],
     rate_ticks: i64,
     gate_percent: u8,
     pattern: ArpeggioPattern,
     seed: u64,
-) {
-    let mut indices = selected_indices(notes, selection);
-    if indices.is_empty() {
-        return;
-    }
-    indices.sort_by_key(|&index| (notes[index].pitch, notes[index].start, index));
-    let pitches = indices
-        .iter()
-        .map(|&index| notes[index].pitch)
-        .collect::<Vec<_>>();
-    let first_start = indices
-        .iter()
-        .map(|&index| notes[index].start.ticks())
-        .min()
-        .unwrap_or(0);
+) -> Option<Vec<MidiNote>> {
+    const MAX_STEPS: i64 = 65_536;
+    let Some(first_start) = notes.iter().map(|note| note.start.ticks()).min() else {
+        return Some(Vec::new());
+    };
+    let end = notes.iter().map(note_end).max().unwrap_or(first_start);
     let rate = rate_ticks.max(1);
-    let gate = (rate * i64::from(gate_percent.clamp(1, 100)) / 100).max(1);
+    let span = end.saturating_sub(first_start).max(1);
+    let steps = 1 + (span - 1) / rate;
+    if steps > MAX_STEPS {
+        return None;
+    }
+    let mut pitches = notes.to_vec();
+    pitches.sort_by_key(|note| (note.pitch, note.start));
+    pitches.dedup_by_key(|note| note.pitch);
+    let gate = ((i128::from(rate) * i128::from(gate_percent.clamp(1, 100))) / 100).max(1) as i64;
     let mut rng = seed;
-    for (position, index) in indices.into_iter().enumerate() {
+    let mut result = Vec::with_capacity(steps as usize);
+    for position in 0..steps as usize {
         let pitch_index = match pattern {
             ArpeggioPattern::Up => position % pitches.len(),
             ArpeggioPattern::Down => pitches.len() - 1 - position % pitches.len(),
@@ -354,35 +484,40 @@ pub fn arpeggiate(
                     period - step
                 }
             }
-            ArpeggioPattern::Random => {
-                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
-                (rng as usize) % pitches.len()
-            }
+            ArpeggioPattern::Random => (next_random(&mut rng) % pitches.len() as u64) as usize,
         };
-        notes[index].pitch = pitches[pitch_index];
-        notes[index].start = MusicalTime::from_ticks(first_start + rate * position as i64);
-        notes[index].duration = MusicalTime::from_ticks(gate);
+        let start = first_start.saturating_add(rate * position as i64);
+        result.push(MidiNote {
+            start: MusicalTime::from_ticks(start),
+            duration: MusicalTime::from_ticks(gate.min(end.saturating_sub(start).max(1))),
+            ..pitches[pitch_index]
+        });
     }
+    Some(result)
 }
 
 pub fn chop(notes: &mut Vec<MidiNote>, selection: Option<&BTreeSet<usize>>, pieces: usize) {
     if pieces < 2 {
         return;
     }
-    let original = notes.clone();
-    notes.clear();
-    for (index, note) in original.into_iter().enumerate() {
+    for (index, note) in std::mem::take(notes).into_iter().enumerate() {
         if !is_selected(selection, index) {
             notes.push(note);
             continue;
         }
-        let piece_length = (note.duration.ticks().max(pieces as i64) / pieces as i64).max(1);
+        let duration = note.duration.ticks().max(1);
+        let pieces = duration.min(i64::try_from(pieces).unwrap_or(i64::MAX));
+        let base = duration / pieces;
+        let extra = duration % pieces;
+        let mut start = note.start.ticks();
         for piece in 0..pieces {
+            let length = base + i64::from(piece < extra);
             notes.push(MidiNote {
-                start: MusicalTime::from_ticks(note.start.ticks() + piece as i64 * piece_length),
-                duration: MusicalTime::from_ticks(piece_length),
+                start: MusicalTime::from_ticks(start),
+                duration: MusicalTime::from_ticks(length),
                 ..note
             });
+            start = start.saturating_add(length);
         }
     }
 }
@@ -395,20 +530,11 @@ pub fn reverse(notes: &mut [MidiNote], selection: Option<&BTreeSet<usize>>) {
     let min_start = notes[first].start.ticks();
     let max_end = indices
         .iter()
-        .map(|&index| {
-            notes[index]
-                .start
-                .ticks()
-                .saturating_add(notes[index].duration.ticks())
-        })
+        .map(|&index| note_end(&notes[index]))
         .max()
         .unwrap_or(min_start);
     for index in indices {
-        let relative_end = notes[index]
-            .start
-            .ticks()
-            .saturating_add(notes[index].duration.ticks())
-            .saturating_sub(min_start);
+        let relative_end = note_end(&notes[index]).saturating_sub(min_start);
         notes[index].start = MusicalTime::from_ticks(max_end.saturating_sub(relative_end));
     }
 }
@@ -421,10 +547,7 @@ pub fn invert(notes: &mut [MidiNote], selection: Option<&BTreeSet<usize>>, centr
     }
 }
 
-fn nearest_in_scale(pitch: u8, scale: ScaleDefinition) -> u8 {
-    if scale.contains_midi_note(pitch) {
-        return pitch;
-    }
+pub fn nearest_in_scale(pitch: u8, scale: ScaleDefinition) -> u8 {
     (0..=127)
         .filter(|candidate| scale.contains_midi_note(*candidate))
         .min_by_key(|candidate| (i16::from(*candidate).abs_diff(i16::from(pitch)), *candidate))
@@ -444,7 +567,7 @@ pub fn transpose_in_scale(
         let pitch = nearest_in_scale(note.pitch, scale);
         let folded = scale.folded_index(pitch).unwrap_or(0) as i32;
         let max = scale.visible_note_count().saturating_sub(1) as i32;
-        let target = (folded + degrees).clamp(0, max) as usize;
+        let target = folded.saturating_add(degrees).clamp(0, max) as usize;
         note.pitch = scale.midi_note_at_folded_index(target).unwrap_or(pitch);
     }
 }
@@ -454,19 +577,22 @@ pub fn randomize(
     selection: Option<&BTreeSet<usize>>,
     options: RandomizeOptions,
 ) {
+    let pitches = options.pitch_range.map(|(low, high)| {
+        (low.min(high).min(127)..=low.max(high).min(127))
+            .filter(|&pitch| {
+                options
+                    .scale
+                    .is_none_or(|scale| scale.contains_midi_note(pitch))
+            })
+            .collect::<Vec<_>>()
+    });
     let mut rng = options.seed;
     for (index, note) in notes.iter_mut().enumerate() {
         if !is_selected(selection, index) {
             continue;
         }
-        if let Some((low, high)) = options.pitch_range {
-            let (low, high) = (low.min(high), low.max(high));
-            let span = u64::from(high - low) + 1;
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
-            let candidate = low.saturating_add((rng % span) as u8);
-            note.pitch = options
-                .scale
-                .map_or(candidate, |scale| nearest_in_scale(candidate, scale));
+        if let Some(pitches) = pitches.as_ref().filter(|pitches| !pitches.is_empty()) {
+            note.pitch = pitches[(next_random(&mut rng) % pitches.len() as u64) as usize];
         }
         if options.velocity_amount > 0 {
             let amount = i64::from(options.velocity_amount);
@@ -475,33 +601,40 @@ pub fn randomize(
         }
         if options.timing_ticks > 0 {
             let delta = deterministic_offset(&mut rng, options.timing_ticks);
-            note.start = MusicalTime::from_ticks(note.start.ticks().saturating_add(delta).max(0));
+            shift_note(note, delta, i16::from(note.pitch));
         }
     }
 }
 
 pub fn glue_adjacent(notes: &mut Vec<MidiNote>, selection: Option<&BTreeSet<usize>>) {
     let mut order = selected_indices(notes, selection);
-    order.sort_by_key(|&index| (notes[index].pitch, notes[index].start, index));
-    let mut remove = BTreeSet::new();
-    for pair in order.windows(2) {
-        let first = pair[0];
-        let second = pair[1];
-        if remove.contains(&first) || notes[first].pitch != notes[second].pitch {
-            continue;
-        }
-        let first_end = notes[first].start.ticks() + notes[first].duration.ticks();
-        if first_end >= notes[second].start.ticks() {
-            let second_end = notes[second].start.ticks() + notes[second].duration.ticks();
+    order.sort_by_key(|&index| {
+        (
+            notes[index].pitch,
+            notes[index].muted,
+            notes[index].start,
+            index,
+        )
+    });
+    let mut remove = vec![false; notes.len()];
+    let mut previous: Option<usize> = None;
+    for index in order {
+        if let Some(first) = previous
+            && notes[first].pitch == notes[index].pitch
+            && notes[first].muted == notes[index].muted
+            && note_end(&notes[first]) >= notes[index].start.ticks()
+        {
+            let end = note_end(&notes[first]).max(note_end(&notes[index]));
             notes[first].duration =
-                MusicalTime::from_ticks(second_end.max(first_end) - notes[first].start.ticks());
-            notes[first].velocity = notes[first].velocity.max(notes[second].velocity);
-            remove.insert(second);
+                MusicalTime::from_ticks(end.saturating_sub(notes[first].start.ticks()));
+            notes[first].velocity = notes[first].velocity.max(notes[index].velocity);
+            remove[index] = true;
+        } else {
+            previous = Some(index);
         }
     }
-    for index in remove.into_iter().rev() {
-        notes.remove(index);
-    }
+    let mut deleted = remove.into_iter();
+    notes.retain(|_| !deleted.next().unwrap_or(false));
 }
 
 pub fn chord_stamp(
@@ -515,30 +648,46 @@ pub fn chord_stamp(
 ) -> Vec<MidiNote> {
     let intervals = kind.intervals();
     let inversion = inversion % intervals.len();
-    let mut pitches = intervals
-        .iter()
-        .enumerate()
-        .map(|(index, interval)| {
-            let octave = if index < inversion { 12 } else { 0 };
-            i16::from(root) + i16::from(*interval) + octave
-        })
-        .collect::<Vec<_>>();
+    let root = root.min(127);
+    let root = i16::from(scale.map_or(root, |scale| nearest_in_scale(root, scale)));
+    let mut pitches = vec![root];
+    for (index, &interval) in intervals.iter().enumerate().skip(1) {
+        let preferred = root + i16::from(interval);
+        let low = pitches[index - 1] + 1;
+        let high = root + 11;
+        let pitch = (low..=high)
+            .rev()
+            .filter(|pitch| {
+                scale.is_none_or(|scale| scale.contains_midi_note(pitch.rem_euclid(12) as u8))
+            })
+            .filter(|&pitch| {
+                (pitch + 1..=high)
+                    .filter(|p| {
+                        scale.is_none_or(|scale| scale.contains_midi_note(p.rem_euclid(12) as u8))
+                    })
+                    .count()
+                    >= intervals.len() - index - 1
+            })
+            .min_by_key(|pitch| pitch.abs_diff(preferred));
+        let Some(pitch) = pitch else {
+            return Vec::new();
+        };
+        pitches.push(pitch);
+    }
+    for pitch in &mut pitches[..inversion] {
+        *pitch += 12;
+    }
     pitches.rotate_left(inversion);
+    let excess = (pitches.last().copied().unwrap_or(127) - 127).max(0);
+    let octave_shift = ((excess + 11) / 12) * 12;
     pitches
         .into_iter()
-        .filter_map(|pitch| {
-            let pitch = pitch.clamp(0, 127) as u8;
-            if scale.is_some_and(|definition| !definition.contains_midi_note(pitch)) {
-                None
-            } else {
-                Some(MidiNote {
-                    pitch,
-                    start,
-                    duration,
-                    velocity,
-                    muted: false,
-                })
-            }
+        .map(|pitch| MidiNote {
+            pitch: (pitch - octave_shift) as u8,
+            start,
+            duration,
+            velocity,
+            muted: false,
         })
         .collect()
 }
@@ -552,8 +701,13 @@ pub fn euclidean_rhythm(pulses: usize, steps: usize, rotation: usize) -> Vec<boo
     let pulses = pulses.min(steps);
     (0..steps)
         .map(|index| {
-            let source = (index + steps - rotation % steps) % steps;
-            (source * pulses) % steps < pulses
+            let rotate = rotation % steps;
+            let source = if index >= rotate {
+                index - rotate
+            } else {
+                steps - (rotate - index)
+            };
+            (source as u128 * pulses as u128) % (steps as u128) < pulses as u128
         })
         .collect()
 }
@@ -578,7 +732,10 @@ pub fn euclidean_notes(pattern: EuclideanNotePattern) -> Vec<MidiNote> {
         .map(|(index, _)| MidiNote {
             pitch: pattern.pitch,
             start: MusicalTime::from_ticks(
-                pattern.start.ticks() + index as i64 * pattern.step_ticks.max(1),
+                pattern
+                    .start
+                    .ticks()
+                    .saturating_add((index as i64).saturating_mul(pattern.step_ticks.max(1))),
             ),
             duration: pattern.duration,
             velocity: pattern.velocity,
@@ -592,27 +749,22 @@ const PITCH_NAMES: [&str; 12] = [
 ];
 
 pub fn chord_name(notes: &[MidiNote]) -> Option<String> {
-    let mut pitch_classes = notes.iter().map(|note| note.pitch % 12).collect::<Vec<_>>();
-    pitch_classes.sort_unstable();
-    pitch_classes.dedup();
-    for &root in &pitch_classes {
-        let intervals = pitch_classes
-            .iter()
-            .map(|pitch| (pitch + 12 - root) % 12)
-            .collect::<Vec<_>>();
-        for kind in [
-            ChordKind::Major,
-            ChordKind::Minor,
-            ChordKind::Diminished,
-            ChordKind::Augmented,
-            ChordKind::Sus2,
-            ChordKind::Sus4,
-            ChordKind::Major7,
-            ChordKind::Minor7,
-            ChordKind::Dominant7,
-        ] {
-            if intervals == kind.intervals() {
-                return Some(format!("{} {}", PITCH_NAMES[root as usize], kind.label()));
+    let bass = notes.iter().map(|note| note.pitch).min()? % 12;
+    let mask = notes
+        .iter()
+        .fold(0_u16, |mask, note| mask | (1 << (note.pitch % 12)));
+    for root in std::iter::once(bass).chain((0..12).filter(|&root| root != bass)) {
+        for kind in ChordKind::ALL {
+            let shape = kind.intervals().iter().fold(0_u16, |mask, &interval| {
+                mask | (1 << ((root + interval) % 12))
+            });
+            if mask == shape {
+                let name = format!("{} {}", PITCH_NAMES[root as usize], kind.label());
+                return Some(if bass == root {
+                    name
+                } else {
+                    format!("{name}/{}", PITCH_NAMES[bass as usize])
+                });
             }
         }
     }
@@ -647,6 +799,7 @@ mod tests {
             },
         );
         assert_eq!(notes[0].start.ticks(), 830);
+        assert_eq!(notes[0].duration.ticks(), 200);
 
         let mut swung = [note(62, 1_420, 100)];
         quantize(
@@ -662,11 +815,69 @@ mod tests {
     }
 
     #[test]
+    fn quantize_parts_and_humanize_use_endpoint_tempo_without_crossing() {
+        let input = [note(60, 700, 500), note(64, 945, 5)];
+        let mut notes = input;
+        let settings = QuantizeSettings {
+            grid_ticks: 960,
+            part: QuantizePart::Ends,
+            ..Default::default()
+        };
+        quantize(&mut notes, None, settings);
+        assert_eq!(notes[0], note(60, 700, 260));
+        assert_eq!(notes[1], note(64, 945, 15));
+        quantize(
+            &mut notes,
+            None,
+            QuantizeSettings {
+                part: QuantizePart::Both,
+                ..settings
+            },
+        );
+        assert_eq!(notes[0], note(60, 960, 1));
+        assert_eq!(notes[1], note(64, 960, 1));
+
+        let settings = QuantizeSettings {
+            part: QuantizePart::Starts,
+            humanize_after_ms: 10.0,
+            ..settings
+        };
+        let mut humanized = input;
+        quantize_at_tempo(&mut humanized, Some(&BTreeSet::from([0])), settings, |_| {
+            180.0
+        });
+        assert!(humanized[0].start.ticks().abs_diff(960) <= 29);
+        assert_eq!(humanized[1], input[1]);
+        let mut a = input;
+        let mut b = input;
+        quantize(&mut a, None, settings);
+        quantize(&mut b, None, settings);
+        assert_eq!(a, b);
+        quantize(
+            &mut b,
+            None,
+            QuantizeSettings {
+                strength_percent: 0,
+                humanize_after_ms: 0.0,
+                ..settings
+            },
+        );
+        assert_eq!(a, b);
+    }
+
+    #[test]
     fn legato_and_length_tools_are_bounded() {
-        let mut notes = [note(60, 0, 100), note(64, 500, 100), note(67, 900, 100)];
+        let mut notes = [
+            note(60, 0, 100),
+            note(63, 0, 120),
+            note(64, 500, 100),
+            note(67, 900, 100),
+        ];
         legato(&mut notes, None);
         assert_eq!(notes[0].duration.ticks(), 500);
-        assert_eq!(notes[1].duration.ticks(), 400);
+        assert_eq!(notes[1].duration.ticks(), 500);
+        assert_eq!(notes[2].duration.ticks(), 400);
+        assert_eq!(notes[3].duration.ticks(), 100);
         set_length(&mut notes, None, 240);
         assert!(notes.iter().all(|note| note.duration.ticks() == 240));
         scale_length(&mut notes, None, 1, 2);
@@ -683,15 +894,57 @@ mod tests {
         );
         flam(
             &mut notes,
-            Some(&[0].into_iter().collect()),
+            Some(&[2].into_iter().collect()),
             2,
             30,
             50,
             FlamDirection::Before,
         );
         assert_eq!(notes.len(), 5);
+        assert_eq!(
+            &notes[3..],
+            &[
+                MidiNote {
+                    velocity: 50,
+                    ..note(67, 90, 30)
+                },
+                MidiNote {
+                    velocity: 25,
+                    ..note(67, 60, 30)
+                },
+            ]
+        );
         chop(&mut notes, Some(&[0].into_iter().collect()), 2);
         assert_eq!(notes.len(), 6);
+        let mut short = vec![note(60, 30, 7), note(61, 40, 2)];
+        chop(&mut short, None, 3);
+        assert_eq!(
+            short,
+            vec![
+                note(60, 30, 3),
+                note(60, 33, 2),
+                note(60, 35, 2),
+                note(61, 40, 1),
+                note(61, 41, 1)
+            ]
+        );
+    }
+
+    #[test]
+    fn strum_down_curves_each_chord_independently() {
+        let mut notes = [
+            note(60, 60, 100),
+            note(64, 60, 100),
+            note(67, 60, 100),
+            note(60, 120, 100),
+            note(67, 120, 100),
+            note(71, 240, 100),
+        ];
+        strum(&mut notes, None, 40, StrumDirection::Down, 2.0);
+        assert_eq!(
+            notes.map(|note| note.start.ticks()),
+            [100, 70, 60, 160, 120, 240]
+        );
     }
 
     #[test]
@@ -704,6 +957,15 @@ mod tests {
         glue_adjacent(&mut notes, Some(&[0, 1].into_iter().collect()));
         assert_eq!(notes.len(), 2);
         assert_eq!(notes[0].duration.ticks(), 480);
+        let mut chain = vec![note(60, 0, 120), note(60, 120, 120), note(60, 240, 120)];
+        chain.push(MidiNote {
+            muted: true,
+            ..note(60, 360, 120)
+        });
+        glue_adjacent(&mut chain, None);
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain[0], note(60, 0, 360));
+        assert!(chain[1].muted);
     }
 
     #[test]
@@ -712,6 +974,10 @@ mod tests {
         let mut notes = [note(60, 0, 100)];
         transpose_in_scale(&mut notes, None, 2, scale);
         assert_eq!(notes[0].pitch, 64);
+        transpose_in_scale(&mut notes, None, 6, scale);
+        assert_eq!(notes[0].pitch, 74);
+        transpose_in_scale(&mut notes, None, -8, scale);
+        assert_eq!(notes[0].pitch, 60);
         let mut a = [note(60, 0, 100), note(64, 20, 100)];
         let mut b = a;
         let options = RandomizeOptions {
@@ -724,16 +990,34 @@ mod tests {
         randomize(&mut a, None, options);
         randomize(&mut b, None, options);
         assert_eq!(a, b);
+        assert!(a.iter().all(|note| scale.contains_midi_note(note.pitch) && (60..=72).contains(&note.pitch)));
+        assert_eq!(nearest_in_scale(61, scale), 60);
     }
 
     #[test]
     fn arpeggio_chord_and_euclid_generators_match_contract() {
-        let mut notes = vec![note(60, 0, 960), note(64, 0, 960), note(67, 0, 960)];
-        arpeggiate(&mut notes, None, 120, 50, ArpeggioPattern::Up, 1);
+        let chord_notes = [note(60, 0, 960), note(64, 0, 960), note(67, 0, 960)];
+        let notes = arpeggiate(&chord_notes, 120, 50, ArpeggioPattern::UpDown, 1).unwrap();
         assert_eq!(
             notes.iter().map(|n| n.start.ticks()).collect::<Vec<_>>(),
-            vec![0, 120, 240]
+            vec![0, 120, 240, 360, 480, 600, 720, 840]
         );
+        assert_eq!(
+            notes.iter().map(|note| note.pitch).collect::<Vec<_>>(),
+            [60, 64, 67, 64, 60, 64, 67, 64]
+        );
+        assert!(notes.iter().all(|note| note.duration.ticks() == 60));
+        assert_eq!(
+            arpeggiate(&chord_notes, 120, 50, ArpeggioPattern::Up, 1).unwrap()[3].pitch,
+            60
+        );
+        assert_eq!(
+            arpeggiate(&chord_notes, 120, 50, ArpeggioPattern::Down, 1).unwrap()[0].pitch,
+            67
+        );
+        let random = || arpeggiate(&chord_notes, 120, 50, ArpeggioPattern::Random, 7);
+        assert_eq!(random(), random());
+        assert!(arpeggiate(&[note(60, 0, i64::MAX)], 1, 75, ArpeggioPattern::Up, 0).is_none());
         let chord = chord_stamp(
             MusicalTime::ZERO,
             60,
@@ -752,6 +1036,17 @@ mod tests {
             vec![true, false, false, true, false, false, true, false]
         );
         assert_eq!(
+            euclidean_rhythm(3, 8, 1),
+            vec![false, true, false, false, true, false, false, true]
+        );
+        assert_eq!(
+            euclidean_rhythm(5, 16, 0)
+                .into_iter()
+                .filter(|&hit| hit)
+                .count(),
+            5
+        );
+        assert_eq!(
             euclidean_notes(EuclideanNotePattern {
                 start: MusicalTime::ZERO,
                 pitch: 36,
@@ -768,6 +1063,60 @@ mod tests {
     }
 
     #[test]
+    fn chord_stamp_preserves_voice_count_in_key_and_at_the_midi_ceiling() {
+        let scale = ScaleDefinition::new(crate::PitchClass::C, crate::ScaleMode::Major);
+        let stamp = |root, inversion, scale| {
+            chord_stamp(
+                MusicalTime::ZERO,
+                root,
+                ChordKind::Minor7,
+                inversion,
+                MusicalTime::from_ticks(960),
+                90,
+                scale,
+            )
+            .into_iter()
+            .map(|note| note.pitch)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(stamp(62, 1, Some(scale)), [65, 69, 72, 74]);
+        let fitted = stamp(60, 2, Some(scale));
+        assert_eq!(fitted.len(), 4);
+        assert!(fitted.iter().all(|&pitch| scale.contains_midi_note(pitch)));
+        let high = stamp(127, 3, None);
+        assert_eq!(high.len(), 4);
+        assert!(high.windows(2).all(|pair| pair[0] < pair[1]) && high[3] <= 127);
+    }
+
+    #[test]
+    fn movement_duplication_and_velocity_math_are_bounded() {
+        let mut notes = [note(60, 120, 120), note(64, 300, 240)];
+        assert_eq!(duplicate_offset(notes.iter()), 420);
+        assert_eq!(duplicate_offset([].iter()), 0);
+        shift_note(&mut notes[0], -200, 140);
+        assert_eq!(notes[0], note(127, 0, 120));
+        assert_eq!(
+            (
+                velocity_percent(10),
+                velocity_percent(50),
+                velocity_percent(90)
+            ),
+            (13, 64, 114)
+        );
+        assert_eq!(clamp_velocity(f32::NAN), 100);
+        let base = [(0, 40), (1, 60)];
+        assert_eq!(velocities_offset(&base, -60.0), [(0, 1), (1, 1)]);
+        assert_eq!(velocities_scaled(&base, 2.0), [(0, 80), (1, 120)]);
+        assert_eq!(velocities_contrast(&base, 0.5), [(0, 45), (1, 55)]);
+        assert_eq!(
+            velocities_ramp(&[(0, 10), (1, 20)], 5, 15),
+            [(0, 5), (1, 15)]
+        );
+        assert_eq!(velocities_random(&[0], 150, 200, 0), [(0, 127)]);
+        assert_eq!(ticks_for_ms(60.0, 120.0), 115);
+    }
+
+    #[test]
     fn chord_detection_names_major_and_seventh_shapes() {
         let major = [note(60, 0, 100), note(64, 0, 100), note(67, 0, 100)];
         assert_eq!(chord_name(&major).as_deref(), Some("C major"));
@@ -778,5 +1127,8 @@ mod tests {
             note(70, 0, 100),
         ];
         assert_eq!(chord_name(&seventh).as_deref(), Some("C dominant 7"));
+        let inversion = [note(60, 0, 100), note(64, 0, 100), note(69, 0, 100)];
+        assert_eq!(chord_name(&inversion).as_deref(), Some("A minor/C"));
+        assert_eq!(chord_name(&inversion[..2]), None);
     }
 }

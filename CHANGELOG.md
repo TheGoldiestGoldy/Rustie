@@ -1,5 +1,11 @@
 # Changelog
 
+## 5 December 2026: Piano Roll and MIDI note tools (launch 14)
+
+- Added a quantize dialog with remembered settings, adjustable note transforms, chord stamping, Euclidean rhythms, and chord detection.
+- Edit several Arrangement MIDI clips on one timeline, display read-only ghosts from other clips, and toggle note names or velocity colors.
+- Added Piano Roll shortcuts for quantize, nudging, octave shifts, duplication, and velocity. Note tools and generators use document undo and redo.
+
 ## 4 December 2026: Read-ahead transport (launch 24C)
 
 - Added the per-voice read-ahead transport in `media`: one normal-priority
