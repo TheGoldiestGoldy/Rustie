@@ -1,54 +1,68 @@
-# Rusty agent report — Cube 25B native PipeWire duplex
+# Rusty agent report — Cube 25B native PipeWire duplex repair
 
-**Status** • The opt-in engine and private duplex fixture passed local validation. [PR #74](https://github.com/TheGoldiestGoldy/Rusty/pull/74) is pending independent review and CI.
+**Status** • Implemented and validated the bounded unsupported-quantum output-buffer repair on the exact `d61141b018c158006f560b67f9e61e35da8b75bc` checkpoint. The source changes are local but the index/commit operation was blocked by the shared Git worktree metadata being read-only; the candidate therefore requires commit recovery before fresh exact-commit review. It is not merged, published, installed, or hardware-accepted.
 
-## 1. Implementation
+**Agent/date** • Codex, 5 December 2026 (Lisbon). Provider usage counters are not exposed in this environment; subscription usage and reset data are unknown.
 
-- `crates/daw-engine/src/driver_pipewire.rs` adds a stereo duplex filter with both directions on one PipeWire callback clock. It validates mapped buffer capacity, length, stride, alignment, and usable input. Its render and capture adapters use preallocated storage. The filter leaves output queued for reuse by the server at unsupported quanta. A malformed mapped output is withheld, and a latched buffer fault stops subsequent output dequeues so the control thread can close the filter.
-- The control loop owns the filter and connects via the specified absolute Unix socket. A connected descriptor prevents an inherited `PIPEWIRE_REMOTE` from redirecting it. Callback userdata and the listener remain live through filter destruction. A release/acquire flag makes the initial timing and clock status available together, and a separate signal reports asynchronous startup rejection.
-- `crates/daw-engine/tests/pipewire_duplex.rs` exercises real filters on private daemons. It bounds helper-process waits and reaps timed-out helpers. With `rt-guard` enabled, it checks allocations and deallocations in the actual native process trampoline and buffer path. `crates/daw-engine/tests/rt_no_alloc.rs` also checks the native adapter and buffer processor in release.
+## 1. What I implemented
 
-## 2. Observed private-graph behavior
+| Area | Exact files | Change | Status |
+| --- | --- | --- | --- |
+| Native callback lifecycle | `crates/daw-engine/src/driver_pipewire.rs` | Unsupported callback durations now dequeue each available output buffer, mark its chunk empty, and requeue it through the existing `PortBuffer` drop path. This prevents stale output and prevents repeated unsupported callbacks from exhausting PipeWire's internal dequeued-buffer pool. | Working in private fixture |
+| Fault handling | `crates/daw-engine/src/driver_pipewire.rs` | A port with no buffer yet (normal before a downstream link) is not treated as malformed. A dequeued output with unusable metadata remains withheld and latches the existing `invalid_output` fault for control-thread teardown. | Working; guarded by existing fault path |
+| Regression fixture | `crates/daw-engine/tests/pipewire_duplex.rs` | The oversized-quantum case links both output channels and requires 32 repeated successful output-pair recycles, while retaining the no-nonzero-output assertion. | Passing on private PipeWire |
+| Handoff evidence | `docs/agent-reports/2026-12-04-cube-25b-native-duplex.md` | Updated this report with the repair, validation, limitations, and local Git state. | Complete |
 
-The fixture operated with an inherited nonexistent remote, rejected a mismatched adaptive clock, and observed no nonzero output at the sink during 4,096-frame callbacks. It observed distinct stereo capture and nonzero stereo playback. Adaptive mode used 256 frames, and all 50 fixed-mode opens used 128. Three connected startup rejections produced zero callbacks. Both lifecycle cases ended with the same four client file descriptors they started with.
+No Cargo dependency, feature, default backend, device selector, or application-driver path was changed.
+
+## 2. Current state and real screenshots
+
+This is an engine-only repair; no GUI changed and no screenshot was produced. The private fixture observed 32 repeated 4096-frame unsupported-quantum output pairs recycled, no nonzero oversized output at the sink, distinct stereo duplex capture/playback, 50 fixed-quantum filter lifecycles, and stable client FDs `4 -> 4`.
 
 ## 3. Verification
 
-The commands below use Rust 1.97.0 and run from the 25B checkout. The workspace suite ran under Xvfb with process-local Mesa EGL. Validation logs and checksums are under `target/25b-isolation-repair/`.
+All commands below used Rust `1.97.0` and the worktree-local target directory unless stated otherwise.
 
-| Check | Command | Result |
+| Check | Exact command or procedure | Observed result |
 | --- | --- | --- |
-| Formatting | `cargo +1.97.0 fmt --all -- --check` | Passed |
-| Workspace Clippy | `cargo +1.97.0 clippy --workspace --all-targets --locked -- -D warnings` | Passed |
-| Workspace tests | `xvfb-run -a cargo +1.97.0 test --workspace --locked` | 717 passed, 17 ignored |
-| Native Clippy | `cargo +1.97.0 clippy -p daw-engine --features native-pipewire --all-targets --locked -- -D warnings` | Passed |
-| Native release allocation guard | `cargo +1.97.0 test -p daw-engine --release --locked --test rt_no_alloc --features native-pipewire` | 40 passed |
-| Mapped-plane regression | `cargo +1.97.0 test -p daw-engine --features native-pipewire --locked --lib driver_pipewire::native::mapped_plane_accepts_only_aligned_samples_inside_its_capacity` | Passed |
-| Private graph suite | `cargo +1.97.0 test -p daw-engine --locked --test pipewire_duplex --features native-pipewire -- --ignored --test-threads=1 --nocapture` | Passed |
-| Guarded native trampoline | `cargo +1.97.0 test -p daw-engine --release --locked --test pipewire_duplex --features native-pipewire,rt-guard -- --ignored --test-threads=1 --nocapture` | Passed |
-| Default dependency notices | `RUSTUP_TOOLCHAIN=1.97.0 python3 scripts/generate-third-party-notices.py --check` | Passed |
-| Whitespace | `git diff --check af92d2d HEAD` | Passed |
+| Rust format | `CARGO_TARGET_DIR=target CARGO_BUILD_JOBS=2 cargo +1.97.0 fmt --all -- --check` | Passed. |
+| Workspace Clippy | `CARGO_TARGET_DIR=target CARGO_BUILD_JOBS=2 cargo +1.97.0 clippy --workspace --all-targets --locked -- -D warnings` | Passed. |
+| Workspace tests | `CARGO_TARGET_DIR=target CARGO_BUILD_JOBS=2 xvfb-run -a cargo +1.97.0 test --workspace --locked` with software GL environment | Passed: 717 passed, 0 failed, 17 ignored. The host emitted the known ALSA `/dev/snd/seq` unavailable message; no test failed. |
+| Native Clippy | `CARGO_TARGET_DIR=target CARGO_BUILD_JOBS=2 cargo +1.97.0 clippy -p daw-engine --features native-pipewire --all-targets --locked -- -D warnings` | Passed. |
+| Release realtime allocation guard | `CARGO_TARGET_DIR=target CARGO_BUILD_JOBS=2 cargo +1.97.0 test -p daw-engine --release --locked --test rt_no_alloc --features native-pipewire` | Passed: 40 passed, 0 failed, 0 ignored. |
+| Private PipeWire fixture | `CARGO_TARGET_DIR=target CARGO_BUILD_JOBS=2 cargo +1.97.0 test -p daw-engine --locked --test pipewire_duplex --features native-pipewire -- --ignored --test-threads=1` | Passed: 1 fixture. It rejected the inherited nonexistent remote and mismatched clock, recycled 32 repeated 4096-frame output pairs, verified distinct stereo duplex, completed 50 fixed-128 lifecycle cycles, and held FDs at 4 -> 4. |
+| Guarded native trampoline | `CARGO_TARGET_DIR=target CARGO_BUILD_JOBS=2 cargo +1.97.0 test -p daw-engine --release --locked --test pipewire_duplex --features native-pipewire,rt-guard -- --ignored --test-threads=1` | Passed: 1 guarded private fixture; no allocation violation was reported. |
+| Guarded native Clippy | `CARGO_TARGET_DIR=target CARGO_BUILD_JOBS=2 cargo +1.97.0 clippy -p daw-engine --features native-pipewire,rt-guard --all-targets --locked -- -D warnings` | Passed. |
+| Dependency notices | `env RUSTUP_TOOLCHAIN=1.97.0 python3 scripts/generate-third-party-notices.py --check` | Passed; no notice drift. |
+| Whitespace | `git diff --check af92d2d06012d103081417c59afd7e5a597d1023 HEAD` plus `git diff --check` on the local candidate | Passed. |
 
-The combined tree with main `d66de9f` passed native Clippy, the private fixture, and 45 release allocation tests. Its feature-off compiled inputs matched the preceding combined tree, which passed 809 workspace tests. An exploratory run against a cache shared with the archived merge tree produced unrelated type errors and used the merge tree's binary. The exact checkout and archived merge tree now use separate build caches. A fresh exact-checkout run reproduced the passing workspace and native results.
+One intermediate final-candidate run failed before the correction because the new helper used a Rust 1.97 Clippy-rejected `let...else`; it was replaced with `?`, and the exact native Clippy and all affected tests were rerun successfully. An earlier strengthened fixture run also failed as intended while diagnosing that `always-process` callbacks occur before test links; the final implementation treats absent pre-link buffers as pending, not malformed, and the fixture then passed.
 
-## 4. Dependencies and limits
+No physical audio, speaker output, round-trip latency, hardware routing, or listening acceptance was performed.
 
-The optional `native-pipewire` feature uses the MIT-licensed PipeWire, SPA and sys bindings at version 0.10.1. The 28 added crates.io versions use MIT, Apache-2.0, Apache-2.0 with the LLVM exception, BSD-3-Clause, or an applicable MIT or Unlicense choice. The 4 December OSV check for those versions returned no advisory IDs. The lockfile SHA-256 for that check is `c3d8988e8c49ab2b7fb51a38b1ca5705e5f88bcd3b27d491f86e58f8fb36a7ed`.
+## 4. Known issues and limitations
 
-The feature-on Linux build requires PipeWire and SPA development headers, the `libpipewire-0.3` and `libspa-0.2` pkg-config files, and libclang for bindgen. The private fixture uses `pipewire`, `pw-dump` and `pw-link`. The test host used PipeWire 1.6.12 and libclang 23.1.5.
+- `native-pipewire` remains opt-in and is not connected to Rusty's application driver or Settings selector.
+- The unsupported-quantum repair explicitly requeues buffers that are available. A missing output buffer remains a no-output condition; a malformed dequeued buffer remains withheld and requires control-thread teardown.
+- The private fixture is isolated from the session's default audio server, but it does not qualify physical-device behavior.
+- The independent review that rejected `d61141b` must be repeated against the new commit. No independent review, merge, publish, installation, or CI result is claimed here.
+- PipeWire development headers/pkg-config files, `pipewire`, `pw-dump`, `pw-link`, and libclang remain feature-on Linux build/test prerequisites.
 
-The native module is an engine entry point. The application driver and Settings selector still use the existing backends. An application caller must close the filter after observing a latched invalid-output fault. Measurements from the private graph cover callback timing only. Physical audio, round-trip latency and listening remain open.
+## 5. What remains: next priorities
 
-## 5. Next priorities
-
-After independent approval and CI on the PR head, integrate the engine checkpoint. The application follow-up can then connect it to the driver, device selection, recording and monitoring. Keep device identity, multichannel routing, XRUN reporting and owner hardware trials in their respective acceptance steps.
+1. Run a fresh exact-commit independent review of the repair, including the repeated unsupported-quantum lifecycle and existing invalid-output latch.
+2. If approved, integrate only after the current merge candidate is recreated and its gates rerun.
+3. Keep application-driver wiring, stable device identity, multichannel routing, XRUN reporting, physical audio, and listening trials in their later owner-gated stages.
 
 ## 6. Git state and deliverables
 
-- Branch `cube/25B`, draft [PR #74](https://github.com/TheGoldiestGoldy/Rusty/pull/74).
-- The socket and clock repairs are committed in `ed0c5d4`. The latest work adds guarded trampoline coverage and latches malformed-output faults for control-thread teardown.
-- The changes are limited to the engine module, its feature and lockfile, two test targets and this report.
+- Branch: `cube/25B`.
+- Starting HEAD: `d61141b018c158006f560b67f9e61e35da8b75bc`.
+- Committed: No. The exact commit attempt exited 128 because the shared worktree Git metadata was read-only. Pushed: No. Merged: No. Installed: No.
+- Changed/uncommitted files: `crates/daw-engine/src/driver_pipewire.rs`, `crates/daw-engine/tests/pipewire_duplex.rs`, and this report.
+- No Cargo.lock, dependency notice, feature manifest, or unrelated worktree path changed.
+- No screenshots or external artifacts were produced. No secrets or private host paths were added to the report.
 
 ## 7. Next-agent handoff
 
-Verify the current PR head and exact-commit independent verdict before landing. Recreate the merge candidate whenever main changes. Use the private graph command above for stereo routing, startup failures and lifecycle verification. Keep the application stage and physical-device acceptance separate.
+Recover the uncommitted candidate after the shared Git metadata becomes writable, commit only the three owned paths, and verify a clean `cube/25B` HEAD before review. Then inspect the commit diff against `d61141b018c158006f560b67f9e61e35da8b75bc` and re-run the exact guarded private fixture, checking for the `32 output pairs recycled` line. The key invariant is: every unsupported callback must return any pre-dequeued output buffer with an empty chunk; no-buffer-before-link is pending rather than an invalid mapping; malformed mapped output is still withheld and latches `invalid_output`. Keep the native backend opt-in and do not claim physical audio acceptance.

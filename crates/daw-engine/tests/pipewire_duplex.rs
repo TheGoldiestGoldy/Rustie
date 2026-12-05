@@ -208,18 +208,35 @@ fn check_oversized_quantum() {
         .spawn()
         .unwrap();
     wait_for_child(link, "oversized fixture link", Duration::from_secs(2), tick);
+    let link = Command::new("pw-link")
+        .args(["Rusty:out_FR", "Rusty-test-sink:two"])
+        .env("PIPEWIRE_REMOTE", &remote)
+        .spawn()
+        .unwrap();
+    wait_for_child(link, "oversized fixture link", Duration::from_secs(2), tick);
     // SAFETY: the retained filter owns this userdata and only the atomics are read here.
     let sink_data = unsafe { &*sink.data };
     use std::sync::atomic::Ordering::Relaxed;
     let before = sink_data.oversized_callbacks.load(Relaxed);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while sink_data.oversized_callbacks.load(Relaxed) < before + 3 && Instant::now() < deadline {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while filter.unsupported_output_recycles() < 32 && Instant::now() < deadline {
         tick();
     }
+    assert!(
+        filter.unsupported_output_recycles() >= 32,
+        "only {} unsupported output pairs were recycled; invalid_output={}, sink_callbacks={}, state={}",
+        filter.unsupported_output_recycles(),
+        filter.invalid_output(),
+        sink_data.oversized_callbacks.load(Relaxed),
+        filter.state()
+    );
     assert!(sink_data.oversized_callbacks.load(Relaxed) >= before + 3);
     assert_eq!(sink_data.oversized_nonzero.load(Relaxed), 0);
     check_filter_buffer_health(&filter);
-    println!("oversized fixture: 4096-frame callbacks, no nonzero output reached the sink");
+    println!(
+        "oversized fixture: 4096-frame callbacks, {} output pairs recycled, no nonzero output reached the sink",
+        filter.unsupported_output_recycles()
+    );
 }
 
 #[test]

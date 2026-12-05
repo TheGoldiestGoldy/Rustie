@@ -123,6 +123,7 @@ mod native {
         callback_observed: AtomicBool,
         startup_error: AtomicU64,
         invalid_output: AtomicBool,
+        unsupported_output_recycles: AtomicU64,
         #[cfg(feature = "rt-guard")]
         allocation_violation: AtomicBool,
     }
@@ -278,6 +279,48 @@ mod native {
             Some(samples)
         }
 
+        /// Mark a dequeued output buffer empty before returning it to PipeWire.
+        ///
+        /// PipeWire places one output buffer in its internal dequeued list
+        /// before invoking the callback. Unsupported quanta must return that
+        /// buffer too, while an empty chunk prevents stale samples from being
+        /// submitted to downstream nodes.
+        fn empty_output(&self) -> bool {
+            let Some(plane) = self.plane() else {
+                return false;
+            };
+            // SAFETY: output metadata is writable while its buffer is dequeued.
+            let Some(chunk) = (unsafe { plane.chunk.as_mut() }) else {
+                return false;
+            };
+            *chunk = spa::sys::spa_chunk {
+                offset: 0,
+                size: 0,
+                stride: size_of::<f32>() as i32,
+                flags: spa::sys::SPA_CHUNK_FLAG_EMPTY as i32,
+            };
+            true
+        }
+
+        /// Dequeue and recycle one output buffer without exposing stale data.
+        /// `None` means the port has no buffer yet, which is normal before a
+        /// downstream link is established. `Some(false)` means a dequeued
+        /// buffer had unusable metadata and must remain withheld.
+        fn dequeue_empty_output(port: *mut c_void) -> Option<bool> {
+            // SAFETY: the caller supplies the live output port on its RT thread.
+            let buffer = (unsafe { Self::dequeue(port) })?;
+            if buffer.empty_output() {
+                drop(buffer);
+                Some(true)
+            } else {
+                // Do not queue a buffer whose chunk metadata could still expose
+                // old samples. The latched fault asks the control thread to
+                // close the filter and release this dequeued storage.
+                std::mem::forget(buffer);
+                Some(false)
+            }
+        }
+
         /// A malformed output must not become HAVE_DATA. PipeWire releases its
         /// storage when it removes the port buffers, even if it is still dequeued.
         unsafe fn dequeue_output(
@@ -400,8 +443,35 @@ mod native {
             .ok()
             .filter(|size| (1..=MAX_DUPLEX_FRAMES).contains(size))
         else {
-            // Recycle capture, leaving output in PipeWire's dequeue pool.
-            // Submitting an empty chunk could expose stale samples to DSP consumers.
+            // PipeWire pre-dequeues one output buffer per output port before
+            // invoking this callback. Return both buffers explicitly so an
+            // unsupported quantum cannot exhaust the output pool. Empty
+            // chunks keep the preceding block from being submitted.
+            let mut recycled = true;
+            let mut saw_output = false;
+            let mut malformed = false;
+            for port in [left_out, right_out] {
+                match PortBuffer::dequeue_empty_output(port) {
+                    Some(true) => {
+                        saw_output = true;
+                    }
+                    Some(false) => {
+                        saw_output = true;
+                        recycled = false;
+                        malformed = true;
+                    }
+                    None => {
+                        recycled = false;
+                    }
+                }
+            }
+            if malformed {
+                state.invalid_output.store(true, Ordering::Release);
+            } else if saw_output && recycled {
+                state
+                    .unsupported_output_recycles
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             return;
         };
         let bytes = (size * size_of::<f32>()) as u32;
@@ -533,6 +603,7 @@ mod native {
                 callback_observed: AtomicBool::new(false),
                 startup_error: AtomicU64::new(0),
                 invalid_output: AtomicBool::new(false),
+                unsupported_output_recycles: AtomicU64::new(0),
                 #[cfg(feature = "rt-guard")]
                 allocation_violation: AtomicBool::new(false),
             });
@@ -636,6 +707,17 @@ mod native {
         pub fn invalid_output(&self) -> bool {
             // SAFETY: the filter retains its callback data until destruction.
             unsafe { (*self.data).invalid_output.load(Ordering::Acquire) }
+        }
+        /// Number of unsupported callbacks whose paired output buffers were
+        /// emptied and returned to PipeWire.
+        #[doc(hidden)]
+        pub fn unsupported_output_recycles(&self) -> u64 {
+            // SAFETY: the filter retains its callback data until destruction.
+            unsafe {
+                (*self.data)
+                    .unsupported_output_recycles
+                    .load(Ordering::Acquire)
+            }
         }
         #[cfg(feature = "rt-guard")]
         #[doc(hidden)]
