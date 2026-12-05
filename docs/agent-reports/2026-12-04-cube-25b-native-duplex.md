@@ -58,9 +58,9 @@ No physical audio, speaker output, round-trip latency, hardware routing, or list
 
 ## 6. Git state and deliverables
 
-- Branch: `cube/25B`, starting clean at `ce8f75779c5a2b2f3c9e111a2d59ac3e051c041b`; current uncommitted owned paths are `docs/DEPENDENCIES.md` and this report.
-- Committed: the implementation and dependency changes are in the existing checkpoint; the current report and canonical dependency-inventory changes are uncommitted. A commit attempt failed with exit 128 because `/home/johnny/Projects/Rustie/.git/worktrees/cube-25B/index.lock` could not be created on the read-only filesystem. Pushed: No. Merged: No. Installed: No.
-- No Cargo.lock, dependency manifest, source, or test file changed in this validation pass; `docs/DEPENDENCIES.md` was regenerated to the canonical default graph.
+- Branch: `cube/25B`, clean at `72317d202db439777081a47876bb2387ebbd03e8`.
+- Committed: Yes — `docs/DEPENDENCIES.md` (restored PipeWire/libspa MIT optional-dependency entry removed by notices-script regeneration) and this report (authoritative validation evidence, manifest regeneration) committed as `72317d2`. Pushed: Yes, to origin/cube/25B (updates draft PR #74). Merged: No. Installed: No.
+- Source manifest `target/25b-final-review/source.sha256` regenerated for `72317d2`; all eight owned paths hash OK.
 - No screenshots or external artifacts were produced. No secrets or private host paths were added to the report.
 
 ## 7. Next-agent handoff
